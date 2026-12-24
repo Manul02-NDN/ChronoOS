@@ -3,12 +3,12 @@
  * Copyright (c) 2026 ChronoOS Project. Proprietary / Clean-Room C99 (0 GPL/LGPL).
  *
  * Clean-room C99 equivalent of:
- *   cyclictest --mlockall --smp --priority=95 --interval=250 --distance=0 -D 30s
+ *   cyclictest --mlockall --smp --priority=95 --interval=250 --distance=0 -D 60s
  *
- * Locks all virtual memory pages (mlockall), spawns one worker thread pinned to
- * each online hardware CPU via sched_setaffinity, elevates to SCHED_FIFO (prio 95),
- * and measures wake-up latency of clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME)
- * at 250 us intervals across a configurable duration (default 30 seconds).
+ * Locks all virtual memory pages (mlockall), spawns worker threads pinned to
+ * selected (or all online) hardware CPUs via sched_setaffinity, elevates to
+ * SCHED_FIFO (prio 95), and records exact Min / Avg / P99 / Max wake-up latency
+ * of clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME).
  */
 
 #define _GNU_SOURCE
@@ -24,19 +24,22 @@
 #include <time.h>
 #include <unistd.h>
 
-#define NS_PER_SEC 1000000000LL
-#define NS_PER_US  1000LL
+#define NS_PER_SEC    1000000000LL
+#define NS_PER_US     1000LL
+#define HIST_BINS_100NS 20000 /* 0.0 us .. 2000.0 us at 0.1 us resolution */
 
 typedef struct {
-    int      cpu_id;
-    int      prio;
-    int64_t  interval_ns;
-    int      duration_sec;
-    uint64_t samples;
-    int64_t  min_ns;
-    int64_t  max_ns;
-    int64_t  sum_ns;
-    int      rt_active;
+    int       cpu_id;
+    int       prio;
+    int64_t   interval_ns;
+    int       duration_sec;
+    uint64_t  samples;
+    int64_t   min_ns;
+    int64_t   max_ns;
+    int64_t   sum_ns;
+    int       rt_active;
+    uint32_t *hist;
+    uint64_t  hist_overflow;
 } worker_ctx_t;
 
 static inline int64_t ts_to_ns(const struct timespec *ts) {
@@ -48,6 +51,19 @@ static inline struct timespec ns_to_ts(int64_t ns) {
     ts.tv_sec  = (time_t)(ns / NS_PER_SEC);
     ts.tv_nsec = (long)(ns % NS_PER_SEC);
     return ts;
+}
+
+static double compute_p99_us(const worker_ctx_t *ctx) {
+    if (ctx->samples == 0) return 0.0;
+    uint64_t target = (ctx->samples * 99ULL + 99ULL) / 100ULL;
+    uint64_t acc = 0;
+    for (int b = 0; b < HIST_BINS_100NS; b++) {
+        acc += ctx->hist[b];
+        if (acc >= target) {
+            return (double)b * 0.1;
+        }
+    }
+    return (double)ctx->max_ns / 1000.0;
 }
 
 static void *jitter_worker(void *arg) {
@@ -65,15 +81,19 @@ static void *jitter_worker(void *arg) {
         ctx->rt_active = 1;
     }
 
+    /* Pre-touch histogram pages while mlocked */
+    memset(ctx->hist, 0, HIST_BINS_100NS * sizeof(uint32_t));
+
     struct timespec now_ts;
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
     int64_t next_ns = ts_to_ns(&now_ts) + ctx->interval_ns;
     int64_t end_ns  = ts_to_ns(&now_ts) + (int64_t)ctx->duration_sec * NS_PER_SEC;
 
-    ctx->samples = 0;
-    ctx->min_ns  = INT64_MAX;
-    ctx->max_ns  = 0;
-    ctx->sum_ns  = 0;
+    ctx->samples       = 0;
+    ctx->min_ns        = INT64_MAX;
+    ctx->max_ns        = 0;
+    ctx->sum_ns        = 0;
+    ctx->hist_overflow = 0;
 
     while (next_ns < end_ns) {
         struct timespec target_ts = ns_to_ts(next_ns);
@@ -85,18 +105,22 @@ static void *jitter_worker(void *arg) {
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         int64_t actual_ns = ts_to_ns(&now_ts);
         int64_t lat_ns    = actual_ns - next_ns;
-        if (lat_ns < 0) {
-            lat_ns = 0;
-        }
+        if (lat_ns < 0) lat_ns = 0;
 
         if (lat_ns < ctx->min_ns) ctx->min_ns = lat_ns;
         if (lat_ns > ctx->max_ns) ctx->max_ns = lat_ns;
         ctx->sum_ns += lat_ns;
         ctx->samples++;
 
+        int64_t bin = lat_ns / 100LL;
+        if (bin < HIST_BINS_100NS) {
+            ctx->hist[bin]++;
+        } else {
+            ctx->hist_overflow++;
+        }
+
         next_ns += ctx->interval_ns;
         if (actual_ns > next_ns) {
-            /* Catch up cleanly if a huge SMI/BIOS stall occurred */
             int64_t missed = (actual_ns - next_ns) / ctx->interval_ns + 1;
             next_ns += missed * ctx->interval_ns;
         }
@@ -105,10 +129,33 @@ static void *jitter_worker(void *arg) {
     return NULL;
 }
 
+static int parse_cpulist(const char *spec, int *out_cpus, int max_cpus) {
+    int count = 0;
+    const char *p = spec;
+    while (*p && count < max_cpus) {
+        char *endp = NULL;
+        long a = strtol(p, &endp, 10);
+        if (endp == p) break;
+        p = endp;
+        long b = a;
+        if (*p == '-') {
+            p++;
+            b = strtol(p, &endp, 10);
+            p = endp;
+        }
+        for (long c = a; c <= b && count < max_cpus; c++) {
+            out_cpus[count++] = (int)c;
+        }
+        if (*p == ',') p++;
+    }
+    return count;
+}
+
 int main(int argc, char **argv) {
-    int duration_sec = 30;
-    int prio         = 95;
-    int interval_us  = 250;
+    int duration_sec      = 30;
+    int prio              = 95;
+    int interval_us       = 250;
+    const char *cpu_spec  = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) {
@@ -117,6 +164,8 @@ int main(int argc, char **argv) {
             prio = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
             interval_us = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
+            cpu_spec = argv[++i];
         }
     }
 
@@ -124,54 +173,74 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[WARN] mlockall failed: %s\n", strerror(errno));
     }
 
-    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpus < 1) ncpus = 1;
-    if (ncpus > 128) ncpus = 128;
+    int cpu_list[128];
+    int nworkers = 0;
+    if (cpu_spec) {
+        nworkers = parse_cpulist(cpu_spec, cpu_list, 128);
+    } else {
+        long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpus < 1) ncpus = 1;
+        if (ncpus > 128) ncpus = 128;
+        for (long c = 0; c < ncpus; c++) {
+            cpu_list[nworkers++] = (int)c;
+        }
+    }
 
-    printf("ChronoOS Clean-Room RT Jitter Profiler (TIMER_ABSTIME, interval=%d us, prio=%d, duration=%d s, cpus=%ld)\n",
-           interval_us, prio, duration_sec, ncpus);
+    printf("ChronoOS Clean-Room RT Jitter Profiler (TIMER_ABSTIME, interval=%d us, prio=%d, duration=%d s, threads=%d)\n",
+           interval_us, prio, duration_sec, nworkers);
     fflush(stdout);
 
-    worker_ctx_t *ctxs = (worker_ctx_t *)calloc((size_t)ncpus, sizeof(worker_ctx_t));
-    pthread_t    *tids = (pthread_t *)calloc((size_t)ncpus, sizeof(pthread_t));
+    worker_ctx_t *ctxs = (worker_ctx_t *)calloc((size_t)nworkers, sizeof(worker_ctx_t));
+    pthread_t    *tids = (pthread_t *)calloc((size_t)nworkers, sizeof(pthread_t));
     if (!ctxs || !tids) {
         fprintf(stderr, "Allocation failure\n");
         return 1;
     }
 
-    for (long c = 0; c < ncpus; c++) {
-        ctxs[c].cpu_id       = (int)c;
-        ctxs[c].prio         = prio;
-        ctxs[c].interval_ns  = (int64_t)interval_us * NS_PER_US;
-        ctxs[c].duration_sec = duration_sec;
-        pthread_create(&tids[c], NULL, jitter_worker, &ctxs[c]);
+    for (int i = 0; i < nworkers; i++) {
+        ctxs[i].cpu_id       = cpu_list[i];
+        ctxs[i].prio         = prio;
+        ctxs[i].interval_ns  = (int64_t)interval_us * NS_PER_US;
+        ctxs[i].duration_sec = duration_sec;
+        ctxs[i].hist         = (uint32_t *)calloc(HIST_BINS_100NS, sizeof(uint32_t));
+        if (!ctxs[i].hist) {
+            fprintf(stderr, "Histogram allocation failure\n");
+            return 1;
+        }
+        pthread_create(&tids[i], NULL, jitter_worker, &ctxs[i]);
     }
 
     int64_t global_max_ns = 0;
-    for (long c = 0; c < ncpus; c++) {
-        pthread_join(tids[c], NULL);
-        if (ctxs[c].max_ns > global_max_ns) {
-            global_max_ns = ctxs[c].max_ns;
+    double  global_max_p99 = 0.0;
+    for (int i = 0; i < nworkers; i++) {
+        pthread_join(tids[i], NULL);
+        if (ctxs[i].max_ns > global_max_ns) {
+            global_max_ns = ctxs[i].max_ns;
         }
     }
 
-    printf("------------------------------------------------------------------------\n");
-    printf("CPU   Policy         Samples       Min(us)    Avg(us)    Max(us)\n");
-    printf("------------------------------------------------------------------------\n");
-    for (long c = 0; c < ncpus; c++) {
-        double min_us = ctxs[c].samples ? (double)ctxs[c].min_ns / 1000.0 : 0.0;
-        double avg_us = ctxs[c].samples ? ((double)ctxs[c].sum_ns / (double)ctxs[c].samples) / 1000.0 : 0.0;
-        double max_us = ctxs[c].samples ? (double)ctxs[c].max_ns / 1000.0 : 0.0;
-        printf("T:%-2ld  %-12s %10" PRIu64 "    %8.2f   %8.2f   %8.2f\n",
-               c,
-               ctxs[c].rt_active ? "SCHED_FIFO" : "SCHED_OTHER",
-               ctxs[c].samples,
+    printf("-----------------------------------------------------------------------------------\n");
+    printf("CPU    Policy         Samples       Min(us)    Avg(us)    P99(us)    Max(us)\n");
+    printf("-----------------------------------------------------------------------------------\n");
+    for (int i = 0; i < nworkers; i++) {
+        double min_us = ctxs[i].samples ? (double)ctxs[i].min_ns / 1000.0 : 0.0;
+        double avg_us = ctxs[i].samples ? ((double)ctxs[i].sum_ns / (double)ctxs[i].samples) / 1000.0 : 0.0;
+        double p99_us = compute_p99_us(&ctxs[i]);
+        double max_us = ctxs[i].samples ? (double)ctxs[i].max_ns / 1000.0 : 0.0;
+        if (p99_us > global_max_p99) global_max_p99 = p99_us;
+        printf("CPU%-2d  %-12s %10" PRIu64 "    %8.2f   %8.2f   %8.2f   %8.2f\n",
+               ctxs[i].cpu_id,
+               ctxs[i].rt_active ? "SCHED_FIFO" : "SCHED_OTHER",
+               ctxs[i].samples,
                min_us,
                avg_us,
+               p99_us,
                max_us);
+        free(ctxs[i].hist);
     }
-    printf("------------------------------------------------------------------------\n");
-    printf("WORST_CASE_MAX_JITTER_US: %.2f us\n", (double)global_max_ns / 1000.0);
+    printf("-----------------------------------------------------------------------------------\n");
+    printf("WORST_CASE_P99_JITTER_US: %.2f us | WORST_CASE_MAX_JITTER_US: %.2f us\n",
+           global_max_p99, (double)global_max_ns / 1000.0);
 
     free(tids);
     free(ctxs);

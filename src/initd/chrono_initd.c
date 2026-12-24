@@ -1,0 +1,528 @@
+/*
+ * ChronoOS Sovereign System Supervisor (chrono_initd — PID 1)
+ * Copyright (c) 2026 ChronoOS Project. Proprietary / Clean-Room C99 (0 GPL/LGPL).
+ *
+ * Responsibilities:
+ *   1. Confines Control/OS Plane (PID 1 and all spawned management daemons)
+ *      strictly to physical Cores 0-1 via sched_setaffinity.
+ *   2. Configures all 12 Xeon physical cores (cpu0..cpu11) to 'performance'
+ *      governor, disables RT scheduler throttling, pins eth0 (RTL8111H) IRQs
+ *      to Cores 0-1, and disables Energy-Efficient Ethernet (EEE).
+ *   3. Brings up persistent /etc/chrono configuration, DHCP/static networking,
+ *      OpenSSH (sshd), and the ChronoOS L2/L3 UDP discovery beacon (:50305).
+ *   4. Implements the iTCO_wdt Hardware Watchdog A/B Health-Gate (25s timeout):
+ *      only after verifying eth0 link+IPv4 and sshd listening on TCP :22 does
+ *      chrono_initd commit 'boot_ok=1' + 'active_slot' into grubenv on CHRONO_EFI
+ *      and enter the 5-second watchdog keepalive loop.
+ *   5. Multi-call support: when invoked as 'reboot' or 'poweroff' (PID != 1),
+ *      signals PID 1 for clean filesystem sync, watchdog disarm, and reboot/halt.
+ */
+
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/reboot.h>
+#include <linux/watchdog.h>
+#include <net/if.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_shutdown_action = 0; /* 1 = poweroff, 2 = reboot */
+
+static void on_shutdown_signal(int sig) {
+    if (sig == SIGUSR1) {
+        g_shutdown_action = 1;
+    } else if (sig == SIGUSR2 || sig == SIGINT || sig == SIGTERM) {
+        g_shutdown_action = 2;
+    }
+}
+
+static void log_msg(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    buf[n] = '\n';
+    buf[n + 1] = '\0';
+
+    int kfd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (kfd >= 0) {
+        char kbuf[560];
+        int kn = snprintf(kbuf, sizeof(kbuf), "<6>chrono_initd: %s", buf);
+        if (kn > 0) {
+            ssize_t wr = write(kfd, kbuf, (size_t)kn);
+            (void)wr;
+        }
+        close(kfd);
+    }
+
+    FILE *lf = fopen("/var/log/chrono_initd.log", "a");
+    if (lf) {
+        fputs(buf, lf);
+        fclose(lf);
+    }
+}
+
+static int write_str_file(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_TRUNC | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    size_t len = strlen(val);
+    ssize_t wr = write(fd, val, len);
+    close(fd);
+    return (wr == (ssize_t)len) ? 0 : -1;
+}
+
+static int run_cmd_wait(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int null_fd = open("/dev/null", O_RDWR);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            if (null_fd > 2) close(null_fd);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static pid_t spawn_daemon(const char *log_path, char *const argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setsid();
+        int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            if (null_fd > 2) close(null_fd);
+        }
+        int lfd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (lfd >= 0) {
+            dup2(lfd, STDOUT_FILENO);
+            dup2(lfd, STDERR_FILENO);
+            if (lfd > 2) close(lfd);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    return pid;
+}
+
+static void parse_cmdline(char *slot_out, size_t slot_sz, int *is_trial, int *sim_fault) {
+    snprintf(slot_out, slot_sz, "A");
+    *is_trial  = 0;
+    *sim_fault = 0;
+
+    FILE *f = fopen("/proc/cmdline", "r");
+    if (!f) return;
+    char line[2048] = {0};
+    if (!fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return;
+    }
+    fclose(f);
+
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(line, " \t\r\n", &saveptr); tok; tok = strtok_r(NULL, " \t\r\n", &saveptr)) {
+        if (strncmp(tok, "chrono.slot=", 12) == 0 && tok[12] != '\0') {
+            snprintf(slot_out, slot_sz, "%s", tok + 12);
+        } else if (strcmp(tok, "chrono.trial=1") == 0) {
+            *is_trial = 1;
+        } else if (strcmp(tok, "chrono.simulate_fault=1") == 0) {
+            *sim_fault = 1;
+        }
+    }
+}
+
+static void tune_rt_hardware_and_irqs(void) {
+    /* 1. Disable Linux RT scheduler 95% throttling & swap aggressiveness */
+    write_str_file("/proc/sys/kernel/sched_rt_runtime_us", "-1\n");
+    write_str_file("/proc/sys/vm/swappiness", "0\n");
+
+    /* 2. Force 'performance' frequency governor on all online Xeon physical cores */
+    int gov_cnt = 0;
+    for (int cpu = 0; cpu < 32; cpu++) {
+        char p[128];
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_governor", cpu);
+        if (access(p, W_OK) == 0) {
+            if (write_str_file(p, "performance\n") == 0) {
+                gov_cnt++;
+            }
+        }
+    }
+    log_msg("Set 'performance' governor across %d online physical cores.", gov_cnt);
+
+    /* 3. Pin eth0 (RTL8111H) MSI/MSI-X IRQs and movable system IRQs strictly to Cores 0-1 */
+    DIR *msi_dir = opendir("/sys/class/net/eth0/device/msi_irqs");
+    if (msi_dir) {
+        struct dirent *de;
+        while ((de = readdir(msi_dir)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char irq_path[320];
+            snprintf(irq_path, sizeof(irq_path), "/proc/irq/%s/smp_affinity_list", de->d_name);
+            if (write_str_file(irq_path, "0-1\n") == 0) {
+                log_msg("Pinned eth0 MSI-X IRQ %s -> Cores 0-1", de->d_name);
+            }
+        }
+        closedir(msi_dir);
+    }
+
+    /* Also scan /proc/interrupts for eth0 line in case of legacy/single MSI */
+    FILE *irqs = fopen("/proc/interrupts", "r");
+    if (irqs) {
+        char ln[512];
+        while (fgets(ln, sizeof(ln), irqs)) {
+            if (strstr(ln, "eth0") || strstr(ln, "r8169")) {
+                int irq_num = -1;
+                if (sscanf(ln, " %d:", &irq_num) == 1 && irq_num >= 0) {
+                    char irq_path[128];
+                    snprintf(irq_path, sizeof(irq_path), "/proc/irq/%d/smp_affinity_list", irq_num);
+                    write_str_file(irq_path, "0-1\n");
+                    log_msg("Confirmed eth0 IRQ %d affinity -> Cores 0-1", irq_num);
+                }
+            }
+        }
+        fclose(irqs);
+    }
+
+    /* 4. Disable Energy-Efficient Ethernet (EEE) on eth0 */
+    char *eee_cmd[] = {"/usr/sbin/ethtool", "--set-eee", "eth0", "eee", "off", NULL};
+    run_cmd_wait(eee_cmd);
+}
+
+static int check_eth0_ipv4_ready(char *ip_buf, size_t ip_sz) {
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0) return 0;
+    int ok = 0;
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if ((ifa->ifa_flags & IFF_LOOPBACK) || !(ifa->ifa_flags & IFF_UP)) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        inet_ntop(AF_INET, &sin->sin_addr, ip_buf, (socklen_t)ip_sz);
+        ok = 1;
+        break;
+    }
+    freeifaddrs(ifaddr);
+    return ok;
+}
+
+static int check_sshd_listening(void) {
+    const char *files[] = {"/proc/net/tcp", "/proc/net/tcp6"};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(files[i], "r");
+        if (!f) continue;
+        char ln[512];
+        while (fgets(ln, sizeof(ln), f)) {
+            /* Port 22 = 0x0016, TCP_LISTEN = 0A */
+            if (strstr(ln, ":0016 ") && strstr(ln, " 0A ")) {
+                fclose(f);
+                return 1;
+            }
+        }
+        fclose(f);
+    }
+    return 0;
+}
+
+static void commit_ab_boot_ok(const char *active_slot) {
+    mkdir("/run/chrono_efi", 0755);
+    const char *efi_devs[] = {"/dev/disk/by-label/CHRONO_EFI", "/dev/nvme0n1p1", NULL};
+    int mounted = 0;
+    for (int i = 0; efi_devs[i]; i++) {
+        if (mount(efi_devs[i], "/run/chrono_efi", "vfat", MS_NOATIME, NULL) == 0) {
+            mounted = 1;
+            break;
+        }
+    }
+    if (!mounted) {
+        /* Fallback via busybox/util-linux mount LABEL=CHRONO_EFI */
+        char *m_cmd[] = {"/bin/mount", "-L", "CHRONO_EFI", "/run/chrono_efi", NULL};
+        if (run_cmd_wait(m_cmd) == 0) mounted = 1;
+    }
+    if (!mounted) {
+        log_msg("[WARN] Could not mount CHRONO_EFI to update grubenv (running diskless?).");
+        return;
+    }
+
+    char slot_kv[32];
+    snprintf(slot_kv, sizeof(slot_kv), "active_slot=%s", active_slot);
+    char *set_cmd[] = {
+        "/usr/bin/grub-editenv",
+        "/run/chrono_efi/boot/grub/grubenv",
+        "set",
+        slot_kv,
+        "boot_ok=1",
+        "boot_tries=0",
+        NULL
+    };
+    run_cmd_wait(set_cmd);
+
+    char *unset_cmd[] = {
+        "/usr/bin/grub-editenv",
+        "/run/chrono_efi/boot/grub/grubenv",
+        "unset",
+        "try_slot",
+        "simulate_fault",
+        NULL
+    };
+    run_cmd_wait(unset_cmd);
+
+    sync();
+    umount("/run/chrono_efi");
+    log_msg("[HEALTH_GATE] Committed boot_ok=1 & active_slot=%s to CHRONO_EFI grubenv (ESP unmounted).", active_slot);
+}
+
+int main(int argc, char **argv) {
+    /* Multi-call client mode: /sbin/reboot or /sbin/poweroff when PID != 1 */
+    const char *prog = strrchr(argv[0], '/');
+    prog = prog ? (prog + 1) : argv[0];
+
+    if (getpid() != 1) {
+        if (strcmp(prog, "reboot") == 0 || (argc > 1 && strcmp(argv[1], "reboot") == 0)) {
+            sync();
+            kill(1, SIGUSR2);
+            return 0;
+        }
+        if (strcmp(prog, "poweroff") == 0 || strcmp(prog, "halt") == 0 ||
+            (argc > 1 && strcmp(argv[1], "poweroff") == 0)) {
+            sync();
+            kill(1, SIGUSR1);
+            return 0;
+        }
+        fprintf(stderr, "chrono_initd must run as PID 1 (or invoked as reboot/poweroff).\n");
+        return 1;
+    }
+
+    /* 1. Pin PID 1 (and all inherited management children) strictly to Cores 0-1 */
+    cpu_set_t mgmt_cpus;
+    CPU_ZERO(&mgmt_cpus);
+    CPU_SET(0, &mgmt_cpus);
+    CPU_SET(1, &mgmt_cpus);
+    sched_setaffinity(0, sizeof(mgmt_cpus), &mgmt_cpus);
+
+    /* 2. Ensure core virtual filesystems & runtime directories exist */
+    mkdir("/proc", 0555);
+    mkdir("/sys", 0555);
+    mkdir("/dev", 0755);
+    mount("proc", "/proc", "proc", MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL);
+    mount("sysfs", "/sys", "sysfs", MS_NOEXEC | MS_NOSUID | MS_NODEV, NULL);
+    mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755");
+    mkdir("/dev/pts", 0755);
+    mkdir("/dev/shm", 01777);
+    mount("devpts", "/dev/pts", "devpts", MS_NOEXEC | MS_NOSUID, "gid=5,mode=0620");
+    mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+    mkdir("/run", 0755);
+    mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755,size=128M");
+    mkdir("/tmp", 01777);
+    mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=16G");
+    mkdir("/var", 0755);
+    mkdir("/var/log", 0755);
+    mkdir("/var/empty", 0755);
+    chown("/var/empty", 0, 0);
+    chmod("/var/empty", 0755);
+    mkdir("/run/sshd", 0755);
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_shutdown_signal;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR2, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    /* Enable Ctrl-Alt-Del to send SIGINT to PID 1 instead of hard instant reset */
+    reboot(LINUX_REBOOT_CMD_CAD_OFF);
+
+    char slot[16] = "A";
+    int is_trial = 0, sim_fault = 0;
+    parse_cmdline(slot, sizeof(slot), &is_trial, &sim_fault);
+
+    const char *hname = "chrono-os";
+    sethostname(hname, strlen(hname));
+    log_msg("=== ChronoOS Sovereign Supervisor v0.1.0 Starting (Slot=%s, Trial=%d, SimFault=%d) ===",
+            slot, is_trial, sim_fault);
+
+    /* 3. Open and arm Lynx Point iTCO_wdt hardware watchdog (/dev/watchdog0) */
+    int wd_fd = open("/dev/watchdog0", O_WRONLY | O_CLOEXEC);
+    if (wd_fd < 0) {
+        wd_fd = open("/dev/watchdog", O_WRONLY | O_CLOEXEC);
+    }
+    int wd_timeout = sim_fault ? 15 : 25;
+    if (wd_fd >= 0) {
+        ioctl(wd_fd, WDIOC_SETTIMEOUT, &wd_timeout);
+        int actual_to = 0;
+        ioctl(wd_fd, WDIOC_GETTIMEOUT, &actual_to);
+        log_msg("Armed hardware watchdog iTCO_wdt (fd=%d, timeout=%ds).", wd_fd, actual_to ? actual_to : wd_timeout);
+    } else {
+        log_msg("[WARN] Could not open /dev/watchdog0: %s", strerror(errno));
+    }
+
+    /* Simulated Fault Mode for Step 5.3 A/B Watchdog Rollback Verification */
+    if (sim_fault) {
+        log_msg("[WATCHDOG_ROLLBACK_TEST] chrono.simulate_fault=1 active on Slot %s! Withholding keepalive so iTCO_wdt resets into fallback Slot!", slot);
+        sync();
+        for (int s = 0; s < 22; s++) {
+            sleep(1);
+        }
+        /* Safety backstop if board TCO strap did not assert hard reset after 22s */
+        log_msg("[WATCHDOG_ROLLBACK_TEST] Triggering kernel hard reboot fallback after watchdog window.");
+        reboot(RB_AUTOBOOT);
+        for (;;) pause();
+    }
+
+    /* 4. Tune 12 Xeon cores, RT scheduler, and eth0 IRQ affinity */
+    tune_rt_hardware_and_irqs();
+
+    /* 5. Bring up loopback and wired Ethernet (DHCP via udhcpc) */
+    {
+        char *lo_up[]  = {"/sbin/ip", "link", "set", "lo", "up", NULL};
+        char *lo_ip[]  = {"/sbin/ip", "addr", "add", "127.0.0.1/8", "dev", "lo", NULL};
+        char *eth_up[] = {"/sbin/ip", "link", "set", "eth0", "up", NULL};
+        run_cmd_wait(lo_up);
+        run_cmd_wait(lo_ip);
+        run_cmd_wait(eth_up);
+
+        char *dhcp_cmd[] = {
+            "/bin/busybox", "udhcpc",
+            "-i", "eth0",
+            "-b", "-t", "8", "-T", "2", "-A", "5",
+            "-x", "hostname:chrono-os",
+            "-p", "/run/udhcpc.eth0.pid",
+            NULL
+        };
+        run_cmd_wait(dhcp_cmd);
+    }
+
+    /* 6. Synchronize persistent SSH host keys & authorized_keys from /etc/chrono */
+    mkdir("/etc/chrono", 0755);
+    mkdir("/etc/chrono/ssh", 0700);
+    mkdir("/root", 0700);
+    mkdir("/root/.ssh", 0700);
+    chmod("/root", 0700);
+    chmod("/root/.ssh", 0700);
+
+    if (access("/etc/chrono/ssh/ssh_host_ed25519_key", R_OK) == 0) {
+        char *cp_keys[] = {"/bin/sh", "-c", "cp -f /etc/chrono/ssh/ssh_host_* /etc/ssh/ && chmod 600 /etc/ssh/ssh_host_*_key && chmod 644 /etc/ssh/ssh_host_*.pub", NULL};
+        run_cmd_wait(cp_keys);
+    } else {
+        char *gen_keys[] = {"/usr/bin/ssh-keygen", "-A", NULL};
+        run_cmd_wait(gen_keys);
+        char *save_keys[] = {"/bin/sh", "-c", "cp -f /etc/ssh/ssh_host_* /etc/chrono/ssh/ 2>/dev/null; sync", NULL};
+        run_cmd_wait(save_keys);
+    }
+
+    if (access("/etc/chrono/ssh/authorized_keys", R_OK) == 0) {
+        char *cp_auth[] = {"/bin/sh", "-c", "cp -f /etc/chrono/ssh/authorized_keys /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys", NULL};
+        run_cmd_wait(cp_auth);
+    }
+
+    /* 7. Launch supervised OpenSSH daemon and ChronoOS UDP discovery beacon */
+    char *sshd_argv[]   = {"/usr/sbin/sshd", "-D", "-e", NULL};
+    char *beacon_argv[] = {"/usr/local/bin/chrono_beacon", NULL};
+    pid_t sshd_pid      = spawn_daemon("/var/log/sshd.log", sshd_argv);
+    pid_t beacon_pid    = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
+    log_msg("Spawned sshd (pid=%d) and chrono_beacon (pid=%d) on Cores 0-1.", (int)sshd_pid, (int)beacon_pid);
+
+    /* 8. A/B Health-Gate Verification Window (within 25s iTCO_wdt timeout!) */
+    int health_committed = 0;
+    char ip_str[64] = {0};
+    for (int attempt = 0; attempt < 40; attempt++) {
+        int net_ok = check_eth0_ipv4_ready(ip_str, sizeof(ip_str));
+        int ssh_ok = check_sshd_listening();
+        if (net_ok && ssh_ok) {
+            log_msg("[HEALTH_GATE] System self-test PASSED in %.1fs (eth0=%s, sshd=LISTEN :22).",
+                    (double)attempt * 0.5, ip_str);
+            if (wd_fd >= 0) {
+                int dummy = 0;
+                ioctl(wd_fd, WDIOC_KEEPALIVE, &dummy);
+            }
+            commit_ab_boot_ok(slot);
+            char status_buf[256];
+            snprintf(status_buf, sizeof(status_buf),
+                     "STATE=HEALTHY\nACTIVE_SLOT=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     slot, is_trial, ip_str, wd_timeout);
+            write_str_file("/run/chrono_status", status_buf);
+            health_committed = 1;
+            break;
+        }
+        struct timespec ts = {0, 500000000L}; /* 500 ms */
+        nanosleep(&ts, NULL);
+    }
+
+    if (!health_committed) {
+        log_msg("[HEALTH_GATE_FAIL] Network/SSH did not pass within 20s! Withholding watchdog keepalive for hardware rollback!");
+    }
+
+    /* 9. Steady-State PID 1 Supervisor & 5-Second Watchdog Keepalive Loop */
+    time_t last_wd_feed = 0;
+    while (!g_shutdown_action) {
+        int st = 0;
+        pid_t dead;
+        while ((dead = waitpid(-1, &st, WNOHANG)) > 0) {
+            if (dead == sshd_pid && !g_shutdown_action) {
+                log_msg("[SUPERVISOR] sshd exited; respawning...");
+                sshd_pid = spawn_daemon("/var/log/sshd.log", sshd_argv);
+            } else if (dead == beacon_pid && !g_shutdown_action) {
+                log_msg("[SUPERVISOR] chrono_beacon exited; respawning...");
+                beacon_pid = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
+            }
+        }
+
+        time_t now = time(NULL);
+        if (health_committed && wd_fd >= 0 && (now - last_wd_feed) >= 5) {
+            int dummy = 0;
+            ioctl(wd_fd, WDIOC_KEEPALIVE, &dummy);
+            last_wd_feed = now;
+        }
+
+        struct timespec sleep_ts = {1, 0};
+        nanosleep(&sleep_ts, NULL);
+    }
+
+    /* 10. Clean Graceful Shutdown / Reboot Sequence */
+    log_msg("Initiating graceful %s...", (g_shutdown_action == 1) ? "POWEROFF" : "REBOOT");
+    if (sshd_pid > 0) kill(sshd_pid, SIGTERM);
+    if (beacon_pid > 0) kill(beacon_pid, SIGTERM);
+    usleep(300000);
+
+    if (wd_fd >= 0) {
+        /* Disarm iTCO_wdt cleanly via V magic close before intentional reboot/halt */
+        ssize_t wr = write(wd_fd, "V", 1);
+        (void)wr;
+        close(wd_fd);
+    }
+
+    sync();
+    umount("/var/rec");
+    umount("/etc/chrono");
+    sync();
+
+    if (g_shutdown_action == 1) {
+        reboot(RB_POWER_OFF);
+    } else {
+        reboot(RB_AUTOBOOT);
+    }
+    for (;;) pause();
+}
