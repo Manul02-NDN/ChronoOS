@@ -16,7 +16,9 @@ build/
 *.bundle
 *.apkovl.tar.gz
 
-# Editor & OS temporary files
+# Editor, Python bytecode & OS temporary files
+__pycache__/
+*.pyc
 .vs/
 .vscode/
 .DS_Store

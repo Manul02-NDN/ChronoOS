@@ -13,16 +13,25 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../../include/chrono/chrono_shm.h"
+
+static ChronoSharedBus *g_shm_bus       = NULL;
+static atomic_int       g_workers_ready = 0;
+static atomic_int       g_start_gate    = 0;
 
 #define NS_PER_SEC    1000000000LL
 #define NS_PER_US     1000LL
@@ -81,8 +90,13 @@ static void *jitter_worker(void *arg) {
         ctx->rt_active = 1;
     }
 
-    /* Pre-touch histogram pages while mlocked */
+    /* Pre-touch histogram pages while mlocked, then synchronize at startup barrier
+     * so main()'s pthread_create/mprotect guard-page TLB shootdowns finish before t=0 */
     memset(ctx->hist, 0, HIST_BINS_100NS * sizeof(uint32_t));
+    atomic_fetch_add_explicit(&g_workers_ready, 1, memory_order_release);
+    while (atomic_load_explicit(&g_start_gate, memory_order_acquire) == 0) {
+        sched_yield();
+    }
 
     struct timespec now_ts;
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
@@ -117,6 +131,20 @@ static void *jitter_worker(void *arg) {
             ctx->hist[bin]++;
         } else {
             ctx->hist_overflow++;
+        }
+
+        /* Wait-free O(1) atomic publish to /dev/shm/chrono_bus_v1 every 4096 wakeups (~1s).
+         * CRITICAL HARD-RT RULE: NEVER scan the 80 KiB histogram inside the RT loop because
+         * 80 KiB > Haswell-EP 32 KiB L1D cache and would evict 100% of L1D! */
+        if (g_shm_bus && ctx->cpu_id >= 0 && ctx->cpu_id < CHRONO_MAX_CORES &&
+            ((ctx->samples & 4095ULL) == 0ULL)) {
+            ChronoRtJitterCell *jc = &g_shm_bus->rt_jitter[ctx->cpu_id];
+            uint32_t avg_ns = (uint32_t)(ctx->sum_ns / (int64_t)ctx->samples);
+            atomic_store_explicit(&jc->min_ns, (uint32_t)ctx->min_ns, memory_order_relaxed);
+            atomic_store_explicit(&jc->avg_ns, avg_ns, memory_order_relaxed);
+            atomic_store_explicit(&jc->max_ns, (uint32_t)ctx->max_ns, memory_order_relaxed);
+            atomic_store_explicit(&jc->samples, ctx->samples, memory_order_relaxed);
+            atomic_store_explicit(&jc->updated_mono_ns, (uint64_t)actual_ns, memory_order_release);
         }
 
         next_ns += ctx->interval_ns;
@@ -169,6 +197,26 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Optionally attach to live ChronoOS SHM IPC bus before mlockall */
+    {
+        int sfd = open(CHRONO_SHM_FS_PATH, O_RDWR | O_CLOEXEC);
+        if (sfd >= 0) {
+            struct stat st;
+            if (fstat(sfd, &st) == 0 && (size_t)st.st_size >= sizeof(ChronoSharedBus)) {
+                void *mp = mmap(NULL, sizeof(ChronoSharedBus), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+                if (mp != MAP_FAILED) {
+                    ChronoSharedBus *cand = (ChronoSharedBus *)mp;
+                    if (cand->magic == CHRONO_SHM_MAGIC) {
+                        g_shm_bus = cand;
+                    } else {
+                        munmap(mp, sizeof(ChronoSharedBus));
+                    }
+                }
+            }
+            close(sfd);
+        }
+    }
+
     if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
         fprintf(stderr, "[WARN] mlockall failed: %s\n", strerror(errno));
     }
@@ -210,6 +258,12 @@ int main(int argc, char **argv) {
         pthread_create(&tids[i], NULL, jitter_worker, &ctxs[i]);
     }
 
+    while (atomic_load_explicit(&g_workers_ready, memory_order_acquire) < nworkers) {
+        usleep(1000);
+    }
+    usleep(2000);
+    atomic_store_explicit(&g_start_gate, 1, memory_order_release);
+
     int64_t global_max_ns = 0;
     double  global_max_p99 = 0.0;
     for (int i = 0; i < nworkers; i++) {
@@ -236,6 +290,17 @@ int main(int argc, char **argv) {
                avg_us,
                p99_us,
                max_us);
+        if (g_shm_bus && ctxs[i].cpu_id >= 0 && ctxs[i].cpu_id < CHRONO_MAX_CORES && ctxs[i].samples > 0) {
+            struct timespec ets;
+            clock_gettime(CLOCK_MONOTONIC, &ets);
+            ChronoRtJitterCell *jc = &g_shm_bus->rt_jitter[ctxs[i].cpu_id];
+            atomic_store_explicit(&jc->min_ns, (uint32_t)ctxs[i].min_ns, memory_order_relaxed);
+            atomic_store_explicit(&jc->avg_ns, (uint32_t)(avg_us * 1000.0), memory_order_relaxed);
+            atomic_store_explicit(&jc->p99_ns, (uint32_t)(p99_us * 1000.0), memory_order_relaxed);
+            atomic_store_explicit(&jc->max_ns, (uint32_t)ctxs[i].max_ns, memory_order_relaxed);
+            atomic_store_explicit(&jc->samples, ctxs[i].samples, memory_order_relaxed);
+            atomic_store_explicit(&jc->updated_mono_ns, (uint64_t)ts_to_ns(&ets), memory_order_release);
+        }
         free(ctxs[i].hist);
     }
     printf("-----------------------------------------------------------------------------------\n");

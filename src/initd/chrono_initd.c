@@ -27,6 +27,7 @@
 #include <linux/reboot.h>
 #include <linux/watchdog.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -36,6 +37,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -157,11 +159,20 @@ static void parse_cmdline(char *slot_out, size_t slot_sz, int *is_trial, int *si
 }
 
 static void tune_rt_hardware_and_irqs(void) {
-    /* 1. Disable Linux RT scheduler 95% throttling & swap aggressiveness */
+    /* 1. Disable Linux RT scheduler 95% throttling, Linux 6.12 tmigr timer migration (keeps nohz_full
+     *    hrtimers on each RT core's local x2APIC timer instead of migrating to CPU 0), swap, vmstat 1Hz
+     *    shepherd, smooth 4MB dirty writeback, and confine unbound workqueues strictly to Cores 0-1 */
     write_str_file("/proc/sys/kernel/sched_rt_runtime_us", "-1\n");
+    write_str_file("/proc/sys/kernel/timer_migration", "0\n");
     write_str_file("/proc/sys/vm/swappiness", "0\n");
+    write_str_file("/proc/sys/vm/stat_interval", "120\n");
+    write_str_file("/proc/sys/vm/dirty_background_bytes", "4194304\n");
+    write_str_file("/proc/sys/vm/dirty_bytes", "16777216\n");
+    write_str_file("/sys/devices/virtual/workqueue/cpumask", "3\n");
+    write_str_file("/sys/devices/system/cpu/intel_pstate/min_perf_pct", "100\n");
 
-    /* 2. Force 'performance' frequency governor on all online Xeon physical cores */
+    /* 2. Force 'performance' governor, lock scaling_min_freq = max, and disable C1 MWAIT across all 12 Xeon cores
+     *    to prevent Haswell-EP PCU C1/Turbo ring-bus voltage-frequency transition stalls (~10 us) on RT Cores 4-9! */
     int gov_cnt = 0;
     for (int cpu = 0; cpu < 32; cpu++) {
         char p[128];
@@ -170,9 +181,24 @@ static void tune_rt_hardware_and_irqs(void) {
             if (write_str_file(p, "performance\n") == 0) {
                 gov_cnt++;
             }
+            char maxp[128], minp[128], fbuf[64] = {0};
+            snprintf(maxp, sizeof(maxp), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+            snprintf(minp, sizeof(minp), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_min_freq", cpu);
+            FILE *mf = fopen(maxp, "r");
+            if (mf) {
+                if (fgets(fbuf, sizeof(fbuf), mf)) {
+                    write_str_file(minp, fbuf);
+                }
+                fclose(mf);
+            }
+        }
+        char c1p[128];
+        snprintf(c1p, sizeof(c1p), "/sys/devices/system/cpu/cpu%d/cpuidle/state1/disable", cpu);
+        if (access(c1p, W_OK) == 0) {
+            write_str_file(c1p, "1\n");
         }
     }
-    log_msg("Set 'performance' governor across %d online physical cores.", gov_cnt);
+    log_msg("Locked 'performance' governor, max P-state & pure C0 POLL idle across %d physical cores.", gov_cnt);
 
     /* 3. Pin eth0 (RTL8111H) MSI/MSI-X IRQs and movable system IRQs strictly to Cores 0-1 */
     DIR *msi_dir = opendir("/sys/class/net/eth0/device/msi_irqs");
@@ -246,7 +272,46 @@ static int check_sshd_listening(void) {
     return 0;
 }
 
-static void commit_ab_boot_ok(const char *active_slot) {
+static int check_remoted_health(void) {
+    if (access("/usr/sbin/chrono_remoted", X_OK) != 0) {
+        return 1;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+
+    struct timeval tv;
+    tv.tv_sec  = 0;
+    tv.tv_usec = 400000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family      = AF_INET;
+    sin.sin_port        = htons(8080);
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (connect(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0) {
+        close(fd);
+        return 0;
+    }
+
+    const char *req = "GET /api/v1/health HTTP/1.0\r\nHost: localhost\r\n\r\n";
+    if (send(fd, req, strlen(req), MSG_NOSIGNAL) <= 0) {
+        close(fd);
+        return 0;
+    }
+
+    char resp[512];
+    ssize_t n = recv(fd, resp, sizeof(resp) - 1, 0);
+    close(fd);
+    if (n <= 0) return 0;
+    resp[n] = '\0';
+    return (strstr(resp, "200 OK") != NULL && strstr(resp, "\"ok\":true") != NULL) ? 1 : 0;
+}
+
+static void commit_ab_boot_ok(const char *active_slot, char *rollback_out, size_t rb_sz) {
+    if (rb_sz > 0) rollback_out[0] = '\0';
     mkdir("/run/chrono_efi", 0755);
     const char *efi_devs[] = {"/dev/disk/by-label/CHRONO_EFI", "/dev/nvme0n1p1", NULL};
     int mounted = 0;
@@ -264,6 +329,21 @@ static void commit_ab_boot_ok(const char *active_slot) {
     if (!mounted) {
         log_msg("[WARN] Could not mount CHRONO_EFI to update grubenv (running diskless?).");
         return;
+    }
+
+    FILE *ge = fopen("/run/chrono_efi/boot/grub/grubenv", "r");
+    if (ge) {
+        char gln[256];
+        while (fgets(gln, sizeof(gln), ge)) {
+            if (strncmp(gln, "last_rollback_from=", 19) == 0 && rb_sz >= 2) {
+                char c = gln[19];
+                if (c == 'A' || c == 'B') {
+                    rollback_out[0] = c;
+                    rollback_out[1] = '\0';
+                }
+            }
+        }
+        fclose(ge);
     }
 
     char slot_kv[32];
@@ -338,6 +418,7 @@ int main(int argc, char **argv) {
     mkdir("/tmp", 01777);
     mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777,size=16G");
     mkdir("/var", 0755);
+    symlink("/run", "/var/run");
     mkdir("/var/log", 0755);
     mkdir("/var/empty", 0755);
     chown("/var/empty", 0, 0);
@@ -361,7 +442,7 @@ int main(int argc, char **argv) {
 
     const char *hname = "chrono-os";
     sethostname(hname, strlen(hname));
-    log_msg("=== ChronoOS Sovereign Supervisor v0.1.0 Starting (Slot=%s, Trial=%d, SimFault=%d) ===",
+    log_msg("=== ChronoOS Sovereign Supervisor v0.2.0-remote-plane Starting (Slot=%s, Trial=%d, SimFault=%d) ===",
             slot, is_trial, sim_fault);
 
     /* 3. Open and arm Lynx Point iTCO_wdt hardware watchdog (/dev/watchdog0) */
@@ -438,31 +519,39 @@ int main(int argc, char **argv) {
         run_cmd_wait(cp_auth);
     }
 
-    /* 7. Launch supervised OpenSSH daemon and ChronoOS UDP discovery beacon */
-    char *sshd_argv[]   = {"/usr/sbin/sshd", "-D", "-e", NULL};
-    char *beacon_argv[] = {"/usr/local/bin/chrono_beacon", NULL};
-    pid_t sshd_pid      = spawn_daemon("/var/log/sshd.log", sshd_argv);
-    pid_t beacon_pid    = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
-    log_msg("Spawned sshd (pid=%d) and chrono_beacon (pid=%d) on Cores 0-1.", (int)sshd_pid, (int)beacon_pid);
+    /* 7. Launch supervised OpenSSH daemon, UDP discovery beacon, and chrono_remoted on Cores 0-1 */
+    char *sshd_argv[]    = {"/usr/sbin/sshd", "-D", "-e", NULL};
+    char *beacon_argv[]  = {"/usr/local/bin/chrono_beacon", NULL};
+    char *remoted_argv[] = {"/usr/sbin/chrono_remoted", NULL};
+    pid_t sshd_pid       = spawn_daemon("/var/log/sshd.log", sshd_argv);
+    pid_t beacon_pid     = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
+    pid_t remoted_pid    = -1;
+    if (access("/usr/sbin/chrono_remoted", X_OK) == 0) {
+        remoted_pid = spawn_daemon("/var/log/chrono_remoted.log", remoted_argv);
+    }
+    log_msg("Spawned sshd (pid=%d), chrono_beacon (pid=%d), chrono_remoted (pid=%d) on Cores 0-1.",
+            (int)sshd_pid, (int)beacon_pid, (int)remoted_pid);
 
     /* 8. A/B Health-Gate Verification Window (within 25s iTCO_wdt timeout!) */
     int health_committed = 0;
     char ip_str[64] = {0};
+    char rb_from[4] = {0};
     for (int attempt = 0; attempt < 40; attempt++) {
-        int net_ok = check_eth0_ipv4_ready(ip_str, sizeof(ip_str));
-        int ssh_ok = check_sshd_listening();
-        if (net_ok && ssh_ok) {
-            log_msg("[HEALTH_GATE] System self-test PASSED in %.1fs (eth0=%s, sshd=LISTEN :22).",
+        int net_ok     = check_eth0_ipv4_ready(ip_str, sizeof(ip_str));
+        int ssh_ok     = check_sshd_listening();
+        int remoted_ok = check_remoted_health();
+        if (net_ok && ssh_ok && remoted_ok) {
+            log_msg("[HEALTH_GATE] System self-test PASSED in %.1fs (eth0=%s, sshd=:22, chrono_remoted=:8080/health OK).",
                     (double)attempt * 0.5, ip_str);
             if (wd_fd >= 0) {
                 int dummy = 0;
                 ioctl(wd_fd, WDIOC_KEEPALIVE, &dummy);
             }
-            commit_ab_boot_ok(slot);
-            char status_buf[256];
+            commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
+            char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nACTIVE_SLOT=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
-                     slot, is_trial, ip_str, wd_timeout);
+                     "STATE=HEALTHY\nVERSION=0.2.0-remote-plane\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;
             break;
@@ -472,7 +561,7 @@ int main(int argc, char **argv) {
     }
 
     if (!health_committed) {
-        log_msg("[HEALTH_GATE_FAIL] Network/SSH did not pass within 20s! Withholding watchdog keepalive for hardware rollback!");
+        log_msg("[HEALTH_GATE_FAIL] Network/SSH/chrono_remoted did not pass within 20s! Withholding watchdog keepalive for hardware rollback!");
     }
 
     /* 9. Steady-State PID 1 Supervisor & 5-Second Watchdog Keepalive Loop */
@@ -487,6 +576,9 @@ int main(int argc, char **argv) {
             } else if (dead == beacon_pid && !g_shutdown_action) {
                 log_msg("[SUPERVISOR] chrono_beacon exited; respawning...");
                 beacon_pid = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
+            } else if (dead == remoted_pid && !g_shutdown_action) {
+                log_msg("[SUPERVISOR] chrono_remoted exited; respawning...");
+                remoted_pid = spawn_daemon("/var/log/chrono_remoted.log", remoted_argv);
             }
         }
 
@@ -503,6 +595,7 @@ int main(int argc, char **argv) {
 
     /* 10. Clean Graceful Shutdown / Reboot Sequence */
     log_msg("Initiating graceful %s...", (g_shutdown_action == 1) ? "POWEROFF" : "REBOOT");
+    if (remoted_pid > 0) kill(remoted_pid, SIGTERM);
     if (sshd_pid > 0) kill(sshd_pid, SIGTERM);
     if (beacon_pid > 0) kill(beacon_pid, SIGTERM);
     usleep(300000);

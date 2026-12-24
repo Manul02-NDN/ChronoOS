@@ -1,0 +1,366 @@
+/*
+ * ChronoOS Lock-Free Shared Memory IPC Bus (/dev/shm/chrono_bus_v1)
+ * Copyright (c) 2026 ChronoOS Project. Clean-Room C99 / C++20 Header (0 GPL/LGPL).
+ *
+ * Architectural Contract:
+ *   - Connects Control/WAN Plane (Cores 0-1, chrono_remoted) with Hard-RT Audio
+ *     Plane (Cores 4-9, ulac_hubd / BroadcastDAW / chrono_cyclictest) and Async
+ *     Blackbox Storage Plane (Cores 10-11).
+ *   - Fixed size, 64-byte cache-line aligned, ZERO mutexes, ZERO heap allocations.
+ *   - Telemetry Plane: 60-100 Hz SeqLock snapshot (wait-free writer, lock-free readers).
+ *   - Control Plane  : Lock-free bounded MPSC Vyukov ring (256 x 64B command slots).
+ *   - Audit Plane    : Lock-free monotonic event ring (128 x 192B structured events).
+ */
+
+#ifndef CHRONO_SHM_H
+#define CHRONO_SHM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+#include <atomic>
+#define CHRONO_ALIGN64 alignas(64)
+#define CHRONO_ATOMIC(T) std::atomic<T>
+#else
+#include <stdatomic.h>
+#define CHRONO_ALIGN64 __attribute__((aligned(64)))
+#define CHRONO_ATOMIC(T) _Atomic T
+#endif
+
+#define CHRONO_SHM_PATH          "/chrono_bus_v1"
+#define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
+#define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
+#define CHRONO_SHM_VERSION       0x00020000U           /* v0.2.0 */
+
+#define CHRONO_MAX_CORES         16
+#define CHRONO_ACTIVE_XEON_CORES 12
+#define CHRONO_MAX_AUDIO_CH      256
+#define CHRONO_MAX_AUX_BUSES     16
+#define CHRONO_AUX_QUICK_STEMS   32
+#define CHRONO_CMD_RING_CAPACITY 256
+#define CHRONO_EVT_RING_CAPACITY 128
+
+/*RF64 260-ch 24-bit @ 48 kHz = 260 * 3 * 48000 = 37,440,000 bytes/sec */
+#define CHRONO_RF64_260CH_BYTES_PER_SEC 37440000ULL
+
+/* Core Plane Roles */
+enum ChronoCorePlane {
+    CHRONO_PLANE_CONTROL_WAN   = 0, /* Cores 0-1  : OS, chrono_remoted, WireGuard, SSH */
+    CHRONO_PLANE_NIC_DMA       = 1, /* Cores 2-3  : AoIP NIC DMA & packet queues */
+    CHRONO_PLANE_HARD_RT_AUDIO = 2, /* Cores 4-9  : Hard-RT Audio & DSP (SCHED_FIFO 92-98) */
+    CHRONO_PLANE_ASYNC_STORAGE = 3  /* Cores 10-11: NVMe XFS RF64 Blackbox & staging */
+};
+
+/* WAN Route & NAT Traversal States */
+enum ChronoWanRoute {
+    CHRONO_WAN_PRIMARY_LAN    = 0,
+    CHRONO_WAN_BACKUP_USB     = 1
+};
+
+enum ChronoNatState {
+    CHRONO_NAT_DISABLED       = 0,
+    CHRONO_NAT_PROBING        = 1,
+    CHRONO_NAT_DIRECT_P2P     = 2,
+    CHRONO_NAT_RELAY_FALLBACK = 3
+};
+
+/* Phase-3 Audio Engine & Recorder States */
+enum ChronoHubState {
+    CHRONO_HUB_OFFLINE          = 0,
+    CHRONO_HUB_STANDBY          = 1,
+    CHRONO_HUB_LOCKED_STREAMING = 2,
+    CHRONO_HUB_LINK_GAP         = 3
+};
+
+enum ChronoRecState {
+    CHRONO_REC_STOPPED       = 0,
+    CHRONO_REC_PREROLL_ARMED = 1,
+    CHRONO_REC_RECORDING     = 2,
+    CHRONO_REC_MIRROR_FAULT  = 3
+};
+
+/* Control -> RT Command Opcodes */
+enum ChronoCmdOpcode {
+    CHRONO_CMD_NOP             = 0,
+    CHRONO_CMD_SET_ON_AIR_LOCK = 1, /* param_u32[0] = 0 or 1 */
+    CHRONO_CMD_SET_AUX_MASTER  = 2, /* param_u32[0] = bus (1..16), param_i32[0] = gain_x10 */
+    CHRONO_CMD_SET_AUX_SEND    = 3, /* param_u32[0] = bus (1..16), param_u32[1] = ch (0..31), param_i32[0] = gain_x10 */
+    CHRONO_CMD_SET_PFL_CHANNEL = 4, /* param_u32[0] = ch (0..255) */
+    CHRONO_CMD_SET_MATRIX_XP   = 5, /* param_u32[0] = src_ch, param_u32[1] = dst_ch, param_i32[0] = gain_x10 */
+    CHRONO_CMD_REC_TRANSPORT   = 6, /* param_u32[0] = ChronoRecState */
+    CHRONO_CMD_ENGINE_STOP     = 7  /* Blocked by 423 Locked when on_air_locked == 1 */
+};
+
+/* Event Severity */
+enum ChronoEventLevel {
+    CHRONO_EVT_INFO     = 0,
+    CHRONO_EVT_WARN     = 1,
+    CHRONO_EVT_SECURITY = 2,
+    CHRONO_EVT_CRITICAL = 3
+};
+
+/* Per-Core Hardware & RT Jitter Telemetry */
+typedef struct ChronoCoreMetrics {
+    uint8_t  core_id;
+    uint8_t  online;
+    uint8_t  plane_role;      /* ChronoCorePlane */
+    uint8_t  reserved0;
+    uint16_t usage_permille;  /* 0..1000 => 0.0%..100.0% */
+    uint16_t freq_mhz;        /* Current scaling_cur_freq / cpuinfo MHz */
+    int32_t  temp_mc;         /* coretemp millidegrees C (e.g., 36000 = 36.0 C) */
+    uint32_t jitter_min_ns;   /* Live RT wakeup jitter min (ns) */
+    uint32_t jitter_avg_ns;   /* Live RT wakeup jitter avg (ns) */
+    uint32_t jitter_p99_ns;   /* Live RT wakeup jitter P99 (ns) */
+    uint32_t jitter_max_ns;   /* Live RT wakeup jitter max (ns) */
+    uint64_t jitter_samples;  /* Total wakeup samples measured */
+} ChronoCoreMetrics;
+
+/* Direct Atomic RT Jitter Mailboxes (128-byte aligned to defeat Intel Haswell-EP L2 adjacent-line prefetcher false sharing) */
+typedef struct CHRONO_ALIGN64 ChronoRtJitterCell {
+    CHRONO_ATOMIC(uint32_t) min_ns;
+    CHRONO_ATOMIC(uint32_t) avg_ns;
+    CHRONO_ATOMIC(uint32_t) p99_ns;
+    CHRONO_ATOMIC(uint32_t) max_ns;
+    CHRONO_ATOMIC(uint64_t) samples;
+    CHRONO_ATOMIC(uint64_t) updated_mono_ns;
+    uint8_t pad[96];
+} ChronoRtJitterCell;
+
+/* 60-100 Hz SeqLock Telemetry Snapshot Payload */
+typedef struct ChronoTelemetryFrame {
+    /* 1. System Passport & A/B Boot State */
+    char     os_version[32];
+    char     kernel_release[48];
+    char     hostname[32];
+    char     active_slot;          /* 'A' or 'B' */
+    char     standby_slot;         /* 'B' or 'A' */
+    char     last_rollback_from;   /* 'A', 'B', or '\0' */
+    uint8_t  boot_ok;              /* 1 once iTCO_wdt Health-Gate passed */
+    uint8_t  is_trial_boot;        /* 1 during unconfirmed try_slot boot */
+    uint8_t  on_air_locked;        /* 1 = Hard broadcast safety interlock active */
+    uint16_t reserved_sys;
+    uint64_t uptime_sec;
+    uint64_t timestamp_mono_ns;
+
+    /* 2. Hardware Health: 12 Xeon Physical Cores, Chipkill ECC, Watchdog, NVMe & XFS */
+    uint32_t          online_cores;
+    uint32_t          package_temp_mc;
+    ChronoCoreMetrics cores[CHRONO_MAX_CORES];
+
+    uint8_t  ecc_active;
+    char     ecc_mode[15];         /* e.g. "S4ECD4ED" */
+    uint64_t ecc_ce_count;         /* Correctable ECC errors across mc0+mc1 */
+    uint64_t ecc_ue_count;         /* Uncorrectable ECC errors across mc0+mc1 */
+
+    uint8_t  wdt_active;           /* /dev/watchdog0 armed */
+    uint8_t  reserved_wdt;
+    uint16_t wdt_timeout_sec;      /* 25s */
+    uint32_t wdt_feed_interval_ms; /* 5000ms */
+
+    int32_t  nvme_temp_mc;         /* NVMe Composite temperature (mC) */
+    uint8_t  nvme_wear_pct;        /* Percentage Used (0..100) */
+    uint8_t  rec_mounted;          /* 1 if /var/rec XFS mounted */
+    uint16_t reserved_nvme;
+    uint32_t nvme_media_errors;
+    uint64_t rec_total_bytes;
+    uint64_t rec_free_bytes;
+    uint32_t rec_rf64_260ch_mins;  /* Remaining minutes at 260-ch 24-bit/48kHz RF64 */
+    uint32_t staged_files_count;
+
+    /* 3. Network, WireGuard WAN Overlay & 60s Dead-Man's Rollback State */
+    uint8_t  eth0_link_up;
+    uint8_t  wan_active_route;     /* ChronoWanRoute */
+    uint8_t  backup_link_up;
+    uint8_t  coord_nat_state;      /* ChronoNatState */
+    uint32_t eth0_speed_mbps;
+    uint32_t eth0_mtu;
+    char     eth0_ipv4[24];
+    char     backup_iface[16];
+    uint64_t eth0_rx_bytes;
+    uint64_t eth0_tx_bytes;
+    uint64_t eth0_rx_drops;
+    uint64_t eth0_tx_drops;
+
+    uint8_t  wg_up;
+    uint8_t  net_tx_pending;       /* 1 = 60s Dead-Man's Network Rollback timer active */
+    uint16_t wg_listen_port;
+    uint16_t net_tx_seconds_left;  /* Countdown 60..0 */
+    uint16_t net_rollback_count;   /* Total auto-rollbacks executed since boot */
+    int32_t  wg_handshake_age_sec; /* -1 if no peer handshake yet */
+    uint32_t wg_peers_count;
+    char     wg_overlay_ip[24];
+    char     wg_peer_endpoint[48];
+    char     wg_public_key[48];
+    char     coord_discovered_ep[48];
+    char     net_tx_id[24];
+    uint64_t wg_rx_bytes;
+    uint64_t wg_tx_bytes;
+
+    /* 4. Reserved Phase-3 256-Channel Audio, LUFS, Talent IEM & PFL Block */
+    uint8_t  ulac_hubd_state;      /* ChronoHubState */
+    uint8_t  rf64_rec_state;       /* ChronoRecState */
+    uint16_t active_audio_ch;      /* 0..256 */
+    uint32_t audio_sample_rate;    /* 48000 / 96000 */
+    uint16_t pfl_target_ch;        /* 0..255 */
+    int16_t  lufs_m_x10;           /* Momentary LUFS * 10 (e.g. -230 = -23.0 LUFS) */
+    int16_t  lufs_s_x10;           /* Short-term LUFS * 10 */
+    int16_t  lufs_i_x10;           /* Integrated LUFS * 10 */
+    int16_t  true_peak_dbtp_x10;   /* True-Peak dBTP * 10 */
+    int16_t  reserved_aud;
+    int16_t  peak_dbfs_x10[CHRONO_MAX_AUDIO_CH];
+    int16_t  rms_dbfs_x10[CHRONO_MAX_AUDIO_CH];
+    int16_t  aux_master_gain_x10[CHRONO_MAX_AUX_BUSES];
+    int16_t  aux_send_gain_x10[CHRONO_MAX_AUX_BUSES][CHRONO_AUX_QUICK_STEMS];
+} ChronoTelemetryFrame;
+
+/* 64-Byte Cache-Line Aligned Lock-Free Command Slot (Control -> RT) */
+typedef struct CHRONO_ALIGN64 ChronoCommandSlot {
+    CHRONO_ATOMIC(uint64_t) seq;   /* Vyukov slot sequence number */
+    uint16_t opcode;               /* ChronoCmdOpcode */
+    uint8_t  actor_role;           /* 1=Admin, 2=Engineer, 3=Talent, 4=Observer */
+    uint8_t  actor_aux_bus;        /* 0 or 1..16 */
+    uint32_t flags;
+    uint64_t issued_mono_ns;
+    uint32_t param_u32[4];
+    int32_t  param_i32[4];
+} ChronoCommandSlot;
+
+/* Structured Audit / System Event Slot */
+typedef struct CHRONO_ALIGN64 ChronoEventEntry {
+    CHRONO_ATOMIC(uint64_t) seq;   /* Monotonic event ID (1-based; 0 = empty) */
+    uint64_t timestamp_unix_ms;
+    uint8_t  level;                /* ChronoEventLevel */
+    uint8_t  reserved[7];
+    char     tag[24];              /* e.g. "NET_AUTO_ROLLBACK", "OTA_FLASH", "RBAC" */
+    char     message[144];
+} ChronoEventEntry;
+
+/* Master Shared Memory Segment (/dev/shm/chrono_bus_v1) */
+typedef struct CHRONO_ALIGN64 ChronoSharedBus {
+    /* Cache Line 0: Immutable Magic & Layout Header */
+    uint64_t magic;
+    uint32_t version;
+    uint32_t total_bytes;
+    uint64_t created_mono_ns;
+    uint32_t cmd_capacity;
+    uint32_t evt_capacity;
+    uint8_t  header_pad[32];
+
+    /* Cache Line 1: SeqLock Sequence Counter (even = stable, odd = writer active) */
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) telemetry_seq;
+    uint8_t  seqlock_pad[56];
+
+    /* Telemetry Payload */
+    CHRONO_ALIGN64 ChronoTelemetryFrame telemetry;
+
+    /* Per-Core Direct RT Jitter Mailboxes (Cores 0..15) */
+    CHRONO_ALIGN64 ChronoRtJitterCell rt_jitter[CHRONO_MAX_CORES];
+
+    /* Lock-Free Command Ring Head/Tail & Slots (Control -> RT) */
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) cmd_enqueue_pos;
+    uint8_t  cmd_enq_pad[56];
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) cmd_dequeue_pos;
+    uint8_t  cmd_deq_pad[56];
+    CHRONO_ALIGN64 ChronoCommandSlot cmd_ring[CHRONO_CMD_RING_CAPACITY];
+
+    /* Lock-Free Event Log Write Cursor & Ring */
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) evt_write_seq;
+    uint8_t  evt_pad[56];
+    CHRONO_ALIGN64 ChronoEventEntry evt_ring[CHRONO_EVT_RING_CAPACITY];
+} ChronoSharedBus;
+
+#ifdef __cplusplus
+static_assert(sizeof(ChronoCommandSlot) == 64, "ChronoCommandSlot must be 64 bytes");
+static_assert(sizeof(ChronoEventEntry) == 192, "ChronoEventEntry must be 192 bytes");
+static_assert(sizeof(ChronoRtJitterCell) == 128, "ChronoRtJitterCell must be 128 bytes (2x cacheline pair)");
+static_assert(alignof(ChronoSharedBus) == 64, "ChronoSharedBus must be 64-byte aligned");
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "uint64_t atomics must be hardware lock-free");
+
+/* Wait-free SeqLock Writer Helpers */
+inline void chrono_seqlock_write_begin(ChronoSharedBus *bus, const ChronoTelemetryFrame &frame) noexcept {
+    uint64_t s = bus->telemetry_seq.load(std::memory_order_relaxed);
+    bus->telemetry_seq.store(s + 1ULL, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    bus->telemetry = frame;
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    bus->telemetry_seq.store(s + 2ULL, std::memory_order_release);
+}
+
+/* Lock-free SeqLock Reader Helper */
+inline bool chrono_seqlock_read(const ChronoSharedBus *bus, ChronoTelemetryFrame &out, uint32_t max_spins = 64) noexcept {
+    for (uint32_t i = 0; i < max_spins; ++i) {
+        uint64_t s1 = bus->telemetry_seq.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) {
+            continue;
+        }
+        out = bus->telemetry;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t s2 = bus->telemetry_seq.load(std::memory_order_acquire);
+        if (s1 == s2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Lock-free Vyukov Bounded MPSC Command Enqueue (0 mutexes) */
+inline bool chrono_cmd_enqueue(ChronoSharedBus *bus, const ChronoCommandSlot &cmd_in) noexcept {
+    uint64_t pos = bus->cmd_enqueue_pos.load(std::memory_order_relaxed);
+    for (;;) {
+        ChronoCommandSlot &slot = bus->cmd_ring[pos & (CHRONO_CMD_RING_CAPACITY - 1U)];
+        uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        intptr_t dif = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+        if (dif == 0) {
+            if (bus->cmd_enqueue_pos.compare_exchange_weak(pos, pos + 1ULL, std::memory_order_relaxed)) {
+                slot.opcode         = cmd_in.opcode;
+                slot.actor_role     = cmd_in.actor_role;
+                slot.actor_aux_bus  = cmd_in.actor_aux_bus;
+                slot.flags          = cmd_in.flags;
+                slot.issued_mono_ns = cmd_in.issued_mono_ns;
+                for (int k = 0; k < 4; ++k) {
+                    slot.param_u32[k] = cmd_in.param_u32[k];
+                    slot.param_i32[k] = cmd_in.param_i32[k];
+                }
+                slot.seq.store(pos + 1ULL, std::memory_order_release);
+                return true;
+            }
+        } else if (dif < 0) {
+            return false; /* Queue full */
+        } else {
+            pos = bus->cmd_enqueue_pos.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+/* Lock-free Bounded Command Dequeue (RT Consumer) */
+inline bool chrono_cmd_dequeue(ChronoSharedBus *bus, ChronoCommandSlot &cmd_out) noexcept {
+    uint64_t pos = bus->cmd_dequeue_pos.load(std::memory_order_relaxed);
+    for (;;) {
+        ChronoCommandSlot &slot = bus->cmd_ring[pos & (CHRONO_CMD_RING_CAPACITY - 1U)];
+        uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        intptr_t dif = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1ULL);
+        if (dif == 0) {
+            if (bus->cmd_dequeue_pos.compare_exchange_weak(pos, pos + 1ULL, std::memory_order_relaxed)) {
+                cmd_out.opcode         = slot.opcode;
+                cmd_out.actor_role     = slot.actor_role;
+                cmd_out.actor_aux_bus  = slot.actor_aux_bus;
+                cmd_out.flags          = slot.flags;
+                cmd_out.issued_mono_ns = slot.issued_mono_ns;
+                for (int k = 0; k < 4; ++k) {
+                    cmd_out.param_u32[k] = slot.param_u32[k];
+                    cmd_out.param_i32[k] = slot.param_i32[k];
+                }
+                slot.seq.store(pos + CHRONO_CMD_RING_CAPACITY, std::memory_order_release);
+                return true;
+            }
+        } else if (dif < 0) {
+            return false; /* Queue empty */
+        } else {
+            pos = bus->cmd_dequeue_pos.load(std::memory_order_relaxed);
+        }
+    }
+}
+#endif /* __cplusplus */
+
+#endif /* CHRONO_SHM_H */

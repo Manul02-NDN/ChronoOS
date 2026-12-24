@@ -34,6 +34,12 @@ fi
 
 echo "=== [1/6] Installing Native Kernel & Appliance Build Toolchain in RAM ==="
 apk update
+apk add --no-cache \
+    gcc g++ make bc bison flex perl patch diffutils findutils \
+    musl-dev elfutils-dev openssl-dev linux-headers xz zstd tar gzip cpio \
+    squashfs-tools grub grub-efi efibootmgr dosfstools e2fsprogs e2fsprogs-extra \
+    xfsprogs util-linux util-linux-misc sfdisk parted blkid \
+    intel-ucode wireguard-tools iproute2 ethtool busybox-static curl || \
 apk add --force-non-repository \
     gcc g++ make bc bison flex perl patch diffutils findutils \
     musl-dev elfutils-dev openssl-dev linux-headers xz zstd tar gzip cpio \
@@ -80,8 +86,89 @@ if [ ! -d "linux-${KERNEL_VER}" ]; then
     tar -xf "$KERNEL_TAR"
 fi
 
-# 4. Merge x86_64_defconfig + chrono_x99_rt.config and assert critical RT invariants
+# 4. Apply ChronoOS Hard-RT WireGuard Housekeeping CPU Isolation Patch & Configure Kconfig
 cd "$BUILD_ROOT/linux-${KERNEL_VER}"
+
+if ! grep -q "housekeeping_test_cpu" drivers/net/wireguard/queueing.h || \
+   ! grep -q "sched/isolation.h" drivers/net/wireguard/queueing.h; then
+    echo "=== Applying ChronoOS Hard-RT WireGuard Housekeeping Isolation Patch (drivers/net/wireguard/queueing.h) ==="
+    tar -xf "../${KERNEL_TAR}" "linux-${KERNEL_VER}/drivers/net/wireguard/queueing.h" --strip-components=1
+    awk '
+    /#include <net\/ip_tunnels.h>/ {
+        print;
+        print "#include <linux/cpumask.h>";
+        print "#include <linux/sched/isolation.h>";
+        next;
+    }
+    /^static inline int wg_cpumask_choose_online\(/ {
+        skip_fn = 1;
+        print "static inline bool chrono_wg_cpu_allowed(unsigned int cpu)";
+        print "{";
+        print "\treturn cpu < nr_cpumask_bits &&";
+        print "\t       cpumask_test_cpu(cpu, cpu_online_mask) &&";
+        print "\t       housekeeping_test_cpu(cpu, HK_TYPE_DOMAIN);";
+        print "}";
+        print "";
+        print "static inline int wg_cpumask_choose_online(int *stored_cpu, unsigned int id)";
+        print "{";
+        print "\tunsigned int cpu = *stored_cpu;";
+        print "\tif (unlikely(!chrono_wg_cpu_allowed(cpu))) {";
+        print "\t\tunsigned int hk_cnt = 0, b;";
+        print "\t\tfor_each_online_cpu(b)";
+        print "\t\t\tif (housekeeping_test_cpu(b, HK_TYPE_DOMAIN))";
+        print "\t\t\t\t++hk_cnt;";
+        print "\t\tif (unlikely(hk_cnt == 0)) {";
+        print "\t\t\tcpu = cpumask_first(cpu_online_mask);";
+        print "\t\t} else {";
+        print "\t\t\tunsigned int target = id % hk_cnt, idx = 0;";
+        print "\t\t\tfor_each_online_cpu(b) {";
+        print "\t\t\t\tif (housekeeping_test_cpu(b, HK_TYPE_DOMAIN)) {";
+        print "\t\t\t\t\tif (idx++ == target) {";
+        print "\t\t\t\t\t\tcpu = b;";
+        print "\t\t\t\t\t\tbreak;";
+        print "\t\t\t\t\t}";
+        print "\t\t\t\t}";
+        print "\t\t\t}";
+        print "\t\t}";
+        print "\t\t*stored_cpu = cpu;";
+        print "\t}";
+        print "\treturn cpu;";
+        print "}";
+        next;
+    }
+    /^static inline int wg_cpumask_next_online\(/ {
+        skip_fn = 1;
+        print "static inline int wg_cpumask_next_online(int *next)";
+        print "{";
+        print "\tint cpu = *next, tries;";
+        print "\tif (unlikely(cpu < 0 || cpu >= (int)nr_cpumask_bits))";
+        print "\t\tcpu = cpumask_first(cpu_online_mask);";
+        print "\tfor (tries = 0; tries < (int)nr_cpumask_bits && !chrono_wg_cpu_allowed(cpu); ++tries) {";
+        print "\t\tcpu = cpumask_next(cpu, cpu_online_mask);";
+        print "\t\tif (cpu >= (int)nr_cpumask_bits)";
+        print "\t\t\tcpu = cpumask_first(cpu_online_mask);";
+        print "\t}";
+        print "\tif (unlikely(!cpumask_test_cpu(cpu, cpu_online_mask)))";
+        print "\t\tcpu = cpumask_first(cpu_online_mask);";
+        print "\t*next = cpumask_next(cpu, cpu_online_mask);";
+        print "\tif (*next >= (int)nr_cpumask_bits)";
+        print "\t\t*next = cpumask_first(cpu_online_mask);";
+        print "\treturn cpu;";
+        print "}";
+        next;
+    }
+    skip_fn {
+        if (/^}$/) skip_fn = 0;
+        next;
+    }
+    { print }
+    ' drivers/net/wireguard/queueing.h > drivers/net/wireguard/queueing.h.chrono && \
+    mv -f drivers/net/wireguard/queueing.h.chrono drivers/net/wireguard/queueing.h
+    grep -q "sched/isolation.h" drivers/net/wireguard/queueing.h
+    grep -q "static inline bool chrono_wg_cpu_allowed" drivers/net/wireguard/queueing.h
+fi
+
+if [ ! -f .config ] || ! grep -q "^CONFIG_USB_IPHETH=y$" .config; then
 echo "=== [4/6] Configuring Monolithic PREEMPT_RT Kernel for Huananzhi X99-QD4 ==="
 make x86_64_defconfig
 KCONFIG_CONFIG=.config ./scripts/kconfig/merge_config.sh -m .config "$FRAG_CFG"
@@ -130,6 +217,14 @@ KCONFIG_CONFIG=.config ./scripts/kconfig/merge_config.sh -m .config "$FRAG_CFG"
     --enable IXGBE \
     --enable E1000E \
     --enable WIREGUARD \
+    --enable VETH \
+    --enable TUN \
+    --enable USB_NET_DRIVERS \
+    --enable USB_USBNET \
+    --enable USB_NET_CDCETHER \
+    --enable USB_NET_CDC_NCM \
+    --enable USB_NET_RNDIS_HOST \
+    --enable USB_IPHETH \
     --enable PTP_1588_CLOCK \
     --enable NET_SCH_ETF \
     --enable NET_SCH_FQ \
@@ -147,6 +242,7 @@ KCONFIG_CONFIG=.config ./scripts/kconfig/merge_config.sh -m .config "$FRAG_CFG"
     --disable DEBUG_INFO_DWARF5
 
 make olddefconfig
+fi
 
 echo "=== Validating Mandatory Kconfig Invariants ==="
 for sym in \
@@ -173,6 +269,11 @@ for sym in \
     CONFIG_DRM_SIMPLEDRM=y \
     CONFIG_R8169=y \
     CONFIG_WIREGUARD=y \
+    CONFIG_VETH=y \
+    CONFIG_USB_USBNET=y \
+    CONFIG_USB_NET_CDCETHER=y \
+    CONFIG_USB_NET_RNDIS_HOST=y \
+    CONFIG_USB_IPHETH=y \
     CONFIG_PTP_1588_CLOCK=y \
     CONFIG_NET_SCH_ETF=y \
     CONFIG_NET_SCH_FQ=y \
@@ -196,12 +297,21 @@ for disabled_sym in CONFIG_DRM_NOUVEAU CONFIG_SND_HDA_CODEC_HDMI; do
 done
 echo "[OK] All 32 Hard-RT, Hardware, WireGuard, Storage, and Audio Kconfig invariants verified!"
 
-# 5. Compile monolithic bzImage across all 24 Xeon hardware threads
-JOBS="$(nproc)"
-echo "=== [5/6] Compiling Linux ${KERNEL_VER}-chrono-rt with make -j${JOBS} ==="
+# 5. Compile monolithic bzImage across all 12 Xeon physical cores (round-robin taskset bypasses isolcpus during build!)
+NCORES="$(nproc)"
+mkdir -p /tmp/chrono_cc_wrap
+cat << EOF > /tmp/chrono_cc_wrap/gcc
+#!/bin/sh
+exec /usr/bin/taskset -c "\$(( \$\$ % ${NCORES} ))" /usr/bin/gcc "\$@"
+EOF
+chmod 0755 /tmp/chrono_cc_wrap/gcc
+
+JOBS="$(( NCORES * 2 ))"
+echo "=== [5/6] Compiling Linux ${KERNEL_VER}-chrono-rt with 12-core distributed make -j${JOBS} ==="
 T_START="$(date +%s)"
-make -j"$JOBS" bzImage
+PATH="/tmp/chrono_cc_wrap:${PATH}" make -j"$JOBS" bzImage
 T_END="$(date +%s)"
+rm -rf /tmp/chrono_cc_wrap
 echo "[OK] Kernel compilation completed in $((T_END - T_START)) seconds!"
 
 # 6. Export kernel image, resolved config, and release string

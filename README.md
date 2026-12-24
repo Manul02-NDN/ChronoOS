@@ -6,6 +6,7 @@
 - [`docs/chrono_os_architecture.md`](docs/chrono_os_architecture.md) — системна архітектура `ChronoOS` (Фази 0–5).
 - [`docs/phase0_xeon_hardware_passport.md`](docs/phase0_xeon_hardware_passport.md) — Read-Only апаратний паспорт `Huananzhi X99-QD4` + `Xeon E5-2670 v3`.
 - [`docs/phase1_chrono_os_core_report.md`](docs/phase1_chrono_os_core_report.md) — звіт про збірку та сертифікацію **`ChronoOS Core v0.1.0`** (`Linux 6.12.123-chrono-rt PREEMPT_RT`, 12-ядерна ізоляція, `toram`, відкат `Slot B -> Slot A`).
+- [`docs/phase2_remote_control_report.md`](docs/phase2_remote_control_report.md) — звіт про розробку та сертифікацію **`ChronoOS v0.2.0-remote-plane`** (`chrono_remoted`, `SeqLock` IPC, `WireGuard` WAN + STUN/NAT-координатор, `RBAC` + `ON AIR 423`, 60-с `Dead-Man's Rollback`, підписані `Ed25519` A/B OTA-оновлення, Single-Binary Web Console, `9.20 µs` Max RT jitter під WAN/WS/XFS-штормом).
 
 > [!CAUTION]
 > **Критичне правило BIOS `Huananzhi X99-QD4`:** НІКОЛИ не вмикайте штатний пункт `UEFI Network Stack (PXE)` у BIOS цієї материнської плати — дефект заводської прошивки викликає мертве зависання POST до фізичного скидання `CLR_CMOS`. Для мережевого завантаження використовується виключно локальний `iPXE` (`\EFI\BOOT\ipxe.efi`) з EFI-розділу SSD або USB.
@@ -14,8 +15,12 @@
 
 ## Структура репозиторію
 
-- `kernel/chrono_x99_rt.config` + `kernel/build_kernel_rt.sh` — конфігурація та нативний RAM-генератор монолітного ядра **`Linux 6.12.y LTS PREEMPT_RT`** під `Huananzhi X99-QD4`.
-- `src/initd/chrono_initd.c` — суверенний статичний C99 системний супервізор (`PID 1`, `0` GPL/LGPL бібліотек): ізоляція Control Plane на Ядрах `0–1`, `iTCO_wdt` A/B Health-Gate (`boot_ok=1`), тюнінг `performance` губернатора та IRQ.
+- `include/chrono/chrono_shm.h` — Lock-Free бінарний контракт спільної пам'яті `/dev/shm/chrono_bus_v1` між Control Plane (Ядра `0–1`) та Hard-RT Audio Plane (Ядра `4–9`): `SeqLock` телеметрія `60 Гц`, поштові скриньки RT-джиттера `alignas(128)`, MPSC черга команд та кільце аудиту.
+- `src/remoted/` (`chrono_remoted.cpp`, `crypto_primitives.hpp/.cpp`, `webui_assets.hpp`) — суверенний статичний C++20 сервер дистанційного керування (`0` GPL/LGPL залежностей): власна реалізація `SHA-256 / HMAC-SHA256 / SHA-512 / Ed25519 (RFC 8032)`, `RBAC` + замок `ON AIR (HTTP 423)`, керування `WireGuard wg0` + STUN/NAT + Multi-WAN USB-tethering, 60-с `Dead-Man's Network Rollback`, атомарне `Ed25519` A/B OTA-оновлення, потоковий `/api/v1/staging/upload` та вбудована темна студійна вебконсоль (`23.6 КБ`, `0` CDN).
+- `tools/chrono_wan_coord.py` — легкий сигнальний STUN RFC 5389 та `HMAC-SHA256` координатор/ретранслятор обходу CGNAT для автоматичного встановлення P2P-тунелю `WireGuard`.
+- `scripts/build_phase2_core.sh` + `scripts/pack_ota.py` + `scripts/test_phase2_remote.py` — нативний RAM-збирач релізу `ChronoOS v0.2.0-remote-plane`, генератор підписаних `Ed25519` капсул `.chronoos.ota` та автоматизований комплекс 5 сертифікаційних випробувань Фази 2.
+- `kernel/chrono_x99_rt.config` + `kernel/build_kernel_rt.sh` — конфігурація та нативний RAM-генератор монолітного ядра **`Linux 6.12.y LTS PREEMPT_RT`** під `Huananzhi X99-QD4` (із патчем ізоляції робочих черг `WireGuard` на сервісних ядрах `0–1` та драйверами USB-модемів).
+- `src/initd/chrono_initd.c` — суверенний статичний C99 системний супервізор (`PID 1`, `0` GPL/LGPL бібліотек): ізоляція Control Plane на Ядрах `0–1`, вимкнення `kernel.timer_migration` (`tmigr`), супервізія `chrono_remoted`, `iTCO_wdt` A/B Health-Gate (`boot_ok=1`), тюнінг `performance` губернатора та IRQ.
 - `src/phase0_beacon/chrono_beacon.c` + `chrono_cyclictest.c` — C99 демон широкомовного UDP-маяка `:50305` та по-ядерний RT-профайлер джиттера (`Min / Avg / P99 / Max`).
 - `scripts/build_phase1_core.sh` — пакувальник релізу `ChronoOS Core v0.1.0` (`rootfs.squashfs`, `initramfs-chrono.img` з раннім `intel-ucode` та SHA-256 `toram` завантажувачем, `BOOTX64.EFI`, `ipxe.efi`).
 - `scripts/install_nvme_ab.sh` — інсталятор GPT-схеми `Slot A / Slot B + CHRONO_EFI (iPXE) + CHRONO_CFG + 471 GiB XFS CHRONO_REC` на NVMe SSD.
