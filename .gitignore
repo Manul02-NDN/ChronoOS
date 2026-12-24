@@ -1,0 +1,25 @@
+# Secrets, SSH keys, WireGuard credentials (NEVER COMMIT)
+.secrets/
+*.pem
+*.key
+*_ed25519
+*_rsa
+
+# Raw hardware reconnaissance & LAN probe logs (NEVER COMMIT)
+probe_logs/
+
+# Build outputs, downloaded upstream kernel/initramfs caches, disk images
+build/
+*.img
+*.iso
+*.rom
+*.bundle
+*.apkovl.tar.gz
+
+# Editor & OS temporary files
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*~
