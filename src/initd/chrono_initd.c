@@ -460,10 +460,72 @@ int main(int argc, char **argv) {
     int is_trial = 0, sim_fault = 0;
     parse_cmdline(slot, sizeof(slot), &is_trial, &sim_fault);
 
-    const char *hname = "chrono-os";
+    int installer_mode = 0;
+    {
+        char cmdbuf[1024] = {0};
+        FILE *cf = fopen("/proc/cmdline", "r");
+        if (cf) {
+            if (fgets(cmdbuf, sizeof(cmdbuf), cf) && strstr(cmdbuf, "chrono.mode=installer")) {
+                installer_mode = 1;
+            }
+            fclose(cf);
+        }
+    }
+
+    char hname[64] = "chrono-os";
+    {
+        FILE *pf = fopen("/etc/chrono/system_profile.json", "r");
+        if (pf) {
+            char pbuf[2048] = {0};
+            size_t nr = fread(pbuf, 1, sizeof(pbuf) - 1, pf);
+            fclose(pf);
+            pbuf[nr] = '\0';
+            char *hp = strstr(pbuf, "\"hostname\"");
+            if (hp) {
+                char *q1 = strchr(hp + 10, '"');
+                if (q1) {
+                    char *q2 = strchr(q1 + 1, '"');
+                    if (q2 && q2 > q1 + 1 && (size_t)(q2 - q1 - 1) < sizeof(hname)) {
+                        memcpy(hname, q1 + 1, (size_t)(q2 - q1 - 1));
+                        hname[q2 - q1 - 1] = '\0';
+                    }
+                }
+            }
+        }
+    }
     sethostname(hname, strlen(hname));
-    log_msg("=== ChronoOS Sovereign Supervisor v0.3.0-stagebox-rt Starting (Slot=%s, Trial=%d, SimFault=%d) ===",
-            slot, is_trial, sim_fault);
+    log_msg("=== ChronoOS Sovereign Supervisor v1.3.0-installer Starting (Slot=%s, Trial=%d, Installer=%d, Host=%s) ===",
+            slot, is_trial, installer_mode, hname);
+
+    /* Live-ISO Visual Installer Mode (Local DRM/FB GUI + Synchronized LAN Web :8080) */
+    if (installer_mode) {
+        log_msg("[INSTALLER_MODE] Booting ChronoOS v1.3.0-installer Visual Live-ISO Installer...");
+        char *lo_up[]  = {"/sbin/ip", "link", "set", "lo", "up", NULL};
+        char *lo_ip[]  = {"/sbin/ip", "addr", "add", "127.0.0.1/8", "dev", "lo", NULL};
+        run_cmd_wait(lo_up);
+        run_cmd_wait(lo_ip);
+        char *net_init[] = {"/bin/sh", "-c",
+            "for dev in /sys/class/net/*; do n=$(basename \"$dev\"); [ \"$n\" = lo ] && continue; "
+            "/sbin/ip link set \"$n\" up 2>/dev/null || true; "
+            "/bin/busybox udhcpc -i \"$n\" -b -t 5 -T 2 -A 5 -x hostname:chrono-installer 2>/dev/null || true; done", NULL};
+        run_cmd_wait(net_init);
+        char *inst_argv[] = {"/usr/sbin/chrono_installerd", "--live-iso", NULL};
+        pid_t ipid = spawn_daemon("/var/log/chrono_installerd.log", inst_argv);
+        log_msg("[INSTALLER_MODE] Spawned chrono_installerd (pid=%d).", (int)ipid);
+        while (!g_shutdown_action) {
+            int st = 0;
+            pid_t d = waitpid(-1, &st, WNOHANG);
+            if (d == ipid && !g_shutdown_action) {
+                log_msg("[INSTALLER_MODE] chrono_installerd exited; respawning...");
+                ipid = spawn_daemon("/var/log/chrono_installerd.log", inst_argv);
+            }
+            struct timespec ts = {0, 200000000L};
+            nanosleep(&ts, NULL);
+        }
+        sync();
+        reboot(g_shutdown_action == 2 ? RB_POWER_OFF : RB_AUTOBOOT);
+        for (;;) pause();
+    }
 
     /* 3. Open and arm Lynx Point iTCO_wdt hardware watchdog (/dev/watchdog0) */
     int wd_fd = open("/dev/watchdog0", O_WRONLY | O_CLOEXEC);
@@ -572,7 +634,7 @@ int main(int argc, char **argv) {
             commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
             char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nVERSION=1.2.0-midi-stage\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     "STATE=HEALTHY\nVERSION=1.3.0-installer\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
                      slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;

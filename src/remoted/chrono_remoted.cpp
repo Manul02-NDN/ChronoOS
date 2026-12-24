@@ -72,7 +72,7 @@
 #include <vector>
 
 #ifndef CHRONO_OS_VERSION_STR
-#define CHRONO_OS_VERSION_STR "1.2.0-midi-stage"
+#define CHRONO_OS_VERSION_STR "1.3.0-installer"
 #endif
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */

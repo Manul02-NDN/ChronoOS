@@ -24,6 +24,7 @@
 #include "audio_hotplug.hpp"
 #include "chrono/chrono_shm.h"
 #include "chrono/chrono_tandem.h"
+#include "chrono/system_profile.hpp"
 #include "midi_io.hpp"
 #include "midi_synth_rack.hpp"
 #include "rf64_salvage.hpp"
@@ -499,7 +500,10 @@ public:
         audio_state_.stage_lookahead_samples = 0;
         audio_state_.rt_alloc_count          = 0;
         audio_state_.split_dest_port         = kDefaultSplitPort;
-        audio_state_.rf64_preroll_sec        = 30U;
+        sys_profile_                         = chrono::profile::load_system_profile("/etc/chrono/system_profile.json");
+        rec_preroll_req_sec_.store(sys_profile_.rf64_preroll_sec, std::memory_order_relaxed);
+        hotplug_.set_policy(static_cast<ChronoHotplugPolicy>(sys_profile_.default_auto_air_policy));
+        audio_state_.rf64_preroll_sec        = sys_profile_.rf64_preroll_sec;
         audio_state_.rf64_channels           = kRecChannels;
         audio_state_.pfl_src_type            = CHRONO_PFL_SRC_STAGE_PA;
         audio_state_.pfl_profile             = ULAC_PROFILE_L2;
@@ -1021,7 +1025,7 @@ private:
 
     /* Core 5..8 Parallel Zero-Latency Stage DSP Workers (16 channels per core, 0 lookahead, 0 RT alloc!) */
     void dsp_worker_loop(uint32_t worker_id) {
-        pin_thread(static_cast<int>(5U + worker_id), SCHED_FIFO, 92);
+        pin_thread(chrono::profile::pick_core(sys_profile_.cores_rt_audio, 1U + worker_id, static_cast<int>(5U + worker_id)), SCHED_FIFO, 92);
         const uint32_t ch_begin = worker_id * (kStageDspCh / kDspWorkers);
         const uint32_t ch_end   = ch_begin + (kStageDspCh / kDspWorkers);
         uint32_t seen_epoch = 0;
@@ -2219,12 +2223,13 @@ private:
 
     /* Core 2-3 Dedicated RawMIDI + Bidirectional LAN MIDI Hub Thread (SCHED_FIFO 86) */
     void midi_io_loop() {
-        pin_thread(2, SCHED_FIFO, 86);
+        pin_thread(chrono::profile::pick_core(sys_profile_.cores_io_dma, 0U, 2), SCHED_FIFO, 86);
         while (!g_stop.load(std::memory_order_acquire)) {
             midi_io_.poll_once(1);
         }
     }
 
+    chrono::profile::SystemProfile sys_profile_{};
     ChronoSharedBus *bus_ = nullptr;
     ChronoAudioState audio_state_{};
     chrono::audio::AlsaMmapHal alsa_;

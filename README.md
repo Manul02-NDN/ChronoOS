@@ -1,4 +1,4 @@
-# `ChronoOS v1.2.0-midi-stage` — Immutable Diskless Hard Real-Time Broadcast Server OS
+# `ChronoOS v1.3.0-installer` — Immutable Diskless Hard Real-Time Broadcast Server OS
 
 `ChronoOS` — спеціалізована серверна операційна система жорсткого реального часу (**Immutable Diskless RAM-OS** на базі монолітного ядра `Linux 6.12.123-chrono-rt PREEMPT_RT`, `musl libc` та суверенних статичних C++20/C99 демонів із **`0` `GPL/LGPL` залежностей**), створена для виділеного 256-канального аудіосервера трансляцій та сценічного `Stage MixRack` з повним дистанційним керуванням через **LAN** та **Інтернет (WAN `WireGuard`)**.
 
@@ -12,6 +12,7 @@
 - [`docs/phase5_v1_certification_report.md`](docs/phase5_v1_certification_report.md) — **`v1.0.0-certified`** (Crash-Safe `RF64` Auto-Salvage після знеструмлення, `100 ms` `SIGKILL` самозцілення, WAN-флуд/Slowloris-захист `0` FD-витоків, `2^32` wraparound, 10-хвилинний Full-Stack Burn-In `ΔRSS = 0 KiB` / `ECC 0/0`, холодне перезавантаження `33.1 s` із автоперезахопленням `max_err = 0`, Фабричний UEFI/Ventoy інсталятор).
 - [`docs/phase6a_auth_and_hotplug_report.md`](docs/phase6a_auth_and_hotplug_report.md) — **`v1.1.0-access-hotplug`** (авторизація `admin / admin` із `PBKDF2-HMAC-SHA256`, ненав'язливою зміною при першому вході, заявками на ролі та захистом `OwnerAdmin`, гаряче автопідключення багатоканальних USB-інтерфейсів `2..64 ch` + `Q24 SIMD ASRC` + 3 режими `Auto-Air`, підготовка `CONFIG_SND_RAWMIDI=y` та прив'язка USB IRQ до `CPU 2–3`, **`9.28 µs`** RT Max, `rt_alloc = 0`).
 - [`docs/phase6b_midi_stage_report.md`](docs/phase6b_midi_stage_report.md) — **`v1.2.0-midi-stage`** (прямий безбібліотечний `RawMIDI` до 16 USB-портів, двосторонній `LAN MIDI Hub` `LVSP v1 MIDI2 0x8` `:50215` із Multicast `239.255.50.215` + 16 Unicast клієнтів + 16-event redundancy ring, віртуальний MIDI-міст `chrono_lan_midi_bridge.exe`, 256-голосний `ECC RAM` `.sfz + .wav` мультисемплер / `PolyBLEP VA + 4-Op FM` синтезатор із `RCU`-заміною банків і Hi-Hat choke, поканальний вивід `2..64 ch` у USB-аудіоінтерфейс, **`9.37 µs`** RT Max, `rt_alloc = 0`, 7/7 сертифікаційних гейтів PASS).
+- [`docs/phase7_visual_live_iso_installer_report.md`](docs/phase7_visual_live_iso_installer_report.md) — **`v1.3.0-installer`** (завантажувальний Hybrid UEFI+MBR Live-ISO `chrono_os_v1.3.0_installer.iso` `77.0 MiB`, попередній аналіз заліза ПК + індивідуальні рекомендації на всіх 6 кроках, локальний графічний GUI `DRM/FB + evdev` з українською кирилицею, синхронний LAN вебінсталятор `:8080` із PIN-захистом і UDP-маяком `:50209`, транзакційна GPT-розмітка `Slot A/B + XFS + PBKDF2 OwnerAdmin + system_profile.json`, **`8.82 µs`** RT Max, 6/6 сертифікаційних гейтів PASS).
 
 > [!CAUTION]
 > **Критичне правило BIOS `Huananzhi X99-QD4`:** НІКОЛИ не вмикайте штатний пункт `UEFI Network Stack (PXE)` у BIOS цієї материнської плати — дефект заводської прошивки викликає зависання POST до фізичного скидання `CLR_CMOS`. Для мережевого завантаження використовується виключно локальний `iPXE` (`\EFI\BOOT\ipxe.efi`) із розділу `CHRONO_EFI` або фабричної флешки.
@@ -43,16 +44,13 @@
   python scripts\run_24h_soak.py --server <SERVER_IP> --local <STUDIO_IP> --hours 24
   ```
 
-### 4. Підписані A/B OTA-оновлення та Фабричне відновлення з USB / Ventoy
-- **Мережеве OTA-оновлення (LAN або `WireGuard`):** завантажте підписану `Ed25519` капсулу `chrono_os_v1.0.0.ota` через вкладку `System A/B OTA` у Вебконсолі або через `POST /api/v1/system/ota?activate=1`. Якщо новий слот не пройде самоперевірку за `25 с`, апаратний `iTCO_wdt` автоматично поверне сервер у попередній робочий слот.
-- **Фабрична інсталяція на чистий сервер або Live RAM-робота без SSD:**
-  1. Скопіюйте `build/release_v1.0.0/chrono_os_v1.0.0_factory.img` (`96 MiB`) на існуючу флешку **Ventoy** (або запишіть напряму на USB).
-  2. Завантажте сервер із цього образу — `ChronoOS v1.0.0-certified` запуститься повністю в RAM як автономний Live Stagebox.
-  3. Для офлайн-розгортання на новий NVMe SSD виконайте по SSH:
-     ```sh
-     chrono_factory_install --target /dev/nvme0n1 --yes
-     ```
-     Скрипт за `< 30 с` створить GPT-розмітку (`CHRONO_EFI` з `BOOTX64.EFI` та безпечним `ipxe.efi`, `CHRONO_A`, `CHRONO_B`, `CHRONO_CFG`, `CHRONO_REC XFS`) і запише верифікований `v1.0.0-certified` в обидва слоти `A` та `B`.
+### 4. Завантажувальний Live-ISO Візуальний Інсталятор (`v1.3.0-installer`) та A/B OTA
+- **Встановлення з Live-ISO (`chrono_os_v1.3.0_installer.iso`, `77.0 MiB`):**
+  1. Скопіюйте `build/release_v1.3.0/chrono_os_v1.3.0_installer.iso` на флешку **Ventoy** (або запишіть на USB через Rufus / BalenaEtcher / `dd`, чи підключіть у IPMI / QEMU / Proxmox).
+  2. Завантажте ПК із ISO — через 5 с автоматично запуститься **`ChronoOS v1.3.0 — Visual Installer (Local GUI + LAN Web :8080)`** (або оберіть `Live RAM Stagebox Trial` без змін диска).
+  3. Пройдіть 7 кроків майстра локально на моніторі ПК (клавіатура/миша) **або** дистанційно з браузера на будь-якому ПК у локальній мережі (`http://<LAN_IP>:8080` + 4-значний `PIN` із верхньої панелі екрана; пошук у мережі: `python scripts/find_live_installer.py`).
+  4. Інсталятор проаналізує залізо, запропонує індивідуальний розподіл ядер CPU, бюджет ОЗП, диск `Slot A/B + XFS`, створить Головного адміністратора (`OwnerAdmin`, `PBKDF2-HMAC-SHA256`) та запише верифіковану `ChronoOS` в обидва слоти `A` і `B`.
+- **Мережеве OTA-оновлення (LAN або `WireGuard`):** завантажте підписану `Ed25519` капсулу `chrono_os_v1.3.0.ota` через вкладку `System A/B OTA` у Вебконсолі або через `POST /api/v1/system/ota?activate=1`. Якщо новий слот не пройде самоперевірку за `25 с`, апаратний `iTCO_wdt` автоматично поверне сервер у попередній робочий слот.
 
 ### 5. Аудит приватності перед будь-яким локальним комітом
 ```powershell
