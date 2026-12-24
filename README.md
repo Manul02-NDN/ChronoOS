@@ -13,9 +13,10 @@
 ## Структура репозиторію
 
 - `docs/chrono_os_architecture.md` — повна системна архітектура `ChronoOS` (Фази 0–5).
-- `scripts/build_phase0_usb.ps1` (`+ build_phase0_usb.py`) — автоматизований генератор автономного безмоніторного UEFI RAM-зонда (`Phase 0 RAM-Probe`) у `build/usb_root/` та FAT32-образу `build/chrono_phase0_probe.img`.
-- `scripts/copy_to_usb.ps1` — безпечний записувач UEFI RAM-зонда на FAT32 USB-флешку у Windows із багаторівневим захистом від запису на внутрішні диски (`DriveType == Removable` та `BusType == USB`).
-- `scripts/listen_xeon_beacon.ps1` — слухач широкомовного UDP-маяка `:50305` (`CHRONO_OS_PROBE_ONLINE`) з автоматичною перевіркою безпарольного SSH-входу по ключу Ed25519 та опційним автозапуском збору апаратного паспорта (`-AutoProbe`).
+- `scripts/build_phase0_usb.ps1` (`+ build_phase0_usb.py`) — автоматизований генератор 100% RAM-Embedded автономного безмоніторного UEFI RAM-зонда (`Phase 0B Ventoy & Bare-Metal Edition`) у `build/usb_root/` та FAT32-образу `build/chrono_phase0_probe.img` (із вбудованим `boot/chrono_payload.cpio.gz` та `rdinit=/init_chrono`).
+- `scripts/deploy_to_ventoy.ps1` (`+ remove_from_ventoy.ps1`) — неінвазивне розгортання `chrono_phase0_probe.img` на існуючу флешку з **Ventoy** (`exFAT/NTFS/FAT32`) **без форматування чи видалення файлів користувача**, із налаштуванням 3-секундного безмоніторного автостарту у `\ventoy\ventoy.json` (UTF-8 без BOM).
+- `scripts/copy_to_usb.ps1` — безпечний записувач UEFI RAM-зонда на окрему чисту FAT32 USB-флешку у Windows із багаторівневим захистом від запису на внутрішні диски (`DriveType == Removable` та `BusType == USB`).
+- `scripts/listen_xeon_beacon.ps1` — дворежимний перехоплювач сервера Xeon (одночасний прийом UDP-маяка `:50305` `CHRONO_OS_PROBE_ONLINE` + 4-секундний асинхронний скан нових SSH-портів `:22` у підмережі без зміни правил Windows Firewall) із автозапуском збору апаратного паспорта та подвійного Read-Only бекапу BIOS (`-AutoProbe`).
 - `scripts/probe_xeon_hardware.sh` — Read-Only скрипт повного апаратного паспорта сервера `Xeon E5-2670 v3 / Huananzhi X99-QD4` (`PCH`, лінії `PCIe`, групи `IOMMU`, `lsblk -f` NVMe, черги й PTP `RTL8111`, `iTCO_wdt`, `sb_edac` ECC, `flashrom -r` BIOS backup, 30-с `cyclictest`).
 - `scripts/privacy_audit.ps1` — обов'язковий передкомітний сканер приватності (блокує витік локальних шляхів облікових записів, приватних IP RFC1918, апаратних MAC-адрес та ключів).
 

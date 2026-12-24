@@ -52,6 +52,9 @@ OFFLINE_DIAG_PACKAGES = [
     "flashrom",
     "lsblk",
     "lscpu",
+    "nvme-cli",
+    "smartmontools",
+    "lm-sensors",
     "tcc",
     "musl-dev",
 ]
@@ -317,7 +320,10 @@ done
 
 # 2. Install pre-bundled offline diagnostic & compiler packages from RAM (/opt/chrono/pkgs)
 if [ -d /opt/chrono/pkgs ] && ls /opt/chrono/pkgs/*.apk >/dev/null 2>&1; then
-    apk add --allow-untrusted --no-network /opt/chrono/pkgs/*.apk || true
+    REPO_ARG=""
+    [ -d /media/chrono_ram/apks ] && REPO_ARG="--repository /media/chrono_ram/apks"
+    apk add --force-non-repository --allow-untrusted --no-network $REPO_ARG /opt/chrono/pkgs/*.apk || \
+        apk add --allow-untrusted --no-network $REPO_ARG /opt/chrono/pkgs/*.apk || true
 fi
 
 # 2b. Compile sovereign ChronoOS C99 beacon & RT jitter profiler natively in RAM
@@ -460,6 +466,159 @@ Subsystem sftp /usr/lib/ssh/sftp-server
 
     with gzip.open(out_path, "wb", compresslevel=9) as gz:
         gz.write(raw_tar.getvalue())
+
+
+# ==============================================================================
+# Pure-Python SVR4 'newc' (070701) CPIO.GZ Initramfs Payload Builder
+# ==============================================================================
+def build_ram_payload_cpio_gz(usb_root: Path, out_cpio_gz: Path) -> None:
+    """
+    Pack modloop-lts, headless.apkovl.tar.gz, apks/ (.boot_repository + *.apk),
+    and /init_chrono into a concatenated Linux kernel initramfs archive (newc 070701).
+
+    When loaded by GRUB via:
+      initrd /boot/initramfs-lts /boot/chrono_payload.cpio.gz
+    with rdinit=/init_chrono, the entire boot media already resides in Xeon 64 GB RAM
+    before ExitBootServices(), completely immune to Ventoy UEFI BlockIO disappearance.
+    """
+    now_ts = int(time.time())
+    ino_counter = [1]
+
+    def write_cpio_entry(out_f, name: str, mode: int, data: bytes = b"", nlink: int = 1) -> None:
+        ino = 0 if name == "TRAILER!!!" else ino_counter[0]
+        if name != "TRAILER!!!":
+            ino_counter[0] += 1
+        name_bytes = name.encode("utf-8") + b"\x00"
+        hdr = (
+            f"070701"
+            f"{ino:08X}"
+            f"{mode:08X}"
+            f"{0:08X}"
+            f"{0:08X}"
+            f"{nlink:08X}"
+            f"{now_ts:08X}"
+            f"{len(data):08X}"
+            f"{0:08X}"
+            f"{0:08X}"
+            f"{0:08X}"
+            f"{0:08X}"
+            f"{len(name_bytes):08X}"
+            f"{0:08X}"
+        ).encode("ascii")
+        assert len(hdr) == 110
+        out_f.write(hdr)
+        out_f.write(name_bytes)
+        hdr_pad = (4 - ((110 + len(name_bytes)) % 4)) % 4
+        if hdr_pad:
+            out_f.write(b"\x00" * hdr_pad)
+        if data:
+            out_f.write(data)
+            data_pad = (4 - (len(data) % 4)) % 4
+            if data_pad:
+                out_f.write(b"\x00" * data_pad)
+
+    init_chrono_sh = (
+        "#!/bin/sh\n"
+        "# ChronoOS Phase-0 RAM-Embedded Initramfs Wrapper (Ventoy & Bare-Metal Proof)\n"
+        "BB=/usr/bin/busybox\n"
+        "[ -x \"$BB\" ] || BB=/bin/busybox\n\n"
+        "\"$BB\" mkdir -p /media/chrono_ram\n"
+        "\"$BB\" mount -t tmpfs -o mode=0755,size=640M chrono_ram /media/chrono_ram\n\n"
+        "if [ -d /chrono_ram_media ]; then\n"
+        "    for item in /chrono_ram_media/* /chrono_ram_media/.[!.]*; do\n"
+        "        [ -e \"$item\" ] || continue\n"
+        "        \"$BB\" mv \"$item\" /media/chrono_ram/\n"
+        "    done\n"
+        "    \"$BB\" rmdir /chrono_ram_media 2>/dev/null || true\n"
+        "fi\n\n"
+        "# Wrap nlplug-findfs so mdev coldplug still runs while registering our RAM boot repo & apkovl\n"
+        "NLPLUG=/usr/sbin/nlplug-findfs\n"
+        "[ -x \"$NLPLUG\" ] || NLPLUG=/sbin/nlplug-findfs\n"
+        "if [ -x \"$NLPLUG\" ] && [ ! -e \"${NLPLUG}.real\" ]; then\n"
+        "    \"$BB\" mv \"$NLPLUG\" \"${NLPLUG}.real\"\n"
+        "    \"$BB\" cat << 'EOF' > \"$NLPLUG\"\n"
+        "#!/bin/sh\n"
+        "REAL_BIN=\"$0.real\"\n"
+        "[ -x \"$REAL_BIN\" ] && \"$REAL_BIN\" \"$@\"\n"
+        "rc=$?\n"
+        "if [ -f /media/chrono_ram/apks/.boot_repository ]; then\n"
+        "    /bin/busybox mkdir -p /tmp\n"
+        "    printf '/media/chrono_ram/apks\\n' > /tmp/repositories\n"
+        "    if [ -f /media/chrono_ram/headless.apkovl.tar.gz ]; then\n"
+        "        printf '/media/chrono_ram/headless.apkovl.tar.gz\\n' > /tmp/apkovls\n"
+        "    fi\n"
+        "    exit 0\n"
+        "fi\n"
+        "exit $rc\n"
+        "EOF\n"
+        "    \"$BB\" chmod 0755 \"$NLPLUG\"\n"
+        "fi\n\n"
+        "exec /init \"$@\"\n"
+    ).encode("utf-8")
+
+    out_cpio_gz.parent.mkdir(parents=True, exist_ok=True)
+    # compresslevel=1 because modloop-lts (SquashFS) and *.apk / *.tar.gz are already compressed
+    with gzip.open(out_cpio_gz, "wb", compresslevel=1) as gz:
+        # 1. /init_chrono executable wrapper
+        write_cpio_entry(gz, "init_chrono", 0o100755, init_chrono_sh, nlink=1)
+
+        # 2. /chrono_ram_media directory tree
+        for d in [
+            "chrono_ram_media",
+            "chrono_ram_media/boot",
+            "chrono_ram_media/apks",
+            f"chrono_ram_media/apks/{ALPINE_ARCH}",
+        ]:
+            write_cpio_entry(gz, d, 0o040755, b"", nlink=2)
+
+        # 3. Essential boot media files embedded directly in RAM
+        file_mappings: list[tuple[Path, str]] = [
+            (usb_root / ".alpine-release", "chrono_ram_media/.alpine-release"),
+            (usb_root / "headless.apkovl.tar.gz", "chrono_ram_media/headless.apkovl.tar.gz"),
+            (usb_root / "boot" / "modloop-lts", "chrono_ram_media/boot/modloop-lts"),
+            (usb_root / "apks" / ".boot_repository", "chrono_ram_media/apks/.boot_repository"),
+        ]
+        for apk_file in sorted((usb_root / "apks" / ALPINE_ARCH).iterdir()):
+            if apk_file.is_file():
+                file_mappings.append(
+                    (apk_file, f"chrono_ram_media/apks/{ALPINE_ARCH}/{apk_file.name}")
+                )
+
+        for src_path, cpio_rel in file_mappings:
+            write_cpio_entry(gz, cpio_rel, 0o100644, src_path.read_bytes(), nlink=1)
+
+        # 4. Standard CPIO trailer
+        write_cpio_entry(gz, "TRAILER!!!", 0, b"", nlink=1)
+
+
+def patch_grub_efi_search_target(efi_binary_path: Path) -> None:
+    """
+    Alpine's stock BOOTX64.EFI embeds:
+      search --no-floppy --set=root --label "alpine-std 3.25.1 x86_64"
+    which is a 24-char ISO9660 volume ID (impossible on 11-char FAT32 labels!).
+    Patch the exact 65-byte plain-ASCII command in the unsigned PE32+ GRUB config
+    module to locate our unique /boot/chrono_phase0.tag file deterministically.
+    """
+    raw = efi_binary_path.read_bytes()
+    needle = b'search --no-floppy --set=root --label "alpine-std '
+    pos = raw.find(needle)
+    if pos == -1:
+        raise RuntimeError("Could not find expected GRUB search command in BOOTX64.EFI")
+    nl_pos = raw.find(b"\n", pos)
+    if nl_pos == -1:
+        raise RuntimeError("Malformed embedded GRUB config in BOOTX64.EFI")
+
+    orig_line = raw[pos : nl_pos + 1]
+    replacement_cmd = b"search --no-floppy --set=root --file /boot/chrono_phase0.tag"
+    if len(replacement_cmd) + 1 > len(orig_line):
+        raise RuntimeError("Replacement GRUB search command exceeds embedded slot length")
+
+    pad_spaces = len(orig_line) - len(replacement_cmd) - 1
+    new_line = replacement_cmd + (b" " * pad_spaces) + b"\n"
+    assert len(new_line) == len(orig_line)
+
+    patched = raw[:pos] + new_line + raw[nl_pos + 1 :]
+    efi_binary_path.write_bytes(patched)
 
 
 # ==============================================================================
@@ -858,7 +1017,7 @@ def main() -> int:
             os.chmod(obsolete, stat.S_IWRITE)
             obsolete.unlink()
 
-    # Ensure standard uppercase EFI/BOOT/BOOTX64.EFI exists cleanly
+    # Ensure standard uppercase EFI/BOOT/BOOTX64.EFI exists cleanly and patch ISO9660 label search
     efi_src = usb_root / "efi" / "boot" / "bootx64.efi"
     if not efi_src.exists():
         raise RuntimeError("BOOTX64.EFI not found after ISO extraction")
@@ -866,24 +1025,31 @@ def main() -> int:
     shutil.move(str(usb_root / "efi"), str(efi_tmp))
     target_efi_dir = usb_root / "EFI" / "BOOT"
     target_efi_dir.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(efi_tmp / "boot" / "bootx64.efi"), str(target_efi_dir / "BOOTX64.EFI"))
+    bootx64_dest = target_efi_dir / "BOOTX64.EFI"
+    shutil.move(str(efi_tmp / "boot" / "bootx64.efi"), str(bootx64_dest))
     shutil.rmtree(efi_tmp)
+    patch_grub_efi_search_target(bootx64_dest)
 
-    # 3. Write ChronoOS Phase-0 UEFI GRUB config (Read-Only RAM + RTX 3050 passive efifb/simpledrm)
+    # Unique tag file located by patched BOOTX64.EFI across Ventoy virtual disks & bare-metal USB
+    marker_tag = usb_root / "boot" / "chrono_phase0.tag"
+    marker_tag.write_bytes(b"CHRONO_OS_PHASE0_RAM_PROBE\n")
+
+    # 3. Write ChronoOS Phase-0 UEFI GRUB config (100% RAM-Embedded Initrd + RTX 3050 passive efifb/simpledrm)
     grub_cfg = (
         "set timeout=1\n"
         "set default=0\n\n"
-        "menuentry \"ChronoOS Phase-0 Zero-Touch UEFI RAM-Probe (Read-Only 64GB RAM)\" {\n"
-        "    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage "
+        "menuentry \"ChronoOS Phase-0 Zero-Touch RAM-Embedded UEFI Probe (64GB RAM)\" {\n"
+        "    linux /boot/vmlinuz-lts rdinit=/init_chrono modloop=boot/modloop-lts "
+        "modules=loop,squashfs,sd-mod,usb-storage "
         "nomodeset modprobe.blacklist=nouveau,nvidia,nvidia_drm,nvidia_modeset console=tty0\n"
-        "    initrd /boot/initramfs-lts\n"
+        "    initrd /boot/initramfs-lts /boot/chrono_payload.cpio.gz\n"
         "}\n"
     )
     grub_cfg_path = usb_root / "boot" / "grub" / "grub.cfg"
     grub_cfg_path.parent.mkdir(parents=True, exist_ok=True)
     grub_cfg_path.write_bytes(grub_cfg.encode("utf-8"))
 
-    # 4. Resolve and cache offline diagnostic & UDP packages (socat, ethtool, lspci, dmidecode, flashrom, cyclictest, lsblk)
+    # 4. Resolve and cache offline diagnostic & UDP packages
     iso_apks_dir = usb_root / "apks" / ALPINE_ARCH
     extra_apks = resolve_and_fetch_extra_apks(iso_apks_dir, cache_dir)
     print(f"[OK] Bundling {len(extra_apks)} additional offline diagnostic APK packages into RAM overlay.")
@@ -893,18 +1059,53 @@ def main() -> int:
     build_headless_apkovl(repo_root, pubkey_line, extra_apks, apkovl_path)
     print(f"[OK] Generated {apkovl_path.name} ({apkovl_path.stat().st_size / 1024:.1f} KiB)")
 
-    # 6. Build optional bootable FAT32 disk image build/chrono_phase0_probe.img
-    if not args.skip_image:
-        build_fat32_disk_image(usb_root, img_path)
-        print(f"[OK] Generated bootable FAT32 image: build/{img_path.name}")
+    # 6. Build concatenated RAM payload archive /boot/chrono_payload.cpio.gz
+    payload_cpio_path = usb_root / "boot" / "chrono_payload.cpio.gz"
+    print("[*] Building 100% RAM-embedded payload archive boot/chrono_payload.cpio.gz ...")
+    build_ram_payload_cpio_gz(usb_root, payload_cpio_path)
+    # Validate CPIO archive structure using system bsdtar/libarchive
+    cpio_list = subprocess.check_output([tar_exe, "-tf", str(payload_cpio_path)], text=True).splitlines()
+    if "init_chrono" not in cpio_list or "chrono_ram_media/headless.apkovl.tar.gz" not in cpio_list:
+        raise RuntimeError("CPIO validation failed: missing init_chrono or headless.apkovl.tar.gz")
+    print(
+        f"[OK] Verified boot/chrono_payload.cpio.gz "
+        f"({payload_cpio_path.stat().st_size / (1024 * 1024):.1f} MiB, {len(cpio_list)} entries)"
+    )
 
-    # 7. Final verification summary
+    # 7. Build compact bootable FAT32 disk image build/chrono_phase0_probe.img (Ventoy & raw-USB ready)
+    if not args.skip_image:
+        img_stage = build_dir / "img_root_stage"
+        if img_stage.exists():
+            shutil.rmtree(img_stage, onexc=_clear_readonly)
+        (img_stage / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+        (img_stage / "boot" / "grub").mkdir(parents=True, exist_ok=True)
+        for rel_copy in [
+            ".alpine-release",
+            "EFI/BOOT/BOOTX64.EFI",
+            "boot/chrono_phase0.tag",
+            "boot/grub/grub.cfg",
+            "boot/vmlinuz-lts",
+            "boot/initramfs-lts",
+            "boot/chrono_payload.cpio.gz",
+        ]:
+            shutil.copy2(usb_root / rel_copy, img_stage / rel_copy)
+
+        build_fat32_disk_image(img_stage, img_path)
+        shutil.rmtree(img_stage, onexc=_clear_readonly)
+        print(
+            f"[OK] Generated bootable Ventoy/UEFI FAT32 image: build/{img_path.name} "
+            f"({img_path.stat().st_size / (1024 * 1024):.1f} MiB)"
+        )
+
+    # 8. Final verification summary
     print("\n=== ChronoOS Phase-0 Staged Artifacts Verification ===")
     for rel in [
         "EFI/BOOT/BOOTX64.EFI",
+        "boot/chrono_phase0.tag",
         "boot/grub/grub.cfg",
         "boot/vmlinuz-lts",
         "boot/initramfs-lts",
+        "boot/chrono_payload.cpio.gz",
         "boot/modloop-lts",
         "apks/.boot_repository",
         "headless.apkovl.tar.gz",
