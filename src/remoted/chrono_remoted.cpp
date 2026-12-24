@@ -72,7 +72,7 @@
 #include <vector>
 
 #ifndef CHRONO_OS_VERSION_STR
-#define CHRONO_OS_VERSION_STR "1.1.0-access-hotplug"
+#define CHRONO_OS_VERSION_STR "1.2.0-midi-stage"
 #endif
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */
@@ -2042,16 +2042,20 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         return;
     }
 
-    /* 2. Streaming large uploads: /api/v1/staging/upload and /api/v1/system/ota */
-    if (c.method == "POST" && (c.path == "/api/v1/staging/upload" || c.path == "/api/v1/system/ota")) {
+    /* 2. Streaming large uploads: /api/v1/staging/upload, /api/v1/system/ota, /api/v1/midi/instruments/upload */
+    if (c.method == "POST" && (c.path == "/api/v1/staging/upload" ||
+                               c.path == "/api/v1/system/ota" ||
+                               c.path == "/api/v1/midi/instruments/upload")) {
         if (c.claims.role == Role::NONE) {
             queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"AUTH_REQUIRED\"}");
             return;
         }
-        if (c.claims.role != Role::ADMIN) {
+        bool is_inst_up = (c.path == "/api/v1/midi/instruments/upload");
+        if ((!is_inst_up && c.claims.role != Role::ADMIN) ||
+            (is_inst_up && c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER)) {
             log_event(CHRONO_EVT_SECURITY, "RBAC_DENIED",
                       std::string("Role ") + role_to_str(c.claims.role) + " denied on " + c.path);
-            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ADMIN_REQUIRED\"}");
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN\"}");
             return;
         }
         if (c.path == "/api/v1/system/ota" && frame_.on_air_locked) {
@@ -2067,7 +2071,28 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         }
 
         ::mkdir("/var/rec/staging", 0755);
-        if (c.path == "/api/v1/staging/upload") {
+        if (is_inst_up) {
+            ::mkdir("/var/rec/instruments", 0755);
+            auto qparam = [&](const std::string &key, const std::string &def) {
+                std::string k = key + "=";
+                size_t p = c.query.find(k);
+                if (p == std::string::npos) return def;
+                std::string sub = c.query.substr(p + k.size());
+                size_t amp = sub.find('&');
+                if (amp != std::string::npos) sub = sub.substr(0, amp);
+                std::string cl = sanitize_filename(sub);
+                return cl.empty() ? def : cl;
+            };
+            std::string bank  = qparam("bank", "custom_bank");
+            std::string fname = qparam("file", "sample.wav");
+            std::string bdir  = "/var/rec/instruments/" + bank;
+            ::mkdir(bdir.c_str(), 0755);
+            c.activate_ota      = (c.query.find("reload=1") != std::string::npos ||
+                                   (fname.size() > 4 && fname.substr(fname.size() - 4) == ".sfz"));
+            c.stream_final_name = bdir + "/" + fname;
+            c.stream_tmp_path   = bdir + "/.part_" + std::to_string(c.fd) + "_" + fname;
+            c.mode              = ConnMode::HTTP_STREAM_STAGING;
+        } else if (c.path == "/api/v1/staging/upload") {
             std::string fname = "upload.bin";
             size_t np = c.query.find("name=");
             if (np != std::string::npos) {
@@ -2138,7 +2163,8 @@ void ChronoRemoted::finish_streaming_body(ClientConn &c) {
     std::string sha_hex = chrono::crypto::to_hex(dig.data(), dig.size());
 
     if (c.mode == ConnMode::HTTP_STREAM_STAGING) {
-        std::string final_path = "/var/rec/staging/" + c.stream_final_name;
+        bool is_inst = (c.stream_final_name.rfind("/var/rec/instruments/", 0) == 0);
+        std::string final_path = is_inst ? c.stream_final_name : ("/var/rec/staging/" + c.stream_final_name);
         if (::rename(c.stream_tmp_path.c_str(), final_path.c_str()) != 0) {
             ::unlink(c.stream_tmp_path.c_str());
             queue_http_response(c, 500, "Internal Server Error", "application/json",
@@ -2146,13 +2172,22 @@ void ChronoRemoted::finish_streaming_body(ClientConn &c) {
             return;
         }
         c.stream_tmp_path.clear();
-        log_event(CHRONO_EVT_INFO, "STAGING_UPLOAD",
-                  "Staged " + c.stream_final_name + " (" + std::to_string(c.content_length) +
+        if (is_inst && c.activate_ota && bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SFZ_RELOAD_BANK;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = 0U; /* Inst slot 0 */
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        log_event(CHRONO_EVT_INFO, is_inst ? "SFZ_UPLOAD" : "STAGING_UPLOAD",
+                  "Uploaded " + final_path + " (" + std::to_string(c.content_length) +
                   " bytes, sha256=" + sha_hex.substr(0, 16) + "...)");
         std::ostringstream ok;
         ok << "{\"ok\":true,\"filename\":\"" << json_escape(c.stream_final_name)
            << "\",\"path\":\"" << json_escape(final_path)
-           << "\",\"bytes\":" << c.content_length
+           << "\",\"reloaded\":" << ((is_inst && c.activate_ota) ? "true" : "false")
+           << ",\"bytes\":" << c.content_length
            << ",\"sha256\":\"" << sha_hex << "\"}";
         queue_http_response(c, 200, "OK", "application/json", ok.str());
         return;
@@ -2438,6 +2473,104 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                << "\",\"name\":\"" << json_escape(d.name) << "\"}";
         }
         js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+
+    /* Phase-6B: MIDI, LAN MIDI Hub (LVSP 0x8), 256-Voice Synth/Sampler & USB Multi-Out State */
+    if (c.method == "GET" && c.path == "/api/v1/midi/state") {
+        ChronoAudioState aud{};
+        bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":" << (ok ? "true" : "false")
+           << ",\"rawmidi_ready\":" << static_cast<unsigned>(aud.rawmidi_ready)
+           << ",\"lan_midi_mcast_on\":" << static_cast<unsigned>(aud.lan_midi_mcast_on)
+           << ",\"lan_midi_tx_clock\":" << static_cast<unsigned>(aud.lan_midi_tx_clock)
+           << ",\"lan_midi_tx_pkts\":" << aud.lan_midi_tx_pkts
+           << ",\"lan_midi_tx_events\":" << aud.lan_midi_tx_events
+           << ",\"lan_midi_rx_pkts\":" << aud.lan_midi_rx_pkts
+           << ",\"lan_midi_rx_events\":" << aud.lan_midi_rx_events
+           << ",\"lan_midi_rx_deduped\":" << aud.lan_midi_rx_deduped
+           << ",\"lan_midi_epoch_resets\":" << aud.lan_midi_epoch_resets
+           << ",\"active_voices\":" << aud.midi_active_voices
+           << ",\"peak_voices\":" << aud.midi_peak_voices
+           << ",\"voices_stolen\":" << aud.midi_voices_stolen
+           << ",\"unplug_panics\":" << aud.midi_unplug_panic_count
+           << ",\"last_onset_err_samples\":" << aud.midi_last_onset_err_samples
+           << ",\"click_on\":" << static_cast<unsigned>(aud.midi_click_on)
+           << ",\"click_bpm_x10\":" << aud.midi_click_bpm_x10
+           << ",\"click_stem\":" << static_cast<unsigned>(aud.midi_click_stem)
+           << ",\"learn_active\":" << static_cast<unsigned>(aud.midi_learn_active)
+           << ",\"learn_last_cc\":" << aud.midi_learn_last_cc
+           << ",\"sfz_regions\":" << aud.sfz_loaded_regions
+           << ",\"sfz_bytes\":" << aud.sfz_loaded_bytes
+           << ",\"sfz_rcu_gen\":" << aud.sfz_rcu_gen
+           << ",\"usb_out_active_ch\":" << static_cast<unsigned>(aud.usb_out_active_ch)
+           << ",\"usb_out_foldback\":" << static_cast<unsigned>(aud.usb_out_foldback_active)
+           << ",\"rt_alloc_count\":" << aud.rt_alloc_count
+           << ",\"dsp_proc_us_avg\":" << aud.dsp_proc_us_avg
+           << ",\"dsp_proc_us_max\":" << aud.dsp_proc_us_max
+           << ",\"alsa_xruns\":" << aud.alsa_xruns
+           << ",\"ports\":[";
+        for (int i = 0; i < CHRONO_MAX_MIDI_PORTS; ++i) {
+            const auto &p = aud.midi_ports[i];
+            if (i > 0) js << ",";
+            js << "{\"port\":" << i << ",\"present\":" << static_cast<unsigned>(p.present)
+               << ",\"active_notes\":" << static_cast<unsigned>(p.active_notes)
+               << ",\"rx_events\":" << p.rx_events << ",\"tx_events\":" << p.tx_events
+               << ",\"hw_uid\":\"" << json_escape(p.hw_uid) << "\",\"name\":\"" << json_escape(p.name) << "\"}";
+        }
+        js << "],\"peers\":[";
+        for (int i = 0; i < CHRONO_MAX_LAN_MIDI_PEER; ++i) {
+            const auto &pr = aud.lan_midi_peers[i];
+            if (i > 0) js << ",";
+            js << "{\"slot\":" << i << ",\"active\":" << static_cast<unsigned>(pr.active)
+               << ",\"dynamic\":" << static_cast<unsigned>(pr.is_dynamic)
+               << ",\"sync_mode\":" << static_cast<unsigned>(pr.sync_mode)
+               << ",\"port\":" << pr.udp_port
+               << ",\"tx_pkts\":" << pr.tx_packets << ",\"rx_pkts\":" << pr.rx_packets
+               << ",\"ip\":\"" << json_escape(pr.ip_str) << "\",\"name\":\"" << json_escape(pr.name) << "\"}";
+        }
+        js << "],\"instruments\":[";
+        for (int i = 0; i < CHRONO_MAX_MIDI_INST; ++i) {
+            const auto &in = aud.midi_inst[i];
+            if (i > 0) js << ",";
+            js << "{\"slot\":" << i << ",\"engine\":" << static_cast<unsigned>(in.engine)
+               << ",\"preset\":" << static_cast<unsigned>(in.preset_id)
+               << ",\"ch_mask\":" << in.ch_mask << ",\"stem\":" << static_cast<unsigned>(in.output_stem)
+               << ",\"voices\":" << static_cast<unsigned>(in.active_voices)
+               << ",\"gain_x10\":" << in.gain_db_x10
+               << ",\"bank\":\"" << json_escape(in.bank_name) << "\"}";
+        }
+        js << "],\"cc_map\":[";
+        for (int i = 0; i < CHRONO_MAX_MIDI_CC_VIS; ++i) {
+            const auto &cc = aud.midi_cc_map[i];
+            if (i > 0) js << ",";
+            js << "{\"active\":" << static_cast<unsigned>(cc.active)
+               << ",\"cc\":" << static_cast<unsigned>(cc.cc_num)
+               << ",\"ch\":" << static_cast<unsigned>(cc.ch_filter)
+               << ",\"target_type\":" << static_cast<unsigned>(cc.target_type)
+               << ",\"target_idx\":" << cc.target_idx
+               << ",\"last_val\":" << cc.last_val << "}";
+        }
+        js << "],\"stem_peaks_x10\":[";
+        for (int i = 0; i < CHRONO_MAX_MIDI_STEMS; ++i) {
+            if (i > 0) js << ",";
+            js << aud.midi_stem_peak_x10[i];
+        }
+        js << "],\"usb_out_peaks_x10\":[";
+        for (int i = 0; i < CHRONO_MAX_USB_OUT_CH; ++i) {
+            if (i > 0) js << ",";
+            js << aud.usb_out_peak_x10[i];
+        }
+        js << "],\"usb_out_patch\":[";
+        for (int i = 0; i < 16; ++i) {
+            const auto &up = aud.usb_out_patch[i];
+            if (i > 0) js << ",";
+            js << "{\"ch\":" << i << ",\"src_type\":" << static_cast<unsigned>(up.src_type)
+               << ",\"src_idx\":" << up.src_idx << ",\"fb_excl\":" << static_cast<unsigned>(up.foldback_exclude) << "}";
+        }
+        js << "],\"stage_fader_ch0\":" << aud.stage_fader_db_x10[0] << "}";
         queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
@@ -3399,6 +3532,169 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(ch, 2, 32));
             cmd.param_u32[2] = static_cast<uint32_t>(seed & 0xFF);
             cmd.param_i32[0] = static_cast<int32_t>(std::clamp<int64_t>(ppm_x10, -10000, 10000));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    /* Phase-6B: MIDI PANIC, Instrument Config, MIDI Learn, Click, LAN MIDI Hub & USB Multi-Out */
+    if (c.method == "POST" && c.path == "/api/v1/midi/panic") {
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_MIDI_PANIC;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"panic\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/midi/learn") {
+        int64_t mode = 1, ttype = 1, tidx = 0, slot = 0;
+        json_get_int(body, "mode", mode);
+        json_get_int(body, "target_type", ttype);
+        json_get_int(body, "target_idx", tidx);
+        json_get_int(body, "slot", slot);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_MIDI_LEARN;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(mode);
+            cmd.param_u32[1] = static_cast<uint32_t>(ttype);
+            cmd.param_u32[2] = static_cast<uint32_t>(tidx);
+            cmd.param_u32[3] = static_cast<uint32_t>(slot);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/midi/click") {
+        int64_t en = 1, bpm_x10 = 1200, stem = 13, gain_x10 = 0;
+        json_get_int(body, "enable", en);
+        json_get_int(body, "bpm_x10", bpm_x10);
+        json_get_int(body, "stem", stem);
+        json_get_int(body, "gain_x10", gain_x10);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_MIDI_CLICK;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(en ? 1 : 0);
+            cmd.param_u32[1] = static_cast<uint32_t>(bpm_x10);
+            cmd.param_u32[2] = static_cast<uint32_t>(stem & 31);
+            cmd.param_i32[0] = static_cast<int32_t>(gain_x10);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/midi/lan/config") {
+        int64_t mcast = 1, fwd_mask = 65535, clk = 1, sim_loss = 0;
+        json_get_int(body, "multicast", mcast);
+        json_get_int(body, "fwd_mask", fwd_mask);
+        json_get_int(body, "tx_clock", clk);
+        json_get_int(body, "sim_loss_pct", sim_loss);
+        if (sim_loss > 0 && frame_.on_air_locked) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_LAN_MIDI_CFG;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(mcast ? 1 : 0);
+            cmd.param_u32[1] = static_cast<uint32_t>(fwd_mask & 0xFFFF);
+            cmd.param_u32[2] = static_cast<uint32_t>(clk ? 1 : 0);
+            cmd.param_u32[3] = static_cast<uint32_t>(std::clamp<int64_t>(sim_loss, 0, 50));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/midi/lan/peer") {
+        std::string ip;
+        int64_t add = 1, port = 50215, pmask = 65535, dir = 3;
+        json_get_string(body, "ip", ip);
+        json_get_int(body, "add", add);
+        json_get_int(body, "port", port);
+        json_get_int(body, "port_mask", pmask);
+        json_get_int(body, "dir", dir);
+        struct in_addr ia{};
+        if (::inet_pton(AF_INET, ip.c_str(), &ia) != 1) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_IP\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_LAN_MIDI_PEER;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(add ? 1 : 0);
+            cmd.param_u32[1] = ia.s_addr;
+            cmd.param_u32[2] = static_cast<uint32_t>(port & 0xFFFF);
+            cmd.param_u32[3] = static_cast<uint32_t>((pmask & 0xFFFF) | ((dir & 0xFF) << 16));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/midi/usb-out/patch") {
+        int64_t ch = 0, stype = 0, sidx = 0, fb_ex = 0;
+        json_get_int(body, "ch", ch);
+        json_get_int(body, "src_type", stype);
+        json_get_int(body, "src_idx", sidx);
+        json_get_int(body, "foldback_exclude", fb_ex);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_USB_OUT_PATCH;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch & 63);
+            cmd.param_u32[1] = static_cast<uint32_t>(stype & 0xFF);
+            cmd.param_u32[2] = static_cast<uint32_t>(sidx & 0xFFFF);
+            cmd.param_u32[3] = static_cast<uint32_t>(fb_ex ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/devtools/midi/inject") {
+        if (frame_.on_air_locked) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        std::string action = "raw";
+        json_get_string(body, "action", action);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            if (action == "unplug") {
+                int64_t port = 0;
+                json_get_int(body, "port", port);
+                cmd.opcode = CHRONO_CMD_MIDI_SIM_UNPLUG;
+                cmd.param_u32[0] = static_cast<uint32_t>(port & 15);
+            } else if (action == "usb_out_ch") {
+                int64_t ch = 16;
+                json_get_int(body, "channels", ch);
+                cmd.opcode = CHRONO_CMD_MIDI_USB_OUT_SIM;
+                cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(ch, 2, 64));
+            } else {
+                int64_t port = 0, b0 = 0x90, b1 = 60, b2 = 100, len = 3, off_ns = 0;
+                json_get_int(body, "port", port);
+                json_get_int(body, "b0", b0);
+                json_get_int(body, "b1", b1);
+                json_get_int(body, "b2", b2);
+                json_get_int(body, "len", len);
+                json_get_int(body, "offset_ns", off_ns);
+                cmd.opcode = CHRONO_CMD_MIDI_INJECT_RAW;
+                cmd.param_u32[0] = static_cast<uint32_t>(port & 15);
+                cmd.param_u32[1] = static_cast<uint32_t>((b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((len & 0xFF) << 24));
+                cmd.param_u32[2] = static_cast<uint32_t>(std::clamp<int64_t>(off_ns, 0, 999999));
+            }
             chrono_cmd_enqueue(bus_, cmd);
         }
         queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);

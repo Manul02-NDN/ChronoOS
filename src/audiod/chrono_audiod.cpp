@@ -24,6 +24,8 @@
 #include "audio_hotplug.hpp"
 #include "chrono/chrono_shm.h"
 #include "chrono/chrono_tandem.h"
+#include "midi_io.hpp"
+#include "midi_synth_rack.hpp"
 #include "rf64_salvage.hpp"
 #include "show_scenes.hpp"
 
@@ -503,7 +505,15 @@ public:
         audio_state_.pfl_profile             = ULAC_PROFILE_L2;
         audio_state_.pfl_src_idx             = 0;
         std::snprintf(audio_state_.tie_line_msg, sizeof(audio_state_.tie_line_msg),
-                      "Stage MixRack & Studio Digital Split Ready (0 ms lookahead)");
+                      "Stage MixRack, LAN MIDI Hub & 256-Voice ECC Synth Ready (0 ms lookahead)");
+
+        /* Phase-6B: Initialize 256-Voice ECC RAM Multi-Sampler/Synth & RawMIDI + LAN MIDI Hub BEFORE mlockall/RT! */
+        midi_synth_.init_preallocated();
+        (void)midi_io_.init(static_cast<uint32_t>((mono_ns() ^ 0x43484D31ULL) & 0xFFFFFFFFULL));
+        audio_state_.rawmidi_ready = 1U;
+        midi_io_.export_telemetry(audio_state_);
+        midi_synth_.export_telemetry(audio_state_);
+
         chrono_audio_write(bus_, audio_state_);
 
         /* Lock current & future RAM pages into 64 GiB ECC DRAM */
@@ -519,6 +529,7 @@ public:
         std::thread tx_th(&ChronoAudiod::aoip_tx_loop, this);
         std::thread pfl_th(&ChronoAudiod::pfl_encode_loop, this);
         std::thread rec_th(&ChronoAudiod::rf64_disk_loop, this);
+        std::thread midi_th(&ChronoAudiod::midi_io_loop, this);
 
         /* Run Master 1.000 ms Audio Clock Loop on Core 4 (SCHED_FIFO 92) */
         master_rt_loop();
@@ -537,9 +548,11 @@ public:
         for (uint32_t w = 0; w < kDspWorkers; ++w) {
             if (dsp_threads_[w].joinable()) dsp_threads_[w].join();
         }
-        if (tx_th.joinable())  tx_th.join();
-        if (pfl_th.joinable()) pfl_th.join();
-        if (rec_th.joinable()) rec_th.join();
+        if (tx_th.joinable())   tx_th.join();
+        if (pfl_th.joinable())  pfl_th.join();
+        if (rec_th.joinable())  rec_th.join();
+        if (midi_th.joinable()) midi_th.join();
+        midi_io_.close_all();
 
         audio_state_.audiod_online = 0;
         audio_state_.hub_state     = CHRONO_HUB_OFFLINE;
@@ -906,6 +919,100 @@ private:
                     futex_wake_all(rec_notify_);
                     break;
                 }
+                case CHRONO_CMD_MIDI_PANIC: {
+                    midi_synth_.panic_all_voices();
+                    chrono::audio::RtMidiEvent pev{};
+                    pev.mono_ns  = mono_ns();
+                    pev.is_panic = 1U;
+                    (void)midi_io_.push_from_rt(pev);
+                    break;
+                }
+                case CHRONO_CMD_MIDI_SET_INST: {
+                    uint8_t slot   = static_cast<uint8_t>(cmd.param_u32[0] & 0x0FU);
+                    uint8_t eng    = static_cast<uint8_t>(cmd.param_u32[1] & 0xFFU);
+                    uint8_t preset = static_cast<uint8_t>((cmd.param_u32[1] >> 8) & 0xFFU);
+                    uint16_t chm   = static_cast<uint16_t>(cmd.param_u32[2] & 0xFFFFU);
+                    uint8_t sport  = static_cast<uint8_t>((cmd.param_u32[2] >> 16) & 0xFFU);
+                    uint8_t stem   = static_cast<uint8_t>(cmd.param_u32[3] & 0x1FU);
+                    int16_t gdb    = static_cast<int16_t>(cmd.param_i32[0]);
+                    int8_t  tr     = static_cast<int8_t>(cmd.param_i32[1]);
+                    uint8_t klo    = static_cast<uint8_t>(cmd.param_i32[2] & 0x7FU);
+                    uint8_t khi    = static_cast<uint8_t>((cmd.param_i32[2] >> 8) & 0x7FU);
+                    if (khi == 0U && klo == 0U) khi = 127U;
+                    midi_synth_.configure_instrument(slot, eng, preset, chm, sport, stem, gdb, tr, klo, khi);
+                    break;
+                }
+                case CHRONO_CMD_MIDI_LEARN: {
+                    midi_synth_.set_midi_learn(
+                        static_cast<uint8_t>(cmd.param_u32[0]),
+                        static_cast<uint8_t>(cmd.param_u32[1]),
+                        static_cast<uint16_t>(cmd.param_u32[2]),
+                        cmd.param_u32[3]);
+                    break;
+                }
+                case CHRONO_CMD_MIDI_CLICK: {
+                    midi_synth_.set_click(
+                        cmd.param_u32[0] != 0U,
+                        static_cast<uint16_t>(cmd.param_u32[1] ? cmd.param_u32[1] : 1200U),
+                        static_cast<uint8_t>(cmd.param_u32[2] & 31U),
+                        static_cast<int16_t>(cmd.param_i32[0]));
+                    break;
+                }
+                case CHRONO_CMD_LAN_MIDI_CFG: {
+                    midi_io_.set_lan_config(
+                        cmd.param_u32[0] != 0U,
+                        static_cast<uint16_t>(cmd.param_u32[1] ? cmd.param_u32[1] : 0xFFFFU),
+                        cmd.param_u32[2] != 0U,
+                        static_cast<uint8_t>(cmd.param_u32[3] & 0xFFU));
+                    break;
+                }
+                case CHRONO_CMD_LAN_MIDI_PEER: {
+                    (void)midi_io_.add_or_remove_static_peer(
+                        cmd.param_u32[0] != 0U,
+                        cmd.param_u32[1],
+                        static_cast<uint16_t>(cmd.param_u32[2] & 0xFFFFU),
+                        static_cast<uint16_t>(cmd.param_u32[3] & 0xFFFFU),
+                        static_cast<uint8_t>((cmd.param_u32[3] >> 16) & 0xFFU));
+                    break;
+                }
+                case CHRONO_CMD_USB_OUT_PATCH: {
+                    midi_synth_.set_usb_out_patch(
+                        static_cast<uint8_t>(cmd.param_u32[0] & 63U),
+                        static_cast<uint8_t>(cmd.param_u32[1] & 0xFFU),
+                        static_cast<uint16_t>(cmd.param_u32[2] & 0xFFFFU),
+                        static_cast<uint8_t>(cmd.param_u32[3] & 1U));
+                    break;
+                }
+                case CHRONO_CMD_MIDI_INJECT_RAW: {
+                    chrono::audio::RtMidiEvent iev{};
+                    iev.mono_ns    = mono_ns() + static_cast<uint64_t>(cmd.param_u32[2]);
+                    iev.port_index = static_cast<uint8_t>(cmd.param_u32[0] & 0x0FU);
+                    iev.status     = static_cast<uint8_t>(cmd.param_u32[1] & 0xFFU);
+                    iev.data1      = static_cast<uint8_t>((cmd.param_u32[1] >> 8) & 0xFFU);
+                    iev.data2      = static_cast<uint8_t>((cmd.param_u32[1] >> 16) & 0xFFU);
+                    iev.reserved   = static_cast<uint16_t>((cmd.param_u32[1] >> 24) & 0xFFU);
+                    iev.is_panic   = 3U; /* Raw byte injection through Midi1ByteParser + LAN Hub! */
+                    (void)midi_io_.push_from_rt(iev);
+                    break;
+                }
+                case CHRONO_CMD_MIDI_SIM_UNPLUG: {
+                    chrono::audio::RtMidiEvent uev{};
+                    uev.mono_ns    = mono_ns();
+                    uev.port_index = static_cast<uint8_t>(cmd.param_u32[0] & 0x0FU);
+                    uev.is_panic   = 2U; /* Simulated USB-MIDI cable unplug */
+                    (void)midi_io_.push_from_rt(uev);
+                    break;
+                }
+                case CHRONO_CMD_SFZ_RELOAD_BANK: {
+                    pending_sfz_slot_.store(static_cast<int32_t>(cmd.param_u32[0] & 0x0FU), std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                    break;
+                }
+                case CHRONO_CMD_MIDI_USB_OUT_SIM: {
+                    midi_synth_.set_usb_out_active_ch(static_cast<uint8_t>(cmd.param_u32[0]));
+                    break;
+                }
                 default:
                     break;
             }
@@ -1252,6 +1359,82 @@ private:
                 }
             }
 
+            /* Phase-6B: Drain RawMIDI + LAN MIDI Hub events, render 256-voice ECC Synth/Sampler (0 RT alloc!) */
+            {
+                chrono::audio::RtMidiEvent mev{};
+                while (midi_io_.pop_for_rt(mev)) {
+                    midi_synth_.handle_rt_midi_event(
+                        mev, t_start,
+                        [&](uint8_t target_type, uint16_t target_idx, uint8_t cc_val) {
+                            if (target_type == 1U && target_idx < kNumChannels) {
+                                int16_t fdb = static_cast<int16_t>(-600 + (static_cast<int32_t>(cc_val) * 720) / 127);
+                                channels_[target_idx].fader_db_x10 = fdb;
+                                audio_state_.stage_fader_db_x10[target_idx] = fdb;
+                            } else if (target_type == 2U && target_idx < kNumChannels) {
+                                uint8_t m = (cc_val >= 64U) ? 1U : 0U;
+                                channels_[target_idx].muted = m;
+                                audio_state_.stage_muted[target_idx] = m;
+                            } else if (target_type == 3U && target_idx < kAuxBuses) {
+                                int16_t adb = static_cast<int16_t>(-600 + (static_cast<int32_t>(cc_val) * 720) / 127);
+                                aux_master_x10_[target_idx] = adb;
+                                audio_state_.aux_master_gain_x10[target_idx] = adb;
+                            }
+                        },
+                        [&](uint8_t scene_slot) {
+                            if (scene_slot < CHRONO_MAX_SCENES) {
+                                pending_scene_recall_ms_.store(0U, std::memory_order_relaxed);
+                                pending_scene_recall_slot_.store(static_cast<int32_t>(scene_slot), std::memory_order_release);
+                                rec_notify_.fetch_add(1U, std::memory_order_release);
+                                futex_wake_all(rec_notify_);
+                            }
+                        });
+                }
+                midi_synth_.render_block(midi_stems_);
+                /* Map MidiStem 0..31 into 256-ch Studio Split channels 224..255 (bit-exact, 0 crosstalk!) */
+                for (uint32_t ms = 0; ms < CHRONO_MAX_MIDI_STEMS; ++ms) {
+                    const uint32_t split_ch = 224U + ms;
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        stx.pcm_planar[split_ch * kBlockSamples + i] = float_to_i24(midi_stems_[ms][i]);
+                    }
+                }
+            }
+
+            /* Build Discrete Multi-Channel USB Out (2..64 ch) + Auto Stereo Foldback for 2-ch cards */
+            const uint8_t usb_ch_cnt = midi_synth_.usb_out_active_ch();
+            for (uint32_t u = 0; u < CHRONO_MAX_USB_OUT_CH; ++u) {
+                const auto &patch = midi_synth_.usb_out_patch(static_cast<uint8_t>(u));
+                float pk = 0.0f;
+                for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                    float v = 0.0f;
+                    switch (patch.src_type) {
+                        case CHRONO_USBOUT_STAGE_PA_L: v = pa_l[i]; break;
+                        case CHRONO_USBOUT_STAGE_PA_R: v = pa_r[i]; break;
+                        case CHRONO_USBOUT_MIDI_STEM:
+                            if (patch.src_idx < CHRONO_MAX_MIDI_STEMS) v = midi_stems_[patch.src_idx][i];
+                            break;
+                        case CHRONO_USBOUT_AUX_IEM_L:
+                            if (patch.src_idx < kAuxBuses) v = aux_l[patch.src_idx][i];
+                            break;
+                        case CHRONO_USBOUT_AUX_IEM_R:
+                            if (patch.src_idx < kAuxBuses) v = aux_r[patch.src_idx][i];
+                            break;
+                        case CHRONO_USBOUT_INPUT_CH:
+                            if (patch.src_idx < kStageDspCh) v = stage_work_[patch.src_idx][i];
+                            break;
+                        default: break;
+                    }
+                    usb_out_i24_[u][i] = float_to_i24(v);
+                    float a = std::fabs(v);
+                    if (a > pk) pk = a;
+                    /* If 2-ch Auto Stereo Foldback is active, sum non-excluded MidiStems into PA L/R */
+                    if (usb_ch_cnt <= 2U && patch.src_type == CHRONO_USBOUT_MIDI_STEM && !patch.foldback_exclude) {
+                        pa_l[i] += v * 0.5f;
+                        pa_r[i] += v * 0.5f;
+                    }
+                }
+                usb_out_peak_x10_[u] = lin_to_dbfs_x10(pk);
+            }
+
             /* Convert Stage PA L/R to 24-bit & feed hardware ALSA Direct MMAP HAL */
             int32_t pa_i24_l[kBlockSamples], pa_i24_r[kBlockSamples];
             float pa_pk_l = 0.0f, pa_pk_r = 0.0f, pa_sq_l = 0.0f, pa_sq_r = 0.0f;
@@ -1265,7 +1448,13 @@ private:
                 pa_sq_r += pa_r[i] * pa_r[i];
             }
             if (alsa_.is_open()) {
-                (void)alsa_.write_stereo_i24(pa_i24_l, pa_i24_r, kBlockSamples);
+                if (alsa_.info().channels > 2U) {
+                    const int32_t *ptrs[CHRONO_MAX_USB_OUT_CH]{};
+                    for (uint32_t u = 0; u < CHRONO_MAX_USB_OUT_CH; ++u) ptrs[u] = usb_out_i24_[u];
+                    (void)alsa_.write_multichannel_i24(ptrs, usb_ch_cnt, kBlockSamples);
+                } else {
+                    (void)alsa_.write_stereo_i24(pa_i24_l, pa_i24_r, kBlockSamples);
+                }
             }
 
             /* 6. Push Remote PFL Stereo Tap to Core 3 ULAC-256 Encoder */
@@ -1408,6 +1597,11 @@ private:
                 audio_state_.iem_active_mask      = iem_active_mask_.load(std::memory_order_relaxed);
                 audio_state_.scenes_saved_mask    = scenes_saved_mask_.load(std::memory_order_relaxed);
                 audio_state_.show_save_count      = show_save_count_.load(std::memory_order_relaxed);
+                midi_io_.export_telemetry(audio_state_);
+                midi_synth_.export_telemetry(audio_state_);
+                for (uint32_t u = 0; u < CHRONO_MAX_USB_OUT_CH; ++u) {
+                    audio_state_.usb_out_peak_x10[u] = usb_out_peak_x10_[u];
+                }
                 hotplug_.publish_to_state(audio_state_);
                 for (uint32_t b = 0; b < kAuxBuses; ++b) {
                     audio_state_.iem_tx_packets[b] = iem_tx_pkts_[b].load(std::memory_order_relaxed);
@@ -1814,6 +2008,23 @@ private:
             }
             hotplug_.save_known_devices_if_dirty();
 
+            /* Phase-6B Non-RT SFZ + WAV Bank Hot-Load into ECC RAM with Atomic RCU Swap (Core 10) */
+            int32_t sfz_slot = pending_sfz_slot_.exchange(-1, std::memory_order_acq_rel);
+            if (sfz_slot >= 0 && sfz_slot < CHRONO_MAX_MIDI_INST) {
+                DIR *id = ::opendir("/var/rec/instruments");
+                if (id) {
+                    struct dirent *de = nullptr;
+                    while ((de = ::readdir(id)) != nullptr) {
+                        if (de->d_name[0] == '.') continue;
+                        std::string bdir = std::string("/var/rec/instruments/") + de->d_name;
+                        if (midi_synth_.load_sfz_bank_from_dir(bdir, static_cast<uint8_t>(sfz_slot))) {
+                            break;
+                        }
+                    }
+                    ::closedir(id);
+                }
+            }
+
             uint32_t req = rec_cmd_state_.load(std::memory_order_acquire);
 
             /* Handle Start Recording transition: open RF64 Poly-WAV and splice RAM Pre-Roll! */
@@ -2006,10 +2217,24 @@ private:
         }
     }
 
+    /* Core 2-3 Dedicated RawMIDI + Bidirectional LAN MIDI Hub Thread (SCHED_FIFO 86) */
+    void midi_io_loop() {
+        pin_thread(2, SCHED_FIFO, 86);
+        while (!g_stop.load(std::memory_order_acquire)) {
+            midi_io_.poll_once(1);
+        }
+    }
+
     ChronoSharedBus *bus_ = nullptr;
     ChronoAudioState audio_state_{};
     chrono::audio::AlsaMmapHal alsa_;
     chrono::audio::AudioHotplugManager hotplug_;
+    chrono::audio::MidiIoAndLanHub midi_io_;
+    chrono::audio::MidiSynthRack midi_synth_;
+    float   midi_stems_[CHRONO_MAX_MIDI_STEMS][kBlockSamples]{};
+    int32_t usb_out_i24_[CHRONO_MAX_USB_OUT_CH][kBlockSamples]{};
+    int16_t usb_out_peak_x10_[CHRONO_MAX_USB_OUT_CH]{};
+    std::atomic<int32_t> pending_sfz_slot_{-1};
     ulac::net::UdpEngine udp_tx_, udp_tx_b_, udp_rx_a_, udp_rx_b_;
     ulac::transport::SfPacketizer split_pktz_;
     ulac::transport::Raid6Encoder split_fec_;
@@ -2124,7 +2349,7 @@ int main() {
         std::fprintf(stderr, "[chrono_audiod] FATAL: Failed to initialize Hard-RT audio plane.\n");
         return 1;
     }
-    std::fprintf(stderr, "[chrono_audiod] v0.4.0-tandem-hub online (Cores 2-11, 512x512 RCU, SMPTE 2022-7, 16x ULAC-IEM, 0 RT alloc).\n");
+    std::fprintf(stderr, "[chrono_audiod] v1.2.0-midi-stage online (Cores 2-11, RawMIDI + LAN MIDI Hub + 256-Voice ECC Synth + USB Multi-Out, 0 RT alloc).\n");
     daemon.run();
     return 0;
 }

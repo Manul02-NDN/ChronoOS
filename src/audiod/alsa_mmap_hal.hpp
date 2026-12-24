@@ -43,6 +43,9 @@ public:
      * Returns true if hardware DMA consumed frames, false on fallback/error. */
     bool write_stereo_i24(const int32_t *left_24, const int32_t *right_24, uint32_t frames);
 
+    /* Multi-channel discrete playback (2..64 channels) directly into kernel ALSA MMAP DMA ring. */
+    bool write_multichannel_i24(const int32_t *const *ch_ptrs, uint32_t num_ch, uint32_t frames);
+
     /* Wait until at least one hardware period is available (for ALSA-clocked master mode). */
     bool wait_period(int timeout_ms = 5);
 

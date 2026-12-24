@@ -33,7 +33,7 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00060000U           /* v1.1.0-access-hotplug */
+#define CHRONO_SHM_VERSION       0x00070000U           /* v1.2.0-midi-stage */
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -128,8 +128,100 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_SAVE_SHOW_NOW      = 25, /* Force atomic write of /etc/chrono/active_show.chrshow */
     CHRONO_CMD_SET_HOTPLUG_POLICY = 26, /* param_u32[0]=0(SMART_STAGE)|1(FULL_AUTO)|2(MANUAL_QUARANTINE) */
     CHRONO_CMD_APPROVE_AUDIO_DEV  = 27, /* param_u32[0]=slot(1..7), param_u32[1]=start_ch(0xFFFF=auto) */
-    CHRONO_CMD_SIM_HOTPLUG_DEV    = 28  /* param_u32[0]=plug(1|0), param_u32[1]=ch(2..32), param_u32[2]=seed, param_i32[0]=ppm_x10 */
+    CHRONO_CMD_SIM_HOTPLUG_DEV    = 28, /* param_u32[0]=plug(1|0), param_u32[1]=ch(2..32), param_u32[2]=seed, param_i32[0]=ppm_x10 */
+    CHRONO_CMD_MIDI_PANIC         = 29, /* All Notes Off + All Sound Off + LAN emergency Note Off */
+    CHRONO_CMD_MIDI_SET_INST      = 30, /* u32[0]=slot(0..15), [1]=engine|preset<<8, [2]=ch_mask|port<<16, [3]=stem|flags<<8; i32[0]=gain_x10, [1]=transpose, [2]=lo|hi<<8 */
+    CHRONO_CMD_MIDI_LEARN         = 31, /* u32[0]=mode(0=cancel,1=arm,2=clear_slot), [1]=target_type, [2]=target_idx, [3]=slot */
+    CHRONO_CMD_MIDI_CLICK         = 32, /* u32[0]=enable(0/1), [1]=bpm_x10(400..2800), [2]=stem(0..31); i32[0]=gain_x10 */
+    CHRONO_CMD_LAN_MIDI_CFG       = 33, /* u32[0]=mcast_on(0/1), [1]=fwd_port_mask, [2]=tx_clock(0/1), [3]=sim_loss_pct */
+    CHRONO_CMD_LAN_MIDI_PEER      = 34, /* u32[0]=op(1=add,0=del), [1]=ipv4_be, [2]=port, [3]=port_mask|flags<<16 */
+    CHRONO_CMD_USB_OUT_PATCH      = 35, /* u32[0]=usb_out_ch(0..63), [1]=src_type(0..6), [2]=src_idx, [3]=foldback_exclude(0/1) */
+    CHRONO_CMD_MIDI_INJECT_RAW    = 36, /* ON-AIR guarded: u32[0]=port(0..15), [1]=b0|b1<<8|b2<<16|len<<24, [2]=offset_ns, [3]=flags */
+    CHRONO_CMD_MIDI_SIM_UNPLUG    = 37, /* ON-AIR guarded: u32[0]=port(0..15) */
+    CHRONO_CMD_SFZ_RELOAD_BANK    = 38, /* u32[0]=inst_slot(0..15), [1]=bank_id_hash */
+    CHRONO_CMD_MIDI_USB_OUT_SIM   = 39  /* ON-AIR guarded: u32[0]=sim_out_channels(2..64) */
 };
+
+#define CHRONO_MAX_MIDI_PORTS    16
+#define CHRONO_MAX_LAN_MIDI_PEER 16
+#define CHRONO_MAX_MIDI_INST     16
+#define CHRONO_MAX_MIDI_STEMS    32
+#define CHRONO_MAX_USB_OUT_CH    64
+#define CHRONO_MAX_MIDI_CC_VIS   16
+
+enum ChronoMidiEngineType {
+    CHRONO_MIDI_ENG_OFF         = 0,
+    CHRONO_MIDI_ENG_SFZ_SAMPLER = 1,
+    CHRONO_MIDI_ENG_VA_FM_SYNTH = 2,
+    CHRONO_MIDI_ENG_EXT_THRU    = 3
+};
+
+enum ChronoUsbOutSrcType {
+    CHRONO_USBOUT_OFF        = 0,
+    CHRONO_USBOUT_STAGE_PA_L = 1,
+    CHRONO_USBOUT_STAGE_PA_R = 2,
+    CHRONO_USBOUT_MIDI_STEM  = 3, /* src_idx = 0..31 (MidiStem 1..32) */
+    CHRONO_USBOUT_AUX_IEM_L  = 4, /* src_idx = 0..15 */
+    CHRONO_USBOUT_AUX_IEM_R  = 5, /* src_idx = 0..15 */
+    CHRONO_USBOUT_INPUT_CH   = 6, /* src_idx = 0..255 */
+    CHRONO_USBOUT_CUE_L      = 7,
+    CHRONO_USBOUT_CUE_R      = 8
+};
+
+typedef struct ChronoMidiPortInfo {
+    uint8_t  present;
+    uint8_t  port_index;
+    uint8_t  lan_fwd_enabled;
+    uint8_t  active_notes;
+    uint32_t rx_events;
+    uint32_t tx_events;
+    uint64_t last_activity_ms;
+    char     hw_uid[32];
+    char     name[32];
+} ChronoMidiPortInfo;
+
+typedef struct ChronoLanMidiPeerInfo {
+    uint8_t  active;
+    uint8_t  is_dynamic;
+    uint8_t  sync_mode;       /* 0=Direct LAN, 1=Audio-Synced */
+    uint8_t  direction_flags; /* bit0=TX, bit1=RX */
+    uint16_t udp_port;
+    uint16_t port_mask;
+    uint32_t ipv4_be;
+    uint32_t tx_packets;
+    uint32_t rx_packets;
+    char     ip_str[20];
+    char     name[20];
+} ChronoLanMidiPeerInfo;
+
+typedef struct ChronoMidiInstSlot {
+    uint8_t  engine;          /* ChronoMidiEngineType */
+    uint8_t  preset_id;       /* 0=DrumKit, 1=FM EP, 2=SawLead, 3=ZdfBass, 4=Pad, 5=Organ, 6=Grand/SFZ */
+    uint8_t  src_port;        /* 0xFF = ALL MIDI, 0..15 = specific USB port, 0xFE = LAN only */
+    uint8_t  output_stem;     /* Base MidiStem 0..31 */
+    uint16_t ch_mask;         /* Bitmask of MIDI channels 1..16 (bit 0 = Ch 1, bit 9 = Ch 10) */
+    int8_t   transpose;       /* -24..+24 semitones */
+    uint8_t  key_lo;          /* 0..127 */
+    uint8_t  key_hi;          /* 0..127 */
+    uint8_t  active_voices;
+    int16_t  gain_db_x10;
+    char     bank_name[24];
+} ChronoMidiInstSlot;
+
+typedef struct ChronoMidiCcBinding {
+    uint8_t  active;
+    uint8_t  cc_num;
+    uint8_t  ch_filter;       /* 0xFF = Omni, 0..15 = Ch 1..16 */
+    uint8_t  target_type;     /* 1=Fader, 2=Mute, 3=AuxMaster, 4=InstGain */
+    uint16_t target_idx;
+    uint16_t last_val;
+} ChronoMidiCcBinding;
+
+typedef struct ChronoUsbOutPatch {
+    uint8_t  src_type;        /* ChronoUsbOutSrcType */
+    uint8_t  foldback_exclude;/* 1 = exclude from 2-ch stereo foldback (e.g. Click/Cue) */
+    uint16_t src_idx;
+} ChronoUsbOutPatch;
 
 enum ChronoHotplugPolicy {
     CHRONO_AUTO_AIR_SMART_STAGE       = 0,
@@ -418,6 +510,41 @@ typedef struct ChronoAudioState {
     uint8_t  rawmidi_ready;
     uint8_t  usb_irq_pinned;
     ChronoAudioDevSlot hw_devs[CHRONO_MAX_HW_AUDIO_DEVS];
+
+    /* Phase-6B: USB RawMIDI (16 ports), Bidirectional LAN MIDI Hub (LVSP 0x8),
+     * 256-Voice ECC RAM Multi-Sampler/Synth & Multi-Channel USB Out (2..64 ch) */
+    uint8_t  lan_midi_mcast_on;
+    uint8_t  lan_midi_tx_clock;
+    uint8_t  midi_learn_active;
+    uint8_t  midi_learn_target_type;
+    uint16_t midi_learn_target_idx;
+    uint16_t midi_learn_last_cc;
+    uint16_t midi_active_voices;
+    uint16_t midi_peak_voices;
+    uint32_t midi_voices_stolen;
+    uint32_t midi_unplug_panic_count;
+    int32_t  midi_last_onset_err_samples;
+    uint8_t  midi_click_on;
+    uint8_t  midi_click_stem;
+    uint16_t midi_click_bpm_x10;
+    uint8_t  usb_out_active_ch;
+    uint8_t  usb_out_foldback_active;
+    uint16_t sfz_loaded_regions;
+    uint32_t sfz_loaded_bytes;
+    uint32_t sfz_rcu_gen;
+    uint32_t lan_midi_epoch_resets;
+    uint64_t lan_midi_tx_pkts;
+    uint64_t lan_midi_tx_events;
+    uint64_t lan_midi_rx_pkts;
+    uint64_t lan_midi_rx_events;
+    uint64_t lan_midi_rx_deduped;
+    ChronoMidiPortInfo    midi_ports[CHRONO_MAX_MIDI_PORTS];
+    ChronoLanMidiPeerInfo lan_midi_peers[CHRONO_MAX_LAN_MIDI_PEER];
+    ChronoMidiInstSlot    midi_inst[CHRONO_MAX_MIDI_INST];
+    ChronoMidiCcBinding   midi_cc_map[CHRONO_MAX_MIDI_CC_VIS];
+    ChronoUsbOutPatch     usb_out_patch[CHRONO_MAX_USB_OUT_CH];
+    int16_t               midi_stem_peak_x10[CHRONO_MAX_MIDI_STEMS];
+    int16_t               usb_out_peak_x10[CHRONO_MAX_USB_OUT_CH];
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */

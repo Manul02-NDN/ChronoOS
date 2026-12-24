@@ -89,7 +89,7 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
   <div class="brand">
     <div class="brand-dot" id="wsDot"></div>
     <h1 id="hudHost">CHRONO-OS</h1>
-    <span id="hudVer">v1.1.0-access-hotplug</span>
+    <span id="hudVer">v1.2.0-midi-stage</span>
   </div>
   <div class="pills">
     <div class="pill warn" id="hudReqBadge" style="display:none;cursor:pointer" onclick="showTab(5)">+0 Requests</div>
@@ -187,6 +187,7 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
       <div class="tab" onclick="showTab(4)">512x512 Tandem, Scenes & Vault</div>
       <div class="tab" onclick="showTab(5);refreshUsers()">Users & Role Requests</div>
       <div class="tab" onclick="showTab(6);refreshDevices()">Audio Devices & Auto-Air</div>
+      <div class="tab" onclick="showTab(7);refreshMidi()">MIDI, LAN Hub & USB Multi-Out</div>
     </div>
 
     <div class="pane active" id="pane0">
@@ -399,6 +400,39 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
         </div>
       </div>
       <div id="devList" class="logbox" style="max-height:240px"></div>
+    </div>
+
+    <div class="pane" id="pane7">
+      <div class="card-title">
+        <span>RawMIDI (16 Ports), Bidirectional LAN MIDI Hub (LVSP 0x8) &amp; 256-Voice ECC Synth</span>
+        <div style="display:flex;gap:6px">
+          <button class="btn danger" onclick="midiPanic()">MIDI PANIC</button>
+          <button class="btn" onclick="midiLearn(1,0)">MIDI Learn (Ch1 Fader)</button>
+          <button class="btn" onclick="refreshMidi()">Refresh</button>
+        </div>
+      </div>
+      <div class="grid2">
+        <div>
+          <div id="midiSummary" class="logbox" style="max-height:130px;margin-bottom:8px"></div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
+            <button class="btn primary" onclick="toggleLanMcast(1)">Multicast ON (239.255.50.215:50215)</button>
+            <button class="btn" onclick="toggleLanMcast(0)">Multicast OFF</button>
+            <input id="lanPeerIp" placeholder="Peer IP" style="width:120px;background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px">
+            <button class="btn ok" onclick="addLanPeer()">Add Unicast Peer</button>
+          </div>
+          <div id="midiPeers" class="logbox" style="max-height:110px"></div>
+        </div>
+        <div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;align-items:center">
+            <label style="font-size:11px">Stage Click BPM:</label>
+            <input id="clkBpm" type="number" value="120" style="width:64px;background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px">
+            <button class="btn ok" onclick="setClick(1)">Click ON</button>
+            <button class="btn" onclick="setClick(0)">Click OFF</button>
+          </div>
+          <div id="midiInstBox" class="logbox" style="max-height:110px;margin-bottom:8px"></div>
+          <div id="usbOutBox" class="logbox" style="max-height:110px"></div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -683,6 +717,35 @@ async function setHotplugPolicy(){
   refreshDevices();
 }
 async function approveDev(slot){ await apiPost('/api/v1/audio/devices/approve', {slot:slot}); refreshDevices(); }
+async function midiPanic(){ await apiPost('/api/v1/midi/panic', {}); refreshMidi(); }
+async function midiLearn(tt,idx){ await apiPost('/api/v1/midi/learn', {mode:1,target_type:tt,target_idx:idx}); refreshMidi(); }
+async function toggleLanMcast(on){ await apiPost('/api/v1/midi/lan/config', {multicast:on,fwd_mask:65535,tx_clock:1}); refreshMidi(); }
+async function addLanPeer(){
+  const ip = document.getElementById('lanPeerIp').value.trim();
+  if (!ip) return;
+  await apiPost('/api/v1/midi/lan/peer', {add:1,ip:ip,port:50215,port_mask:65535,dir:3});
+  refreshMidi();
+}
+async function setClick(on){
+  const bpm = Math.round((parseFloat(document.getElementById('clkBpm').value)||120)*10);
+  await apiPost('/api/v1/midi/click', {enable:on,bpm_x10:bpm,stem:13,gain_x10:0});
+  refreshMidi();
+}
+async function refreshMidi(){
+  const r = await fetch('/api/v1/midi/state', {headers:hdrs()});
+  if (r.status !== 200) return;
+  const j = await r.json();
+  document.getElementById('midiSummary').innerHTML =
+    `<div class="logline" style="color:var(--cyan)">Voices: ${j.active_voices}/${j.peak_voices} (stolen=${j.voices_stolen}) | SFZ: ${j.sfz_regions} regions (${(j.sfz_bytes/1024).toFixed(0)} KiB, gen=${j.sfz_rcu_gen}) | rt_alloc=${j.rt_alloc_count}</div>` +
+    `<div class="logline">LAN MIDI Hub (LVSP 0x8 :50215): Mcast=${j.lan_midi_mcast_on?'ON':'OFF'} | TX=${j.lan_midi_tx_pkts}pkts/${j.lan_midi_tx_events}ev | RX=${j.lan_midi_rx_pkts}pkts/${j.lan_midi_rx_events}ev (dedup=${j.lan_midi_rx_deduped}) | UnplugPanics=${j.unplug_panics}</div>`;
+  document.getElementById('midiPeers').innerHTML =
+    (j.peers||[]).filter(p=>p.active).map(p=>`<div class="logline">Peer ${p.ip}:${p.port} (${p.name}, ${p.dynamic?'Dynamic':'Static'}) TX=${p.tx_pkts} RX=${p.rx_pkts}</div>`).join('') || '<div class="logline">No active Unicast peers (Multicast active)</div>';
+  document.getElementById('midiInstBox').innerHTML =
+    (j.instruments||[]).filter(x=>x.engine>0).map(x=>`<div class="logline">Inst ${x.slot+1}: <b>${x.bank}</b> (eng=${x.engine}, stem=${x.stem+1}, voices=${x.voices})</div>`).join('');
+  document.getElementById('usbOutBox').innerHTML =
+    `<div class="logline" style="color:var(--green)">USB Out Mode: ${j.usb_out_active_ch}ch (${j.usb_out_foldback?'2ch Foldback':'Discrete Multi-Out'})</div>` +
+    (j.usb_out_peaks_x10||[]).slice(0,16).map((v,i)=>`Out${i+1}:${(v/10).toFixed(1)}dB`).join(' | ');
+}
 async function refreshDevices(){
   const r = await fetch('/api/v1/audio/devices', {headers:hdrs()});
   if (r.status !== 200) return;

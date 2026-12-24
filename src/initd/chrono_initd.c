@@ -572,7 +572,7 @@ int main(int argc, char **argv) {
             commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
             char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nVERSION=1.1.0-access-hotplug\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     "STATE=HEALTHY\nVERSION=1.2.0-midi-stage\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
                      slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;

@@ -308,4 +308,53 @@ bool AlsaMmapHal::write_stereo_i24(const int32_t *left_24, const int32_t *right_
     return true;
 }
 
+bool AlsaMmapHal::write_multichannel_i24(const int32_t *const *ch_ptrs, uint32_t num_ch, uint32_t frames) {
+    if (!is_open() || !ch_ptrs || frames == 0 || num_ch == 0) return false;
+    if (!sync_ptr(SNDRV_PCM_SYNC_PTR_HWSYNC)) return false;
+
+    if (state_ == SNDRV_PCM_STATE_XRUN || state_ == SNDRV_PCM_STATE_SUSPENDED) {
+        if (!recover_xrun()) return false;
+    }
+
+    int64_t avail = static_cast<int64_t>(hw_ptr_) + static_cast<int64_t>(info_.buffer_frames)
+                  - static_cast<int64_t>(appl_ptr_);
+    if (avail < 0) avail += static_cast<int64_t>(boundary_);
+    else if (avail >= static_cast<int64_t>(boundary_)) avail -= static_cast<int64_t>(boundary_);
+    if (avail < static_cast<int64_t>(frames)) return true;
+
+    const uint32_t hw_ch  = info_.channels > 0 ? info_.channels : 2U;
+    const uint32_t copy_c = (num_ch < hw_ch) ? num_ch : hw_ch;
+    const uint32_t buf_sz = info_.buffer_frames;
+    const uint32_t pos    = static_cast<uint32_t>(appl_ptr_ % buf_sz);
+
+    if (info_.format_s32) {
+        auto *dst = reinterpret_cast<int32_t *>(mmap_base_);
+        for (uint32_t i = 0; i < frames; ++i) {
+            const uint32_t base = ((pos + i) % buf_sz) * hw_ch;
+            for (uint32_t c = 0; c < copy_c; ++c) {
+                dst[base + c] = ch_ptrs[c] ? (ch_ptrs[c][i] << 8) : 0;
+            }
+            for (uint32_t c = copy_c; c < hw_ch; ++c) dst[base + c] = 0;
+        }
+    } else {
+        auto *dst = reinterpret_cast<int16_t *>(mmap_base_);
+        for (uint32_t i = 0; i < frames; ++i) {
+            const uint32_t base = ((pos + i) % buf_sz) * hw_ch;
+            for (uint32_t c = 0; c < copy_c; ++c) {
+                dst[base + c] = ch_ptrs[c] ? static_cast<int16_t>(ch_ptrs[c][i] >> 8) : 0;
+            }
+            for (uint32_t c = copy_c; c < hw_ch; ++c) dst[base + c] = 0;
+        }
+    }
+
+    appl_ptr_ += frames;
+    if (appl_ptr_ >= boundary_) appl_ptr_ -= boundary_;
+    sync_ptr(SNDRV_PCM_SYNC_PTR_APPL);
+
+    if (!started_ && state_ == SNDRV_PCM_STATE_PREPARED) {
+        started_ = (::ioctl(fd_, SNDRV_PCM_IOCTL_START) == 0);
+    }
+    return true;
+}
+
 } /* namespace chrono::audio */
