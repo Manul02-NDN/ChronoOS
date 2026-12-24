@@ -33,7 +33,7 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00030000U           /* v0.3.0-stagebox-rt */
+#define CHRONO_SHM_VERSION       0x00040000U           /* v0.4.0-tandem-hub */
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -119,7 +119,13 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_SET_PFL_CONFIG   = 16, /* param_u32[0]=src_type, [1]=src_idx, [2]=ulac_profile(0..3) */
     CHRONO_CMD_SET_SPLIT_DEST   = 17, /* param_u32[0]=ipv4_netorder, [1]=udp_port, [2]=enable(0/1), [3]=profile(0..3) */
     CHRONO_CMD_SET_TEST_SOURCE  = 18, /* param_u32[0]=mode(0=alsa/live,1=det_test_256ch,2=hum_test), [1]=active_ch */
-    CHRONO_CMD_SET_TIE_LINE     = 19  /* param_u32[0]=clip_ch_or_0, [1]=flags */
+    CHRONO_CMD_SET_TIE_LINE     = 19, /* param_u32[0]=dir(0=off,1=studio_to_stage,2=stage_to_studio), [1]=active(0/1) */
+    CHRONO_CMD_SET_MATRIX_ROUTE = 20, /* param_u32[0]=dst(0..511), [1]=src(0..511); param_i32[0]=gain_x10 */
+    CHRONO_CMD_SET_DUAL_PATH    = 21, /* param_u32[0]=enable(0/1), [1]=path_b_ip_be, [2]=path_b_port, [3]=drop_mask */
+    CHRONO_CMD_SCENE_SAVE       = 22, /* param_u32[0]=slot(0..63) */
+    CHRONO_CMD_SCENE_RECALL     = 23, /* param_u32[0]=slot(0..63), [1]=morph_ms(0..5000) */
+    CHRONO_CMD_SET_RECALL_SAFE  = 24, /* param_u32[0]=ch(0..255), [1]=safe(0/1) */
+    CHRONO_CMD_SAVE_SHOW_NOW    = 25  /* Force atomic write of /etc/chrono/active_show.chrshow */
 };
 
 /* Event Severity */
@@ -227,6 +233,15 @@ typedef struct ChronoTelemetryFrame {
     uint64_t wg_rx_bytes;
     uint64_t wg_tx_bytes;
 
+    /* 3b. Phase-4 HiL NetEm Guard & RF64 Vault Export Telemetry */
+    uint8_t  netem_active;
+    uint8_t  vault_active_exports;
+    uint16_t netem_loss_pct_x10;
+    uint16_t netem_delay_ms;
+    uint16_t netem_sec_left;
+    uint16_t vault_throttle_mib_s;
+    uint16_t reserved_p4_net;
+
     /* 4. Mirrored Audio Summary for legacy consumers */
     uint8_t  ulac_hubd_state;      /* ChronoHubState */
     uint8_t  rf64_rec_state;       /* ChronoRecState */
@@ -316,6 +331,42 @@ typedef struct ChronoAudioState {
     uint16_t feedback_notch_hz[CHRONO_MAX_AUDIO_CH][4];
     char     channel_name[CHRONO_MAX_AUDIO_CH][24];
     char     tie_line_msg[128];
+
+    /* Phase-4: 512x512 AoIP RX, SMPTE 2022-7 Dual-Path, Engineer Tie-Line, 16x ULAC-IEM & 64 Scenes */
+    uint64_t aoip_rx_packets;
+    uint64_t aoip_rx_frames;
+    uint64_t aoip_rx_fec_recovered;
+    uint32_t aoip_rx_gaps;
+    uint32_t matrix_active_routes;
+    uint32_t matrix_rcu_gen;
+
+    uint8_t  smpte_dual_path_enabled;
+    uint8_t  smpte_drop_mask;           /* bit0=sim drop Path A, bit1=sim drop Path B */
+    uint16_t smpte_path_b_port;         /* default 50216 */
+    uint64_t smpte_path_a_pkts;
+    uint64_t smpte_path_b_pkts;
+    uint64_t smpte_dedup_merged;
+    uint32_t smpte_lost_frames;
+
+    uint8_t  tie_line_studio_ptt;
+    uint8_t  tie_line_stage_ptt;
+    uint8_t  cue_dim_active;
+    uint8_t  reserved_tl;
+    int16_t  cue_dim_db_x10;            /* -200 (-20.0 dB) when active, 0 otherwise */
+    int16_t  cue_bus_peak_x10[2];
+
+    uint16_t iem_active_mask;           /* Bitmask of Aux 1..16 with active CIEM1 subscribers */
+    uint16_t iem_frame_samples;         /* 24 (0.50 ms) or 48 (1.00 ms) */
+    uint8_t  iem_twin_tail_enabled;
+    uint8_t  active_scene_id;           /* 0..63 */
+    uint8_t  morph_active;
+    uint8_t  show_restored_on_boot;
+    uint16_t morph_progress_permille;   /* 0..1000 */
+    uint16_t reserved_sc;
+    uint32_t show_save_count;
+    uint64_t scenes_saved_mask;         /* Bitmask of saved scene slots 0..63 */
+    uint64_t iem_tx_packets[CHRONO_MAX_AUX_BUSES];
+    uint8_t  recall_safe[CHRONO_MAX_AUDIO_CH];
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */

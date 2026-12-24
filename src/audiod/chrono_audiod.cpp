@@ -22,11 +22,14 @@
 
 #include "alsa_mmap_hal.hpp"
 #include "chrono/chrono_shm.h"
+#include "chrono/chrono_tandem.h"
+#include "show_scenes.hpp"
 
 #include "ulac/ulac.h"
 #include "ulac_asrc.hpp"
 #include "ulac_fec.hpp"
 #include "ulac_packet.hpp"
+#include "ulac_rx_matrix.hpp"
 #include "ulac_udp_engine.hpp"
 
 #include "disk/poly_wav.hpp"
@@ -267,6 +270,24 @@ struct PflInBlock {
     uint16_t src_idx;
     int32_t  l[kBlockSamples];
     int32_t  r[kBlockSamples];
+    int32_t  aux_l[kAuxBuses][kBlockSamples];
+    int32_t  aux_r[kAuxBuses][kBlockSamples];
+};
+
+struct AoipRxBlock {
+    uint64_t sample_seq;
+    int32_t  pcm_planar[kNumChannels * kBlockSamples];
+};
+
+struct IemSubSlot {
+    bool               active = false;
+    uint8_t            frame_samples = 24U; /* 24 (0.50 ms) or 48 (1.00 ms) */
+    uint8_t            profile = 2U;
+    struct sockaddr_in dst{};
+    uint64_t           last_seen_ns = 0;
+    uint32_t           seq = 0;
+    uint16_t           prev_len = 0;
+    uint8_t            prev_payload[512]{};
 };
 
 struct RecBlock {
@@ -308,10 +329,31 @@ public:
 
         /* Pre-allocate lock-free transfer rings & 30s RAM Pre-Roll (1.123 GiB in 64 GiB ECC RAM) */
         split_ring_.resize(kSplitRingSlots);
+        rx_return_ring_.resize(kSplitRingSlots);
         pfl_in_ring_.resize(kPflInSlots);
         rec_ring_.resize(kRecRingSlots);
         preroll_ring_.resize(static_cast<size_t>(kPreRollBlocks) * kRecBlockBytes);
         std::memset(preroll_ring_.data(), 0, preroll_ring_.size());
+
+        /* Initialize 512x512 Non-Blocking RCU Matrix (0..255 = Stage Physical, 256..511 = AoIP Return RX) */
+        for (uint32_t d = 0; d < CHRONO_MATRIX_DIM; ++d) {
+            matrix_src_[d]      = static_cast<uint16_t>(d);
+            matrix_prev_src_[d] = static_cast<uint16_t>(d);
+            matrix_gain_x10_[d] = 0;
+            matrix_xfade_[d]    = 0;
+        }
+        ::mkdir("/etc/chrono/scenes", 0755);
+        /* Restore persistent non-volatile show if present & SHA-256 verified */
+        chrono::audio::SceneSnapshot boot_show{};
+        if (chrono::audio::load_snapshot_verified("/etc/chrono/active_show.chrshow", boot_show)) {
+            apply_snapshot_immediate(boot_show, false);
+            audio_state_.show_restored_on_boot = 1;
+        }
+        audio_state_.scenes_saved_mask = chrono::audio::scan_saved_scenes_mask();
+        audio_state_.matrix_active_routes = CHRONO_MATRIX_DIM;
+        audio_state_.iem_frame_samples = 24U;
+        audio_state_.iem_twin_tail_enabled = 1;
+        audio_state_.smpte_path_b_port = CHRONO_PORT_SPLIT_TX_B;
 
         /* Pre-compute phase increments for test/pilot oscillators (0 std::sin in RT!) */
         for (uint32_t c = 0; c < kNumChannels; ++c) {
@@ -359,6 +401,40 @@ public:
         ncfg.socket_buf_bytes = 4 * 1024 * 1024;
         ncfg.enable_dual_path = false;
         udp_tx_.open(ncfg);
+
+        ulac::net::UdpEngineConfig ncfg_b{};
+        ncfg_b.local_port       = CHRONO_PORT_SPLIT_TX_B;
+        ncfg_b.dscp             = 46U;
+        ncfg_b.socket_buf_bytes = 4 * 1024 * 1024;
+        udp_tx_b_.open(ncfg_b);
+
+        ulac::net::UdpEngineConfig rxcfg_a{};
+        rxcfg_a.local_port       = CHRONO_PORT_RETURN_RX_A;
+        rxcfg_a.dscp             = 46U;
+        rxcfg_a.socket_buf_bytes = 4 * 1024 * 1024;
+        udp_rx_a_.open(rxcfg_a);
+
+        ulac::net::UdpEngineConfig rxcfg_b{};
+        rxcfg_b.local_port       = CHRONO_PORT_RETURN_RX_B;
+        rxcfg_b.dscp             = 46U;
+        rxcfg_b.socket_buf_bytes = 4 * 1024 * 1024;
+        udp_rx_b_.open(rxcfg_b);
+
+        rx_matrix_.configure(kNumChannels, kBlockSamples, 24U, true, false, false, 16U, 512U);
+        rx_dedup_.reset();
+
+        iem_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (iem_fd_ >= 0) {
+            int one = 1;
+            ::setsockopt(iem_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+            int tos = 46 << 2;
+            ::setsockopt(iem_fd_, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+            struct sockaddr_in ib{};
+            ib.sin_family      = AF_INET;
+            ib.sin_addr.s_addr = htonl(INADDR_ANY);
+            ib.sin_port        = htons(CHRONO_PORT_ULAC_IEM);
+            (void)::bind(iem_fd_, reinterpret_cast<const struct sockaddr *>(&ib), sizeof(ib));
+        }
 
         manifest_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (manifest_fd_ >= 0) {
@@ -429,8 +505,12 @@ public:
         audio_state_.hub_state     = CHRONO_HUB_OFFLINE;
         chrono_audio_write(bus_, audio_state_);
         if (manifest_fd_ >= 0) ::close(manifest_fd_);
+        if (iem_fd_ >= 0)      ::close(iem_fd_);
         alsa_.close();
         udp_tx_.close();
+        udp_tx_b_.close();
+        udp_rx_a_.close();
+        udp_rx_b_.close();
     }
 
 private:
@@ -492,6 +572,7 @@ private:
                         audio_state_.studio_trim_comp_db_x10[ch] = static_cast<int16_t>(-(p - channels_[ch].ref_preamp_db_x10));
                         audio_state_.manifest_revision++;
                         manifest_dirty_.store(true, std::memory_order_release);
+                        mark_show_dirty();
                     }
                     break;
                 }
@@ -503,6 +584,7 @@ private:
                         audio_state_.tap_mode[ch] = tm;
                         audio_state_.manifest_revision++;
                         manifest_dirty_.store(true, std::memory_order_release);
+                        mark_show_dirty();
                     }
                     break;
                 }
@@ -516,6 +598,7 @@ private:
                         audio_state_.stage_muted[ch]        = channels_[ch].muted;
                         audio_state_.manifest_revision++;
                         manifest_dirty_.store(true, std::memory_order_release);
+                        mark_show_dirty();
                     }
                     break;
                 }
@@ -530,6 +613,7 @@ private:
                         bp.gain_db.store(std::clamp<float>(static_cast<float>(cmd.param_i32[0]) * 0.1f, -30.0f, 30.0f), std::memory_order_relaxed);
                         float q = std::clamp<float>(static_cast<float>(cmd.param_i32[1]) * 0.01f, 0.1f, 24.0f);
                         bp.q.store(q, std::memory_order_relaxed);
+                        mark_show_dirty();
                     }
                     break;
                 }
@@ -592,6 +676,7 @@ private:
                         int16_t g = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -900, 120));
                         aux_master_x10_[bus - 1U] = g;
                         audio_state_.aux_master_gain_x10[bus - 1U] = g;
+                        mark_show_dirty();
                     }
                     break;
                 }
@@ -602,6 +687,7 @@ private:
                         int16_t g = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -900, 120));
                         aux_send_x10_[bus - 1U][ch] = g;
                         audio_state_.aux_send_gain_x10[bus - 1U][ch] = g;
+                        mark_show_dirty();
                     }
                     break;
                 }
@@ -650,6 +736,84 @@ private:
                     test_active_ch_.store(act, std::memory_order_relaxed);
                     audio_state_.test_source_mode = cmd.param_u32[0];
                     audio_state_.active_audio_ch  = static_cast<uint16_t>(act);
+                    break;
+                }
+                case CHRONO_CMD_SET_TIE_LINE: {
+                    uint32_t dir = cmd.param_u32[0];
+                    uint8_t  act = (cmd.param_u32[1] != 0U) ? 1U : 0U;
+                    if (dir == 1U)      audio_state_.tie_line_studio_ptt = act;
+                    else if (dir == 2U) audio_state_.tie_line_stage_ptt  = act;
+                    else { audio_state_.tie_line_studio_ptt = 0; audio_state_.tie_line_stage_ptt = 0; }
+                    bool dim = (audio_state_.tie_line_studio_ptt || audio_state_.tie_line_stage_ptt);
+                    audio_state_.cue_dim_active = dim ? 1 : 0;
+                    audio_state_.cue_dim_db_x10 = dim ? -200 : 0; /* Automatic -20.0 dB Cue Dim */
+                    audio_state_.manifest_revision++;
+                    manifest_dirty_.store(true, std::memory_order_release);
+                    break;
+                }
+                case CHRONO_CMD_SET_MATRIX_ROUTE: {
+                    uint32_t dst = cmd.param_u32[0];
+                    uint32_t src = cmd.param_u32[1];
+                    if (dst < CHRONO_MATRIX_DIM && src < CHRONO_MATRIX_DIM) {
+                        if (matrix_src_[dst] != static_cast<uint16_t>(src)) {
+                            matrix_prev_src_[dst] = matrix_src_[dst];
+                            matrix_src_[dst]      = static_cast<uint16_t>(src);
+                            matrix_xfade_[dst]    = 240U; /* 5 ms cosine RCU crossfade */
+                            audio_state_.matrix_rcu_gen++;
+                        }
+                        matrix_gain_x10_[dst] = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -900, 120));
+                        mark_show_dirty();
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SET_DUAL_PATH: {
+                    smpte_dual_path_.store(cmd.param_u32[0] != 0U, std::memory_order_release);
+                    smpte_path_b_ip_be_.store(cmd.param_u32[1], std::memory_order_relaxed);
+                    uint16_t pb = (cmd.param_u32[2] >= 1024U && cmd.param_u32[2] <= 65535U)
+                                      ? static_cast<uint16_t>(cmd.param_u32[2]) : CHRONO_PORT_SPLIT_TX_B;
+                    smpte_path_b_port_.store(pb, std::memory_order_relaxed);
+                    smpte_drop_mask_.store(static_cast<uint8_t>(cmd.param_u32[3] & 3U), std::memory_order_release);
+                    audio_state_.smpte_dual_path_enabled = (cmd.param_u32[0] != 0U) ? 1 : 0;
+                    audio_state_.smpte_path_b_port       = pb;
+                    audio_state_.smpte_drop_mask         = static_cast<uint8_t>(cmd.param_u32[3] & 3U);
+                    break;
+                }
+                case CHRONO_CMD_SET_RECALL_SAFE: {
+                    uint32_t ch = cmd.param_u32[0];
+                    if (ch < kNumChannels) {
+                        uint8_t sf = (cmd.param_u32[1] != 0U) ? 1U : 0U;
+                        recall_safe_[ch] = sf;
+                        audio_state_.recall_safe[ch] = sf;
+                        mark_show_dirty();
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SCENE_SAVE: {
+                    uint32_t slot = cmd.param_u32[0];
+                    if (slot < CHRONO_MAX_SCENES) {
+                        capture_snapshot(pending_scene_save_, slot);
+                        pending_scene_save_slot_.store(static_cast<int32_t>(slot), std::memory_order_release);
+                        rec_notify_.fetch_add(1U, std::memory_order_release);
+                        futex_wake_all(rec_notify_);
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SCENE_RECALL: {
+                    uint32_t slot = cmd.param_u32[0];
+                    uint32_t ms   = std::min<uint32_t>(cmd.param_u32[1], 5000U);
+                    if (slot < CHRONO_MAX_SCENES) {
+                        pending_scene_recall_ms_.store(ms, std::memory_order_relaxed);
+                        pending_scene_recall_slot_.store(static_cast<int32_t>(slot), std::memory_order_release);
+                        rec_notify_.fetch_add(1U, std::memory_order_release);
+                        futex_wake_all(rec_notify_);
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SAVE_SHOW_NOW: {
+                    capture_snapshot(pending_show_save_, 0xFFU);
+                    show_save_now_.store(true, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
                     break;
                 }
                 default:
@@ -743,8 +907,46 @@ private:
             const uint64_t t_start = mono_ns();
             g_in_rt_cycle = true;
 
-            /* 1. Drain Lock-Free Commands from Control Plane */
+            /* 1. Drain Lock-Free Commands from Control Plane & Advance Smooth Scene Morph (0 RT alloc!) */
             process_commands();
+            if (loaded_scene_ready_.exchange(false, std::memory_order_acq_rel)) {
+                uint32_t m_ms = loaded_scene_morph_ms_.load(std::memory_order_relaxed);
+                if (m_ms == 0U) {
+                    apply_snapshot_immediate(loaded_scene_buf_, true);
+                    morph_active_ = false;
+                } else {
+                    capture_snapshot(morph_from_, audio_state_.active_scene_id);
+                    morph_to_     = loaded_scene_buf_;
+                    morph_total_  = m_ms;
+                    morph_step_   = 0U;
+                    morph_active_ = true;
+                }
+                audio_state_.active_scene_id = static_cast<uint8_t>(loaded_scene_buf_.scene_id & 63U);
+            }
+            if (morph_active_) {
+                morph_step_++;
+                float t = (morph_total_ > 0U) ? std::min(1.0f, static_cast<float>(morph_step_) / static_cast<float>(morph_total_)) : 1.0f;
+                apply_snapshot_morph(morph_from_, morph_to_, t);
+                audio_state_.morph_active = (morph_step_ < morph_total_) ? 1 : 0;
+                audio_state_.morph_progress_permille = static_cast<uint16_t>(t * 1000.0f);
+                if (morph_step_ >= morph_total_) {
+                    morph_active_ = false;
+                    mark_show_dirty();
+                }
+            }
+
+            /* 1b. Consume latest 256-ch AoIP Return RX block from Core 2 (Studio PGM + Tie-Line Talkback) */
+            bool has_rx_ret = false;
+            {
+                uint32_t rxr = rx_ret_r_.load(std::memory_order_relaxed);
+                uint32_t rxw = rx_ret_w_.load(std::memory_order_acquire);
+                if (rxr != rxw) {
+                    if ((rxw - rxr) > 4U) rxr = rxw - 1U;
+                    std::memcpy(last_rx_ret_pcm_, rx_return_ring_[rxr & (kSplitRingSlots - 1U)].pcm_planar, sizeof(last_rx_ret_pcm_));
+                    rx_ret_r_.store(rxr + 1U, std::memory_order_release);
+                    has_rx_ret = true;
+                }
+            }
 
             const uint32_t src_mode = test_source_mode_.load(std::memory_order_relaxed);
             const uint32_t act_ch   = test_active_ch_.load(std::memory_order_relaxed);
@@ -850,6 +1052,29 @@ private:
                 ch.peak_in    = p_in;
                 ch.rms_in     = std::sqrt(sq_in * (1.0f / static_cast<float>(kBlockSamples)));
                 ch.peak_split = p_sp;
+            }
+
+            /* 2b. Non-Blocking 512x512 RCU Matrix Crosspoint Override (5 ms cosine crossfade on changed routes) */
+            for (uint32_t c = 0; c < kStageDspCh; ++c) {
+                uint16_t src = matrix_src_[c];
+                if (src != c || matrix_xfade_[c] > 0U || matrix_gain_x10_[c] != 0) {
+                    const float mg = db_to_lin(static_cast<float>(matrix_gain_x10_[c]) * 0.1f);
+                    auto read_src = [&](uint16_t s, uint32_t i) noexcept -> float {
+                        if (s < kNumChannels) return i24_to_float(stx.pcm_planar[static_cast<uint32_t>(s) * kBlockSamples + i]);
+                        return i24_to_float(last_rx_ret_pcm_[static_cast<uint32_t>(s - kNumChannels) * kBlockSamples + i]);
+                    };
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        float cur_v = read_src(src, i) * mg;
+                        if (matrix_xfade_[c] > 0U) {
+                            float prev_v = read_src(matrix_prev_src_[c], i) * mg;
+                            float alpha  = 0.5f * (1.0f - std::cos(3.14159265f * (1.0f - static_cast<float>(matrix_xfade_[c]) / 240.0f)));
+                            stage_work_[c][i] = prev_v * (1.0f - alpha) + cur_v * alpha;
+                            matrix_xfade_[c]--;
+                        } else {
+                            stage_work_[c][i] = cur_v;
+                        }
+                    }
+                }
             }
 
             /* Publish 256-ch Split block to Core 2 AoIP TX thread (lock-free SPSC) */
@@ -959,14 +1184,36 @@ private:
                             pb.r[i] = float_to_i24(aux_r[b][i]);
                         }
                     } else {
-                        std::memcpy(pb.l, pa_i24_l, sizeof(int32_t) * kBlockSamples);
-                        std::memcpy(pb.r, pa_i24_r, sizeof(int32_t) * kBlockSamples);
+                        /* Cue / PFL Bus with Automatic -20.0 dB Dim + Studio Tie-Line Talkback Injection (NEVER in Stage PA!) */
+                        const bool tl_active = (audio_state_.tie_line_studio_ptt != 0U);
+                        const float dim_lin  = tl_active ? 0.1f : 1.0f; /* -20.0 dB Cue Dim */
+                        float cue_pk_l = 0.0f, cue_pk_r = 0.0f;
+                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                            float cl = pa_l[i] * dim_lin;
+                            float cr = pa_r[i] * dim_lin;
+                            if (tl_active && has_rx_ret) {
+                                /* Studio Tie-Line Talkback arrives on Return RX ch 2/3 */
+                                cl += i24_to_float(last_rx_ret_pcm_[2U * kBlockSamples + i]);
+                                cr += i24_to_float(last_rx_ret_pcm_[3U * kBlockSamples + i]);
+                            }
+                            if (std::fabs(cl) > cue_pk_l) cue_pk_l = std::fabs(cl);
+                            if (std::fabs(cr) > cue_pk_r) cue_pk_r = std::fabs(cr);
+                            pb.l[i] = float_to_i24(cl);
+                            pb.r[i] = float_to_i24(cr);
+                        }
+                        audio_state_.cue_bus_peak_x10[0] = lin_to_dbfs_x10(cue_pk_l);
+                        audio_state_.cue_bus_peak_x10[1] = lin_to_dbfs_x10(cue_pk_r);
+                    }
+                    for (uint32_t b = 0; b < kAuxBuses; ++b) {
+                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                            pb.aux_l[b][i] = float_to_i24(aux_l[b][i]);
+                            pb.aux_r[b][i] = float_to_i24(aux_r[b][i]);
+                        }
                     }
                     pfl_in_w_.store(pw + 1U, std::memory_order_release);
-                    if ((pw & 1U) == 1U) { /* Wake Core 3 every 2 ms (96 samples) */
-                        pfl_notify_.fetch_add(1U, std::memory_order_release);
-                        futex_wake_all(pfl_notify_);
-                    }
+                    /* Wake Core 3 every 1 ms for sub-millisecond 0.50 ms ULAC-IEM + 2.0 ms Remote PFL */
+                    pfl_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(pfl_notify_);
                 }
             }
 
@@ -1046,6 +1293,26 @@ private:
                 audio_state_.rf64_written_bytes   = rec_written_bytes_.load(std::memory_order_relaxed);
                 audio_state_.rf64_chunk_max_us    = rec_chunk_max_us_.load(std::memory_order_relaxed);
                 audio_state_.rf64_overruns        = rec_overruns_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_packets      = aoip_rx_pkts_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_frames       = aoip_rx_frames_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_fec_recovered = aoip_rx_fec_rec_.load(std::memory_order_relaxed);
+                audio_state_.smpte_path_a_pkts    = smpte_path_a_pkts_.load(std::memory_order_relaxed);
+                audio_state_.smpte_path_b_pkts    = smpte_path_b_pkts_.load(std::memory_order_relaxed);
+                audio_state_.smpte_dedup_merged   = smpte_dedup_merged_.load(std::memory_order_relaxed);
+                audio_state_.iem_active_mask      = iem_active_mask_.load(std::memory_order_relaxed);
+                audio_state_.scenes_saved_mask    = scenes_saved_mask_.load(std::memory_order_relaxed);
+                audio_state_.show_save_count      = show_save_count_.load(std::memory_order_relaxed);
+                for (uint32_t b = 0; b < kAuxBuses; ++b) {
+                    audio_state_.iem_tx_packets[b] = iem_tx_pkts_[b].load(std::memory_order_relaxed);
+                }
+                /* Debounced non-volatile show auto-save (~1.5s after last change, written on Core 10) */
+                if (show_dirty_ && (mono_ns() - show_dirty_since_ns_) >= 1500000000ULL) {
+                    show_dirty_ = false;
+                    capture_snapshot(pending_show_save_, 0xFFU);
+                    show_save_now_.store(true, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                }
                 {
                     /* Copy current RF64 filename lock-free (published on open) */
                     uint32_t fn_gen = rec_fn_gen_.load(std::memory_order_acquire);
@@ -1072,10 +1339,48 @@ private:
         ulac::transport::FecRepairIov repairs[16];
         uint8_t rx_buf[2048];
         ulac::net::RxDatagram rx_dgs[8];
+        std::vector<uint8_t> ret_rx_buf(64U * 1536U);
+        ulac::net::RxDatagram ret_dgs[64];
         uint64_t last_manifest_ns = 0;
+        uint64_t next_rx_pop_seq  = UINT64_MAX;
 
         while (!g_stop.load(std::memory_order_acquire)) {
-            /* Service any incoming PTP-Lite clock sync requests on port 50210 */
+            /* 0. Service incoming 256-ch Studio Return AoIP RX on Path A (:50214) & Path B (:50218) w/ SMPTE 2022-7 Dedup */
+            auto ingest_return_path = [&](ulac::net::UdpEngine &eng, bool is_path_b) {
+                uint32_t nr = eng.recv_batch(ret_dgs, 64U, ret_rx_buf.data(), 1536U);
+                for (uint32_t i = 0; i < nr; ++i) {
+                    ulac::transport::ChronoHeader hdr{};
+                    if (!ulac::transport::parse_chrono_header(ret_dgs[i].data, ret_dgs[i].len, hdr)) continue;
+                    aoip_rx_pkts_.fetch_add(1U, std::memory_order_relaxed);
+                    bool is_fec = (hdr.version_flags & ulac::transport::kFlagIsFec) != 0U;
+                    if (!is_fec) {
+                        if (!rx_dedup_.accept(hdr.sample_seq_64, hdr.tile_id, is_path_b)) continue;
+                        smpte_dedup_merged_.store(rx_dedup_.duplicates_dropped(), std::memory_order_relaxed);
+                    }
+                    rx_matrix_.ingest_packet(ret_dgs[i].data, ret_dgs[i].len);
+                    if (!is_fec) {
+                        if (next_rx_pop_seq == UINT64_MAX || hdr.sample_seq_64 > next_rx_pop_seq + 8ULL * kBlockSamples) {
+                            next_rx_pop_seq = hdr.sample_seq_64;
+                        }
+                        if (rx_matrix_.frame_complete(hdr.sample_seq_64)) {
+                            uint32_t rw = rx_ret_w_.load(std::memory_order_relaxed);
+                            uint32_t rr = rx_ret_r_.load(std::memory_order_acquire);
+                            if ((rw - rr) < kSplitRingSlots) {
+                                AoipRxBlock &rb = rx_return_ring_[rw & (kSplitRingSlots - 1U)];
+                                rb.sample_seq = hdr.sample_seq_64;
+                                rx_matrix_.pop_frame(hdr.sample_seq_64, rb.pcm_planar);
+                                rx_ret_w_.store(rw + 1U, std::memory_order_release);
+                                aoip_rx_frames_.fetch_add(1U, std::memory_order_relaxed);
+                                aoip_rx_fec_rec_.store(rx_matrix_.stats().packets_fec_recovered, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+            };
+            ingest_return_path(udp_rx_a_, false);
+            ingest_return_path(udp_rx_b_, true);
+
+            /* 1. Service any incoming PTP-Lite clock sync requests on port 50210 */
             uint32_t nrx = udp_tx_.recv_batch(rx_dgs, 8U, rx_buf, 256U);
             for (uint32_t i = 0; i < nrx; ++i) {
                 ulac::net::PtpLitePacket ptp{};
@@ -1152,7 +1457,23 @@ private:
                 }
             }
 
-            uint32_t sent = udp_tx_.send_batch_iov(dest, iovs, niov);
+            const uint8_t dmask = smpte_drop_mask_.load(std::memory_order_acquire);
+            uint32_t sent = 0;
+            if ((dmask & 1U) == 0U) {
+                sent = udp_tx_.send_batch_iov(dest, iovs, niov);
+                smpte_path_a_pkts_.fetch_add(sent, std::memory_order_relaxed);
+            }
+            if (smpte_dual_path_.load(std::memory_order_acquire) && (dmask & 2U) == 0U) {
+                uint32_t ip_b = smpte_path_b_ip_be_.load(std::memory_order_relaxed);
+                if (ip_b == 0U) ip_b = dst_ip;
+                ulac::net::UdpDest dest_b{};
+                dest_b.ip_be   = ip_b;
+                dest_b.port_be = htons(smpte_path_b_port_.load(std::memory_order_relaxed));
+                dest_b.valid   = true;
+                uint32_t sb = udp_tx_b_.send_batch_iov(dest_b, iovs, niov);
+                smpte_path_b_pkts_.fetch_add(sb, std::memory_order_relaxed);
+                sent += sb;
+            }
             split_tx_packets_.fetch_add(sent, std::memory_order_relaxed);
             split_tx_bytes_.fetch_add(tx_bytes_add, std::memory_order_relaxed);
             split_tx_frames_.fetch_add(1U, std::memory_order_relaxed);
@@ -1167,7 +1488,8 @@ private:
                     int n = std::snprintf(
                         mbuf, sizeof(mbuf),
                         "CSPL1|{\"rev\":%u,\"ch0_preamp_x10\":%d,\"ch0_comp_x10\":%d,\"ch0_tap\":%u,"
-                        "\"ch0_muted\":%u,\"ch0_hs_b\":%u,\"ch0_fb0\":%u,\"clips\":%u}",
+                        "\"ch0_muted\":%u,\"ch0_hs_b\":%u,\"ch0_fb0\":%u,\"clips\":%u,"
+                        "\"studio_ptt\":%u,\"cue_dim_x10\":%d,\"scene\":%u}",
                         snap.manifest_revision,
                         static_cast<int>(snap.stage_preamp_db_x10[0]),
                         static_cast<int>(snap.studio_trim_comp_db_x10[0]),
@@ -1175,7 +1497,10 @@ private:
                         static_cast<unsigned>(snap.stage_muted[0]),
                         static_cast<unsigned>(snap.hot_spare_active_b[0]),
                         static_cast<unsigned>(snap.feedback_notch_hz[0][0]),
-                        snap.clip_alert_count
+                        snap.clip_alert_count,
+                        static_cast<unsigned>(snap.tie_line_studio_ptt),
+                        static_cast<int>(snap.cue_dim_db_x10),
+                        static_cast<unsigned>(snap.active_scene_id)
                     );
                     if (n > 0) {
                         struct sockaddr_in msa{};
@@ -1221,6 +1546,81 @@ private:
             cur_st   = b.src_type;
             cur_idx  = b.src_idx;
 
+            /* Poll CIEM1 mobile IEM subscriptions on UDP :50212 & stream 0.50 ms / 1.00 ms 1+1 Twin-Tail ONLY for active buses */
+            if (iem_fd_ >= 0) {
+                char cbuf[256];
+                struct sockaddr_in src{};
+                socklen_t slen = sizeof(src);
+                while (true) {
+                    ssize_t nr = ::recvfrom(iem_fd_, cbuf, sizeof(cbuf) - 1, MSG_DONTWAIT,
+                                            reinterpret_cast<struct sockaddr *>(&src), &slen);
+                    if (nr <= 0) break;
+                    cbuf[nr] = '\0';
+                    unsigned aux_id = 0, fsmp = 24, prof = 2;
+                    if (std::sscanf(cbuf, "CIEM1|SUB|%u|%u|%u", &aux_id, &fsmp, &prof) >= 1 &&
+                        aux_id >= 1U && aux_id <= kAuxBuses) {
+                        auto &sub = iem_subs_[aux_id - 1U];
+                        sub.active        = true;
+                        sub.frame_samples = (fsmp == 48U) ? 48U : 24U;
+                        sub.profile       = static_cast<uint8_t>(std::min<unsigned>(prof, 2U));
+                        sub.dst           = src;
+                        sub.last_seen_ns  = mono_ns();
+                    }
+                }
+                const uint64_t now_ns = mono_ns();
+                uint16_t amask = 0;
+                for (uint32_t bus = 0; bus < kAuxBuses; ++bus) {
+                    auto &sub = iem_subs_[bus];
+                    if (!sub.active) continue;
+                    if ((now_ns - sub.last_seen_ns) > 2500000000ULL) { sub.active = false; continue; }
+                    amask |= static_cast<uint16_t>(1U << bus);
+
+                    const uint32_t step = (sub.frame_samples == 24U) ? 24U : 48U;
+                    const uint32_t ulac_fs = (step == 24U) ? 32U : 48U;
+                    for (uint32_t off = 0; off < kBlockSamples; off += step) {
+                        int32_t iem_pcm[2 * 48]{};
+                        std::memcpy(&iem_pcm[0],       &b.aux_l[bus][off], sizeof(int32_t) * step);
+                        std::memcpy(&iem_pcm[ulac_fs], &b.aux_r[bus][off], sizeof(int32_t) * step);
+                        ulac_config_t icfg{};
+                        icfg.num_channels  = 2U;
+                        icfg.frame_size    = static_cast<uint16_t>(ulac_fs);
+                        icfg.bit_depth     = 24U;
+                        icfg.tile_size     = 2U;
+                        icfg.qmode         = ULAC_QMODE_PROFILE;
+                        icfg.profile       = sub.profile;
+                        icfg.noise_shaping = (sub.profile == ULAC_PROFILE_L0) ? ULAC_NS_NONE : ULAC_NS_LPC_WEIGHTED;
+                        icfg.num_threads   = 1U;
+                        uint8_t cur_enc[512];
+                        size_t cur_sz = 0;
+                        if (ulac_encode_superframe(&icfg, iem_pcm, cur_enc, sizeof(cur_enc), &cur_sz, nullptr) == ULAC_OK &&
+                            cur_sz > 0 && cur_sz <= sizeof(cur_enc)) {
+                            uint8_t pkt[sizeof(chrono::tandem::IemPacketHeader) + 1024];
+                            chrono::tandem::IemPacketHeader ih{};
+                            ih.magic[0] = CHRONO_IEM_MAGIC_0; ih.magic[1] = CHRONO_IEM_MAGIC_1;
+                            ih.magic[2] = CHRONO_IEM_MAGIC_2; ih.magic[3] = CHRONO_IEM_MAGIC_3;
+                            ih.aux_bus       = static_cast<uint8_t>(bus + 1U);
+                            ih.frame_samples = static_cast<uint8_t>(step);
+                            ih.profile       = sub.profile;
+                            ih.flags         = CHRONO_IEM_FLAG_TWIN_TAIL;
+                            ih.seq           = ++sub.seq;
+                            ih.cur_len       = static_cast<uint16_t>(cur_sz);
+                            ih.prev_len      = sub.prev_len;
+                            std::memcpy(pkt, &ih, sizeof(ih));
+                            std::memcpy(pkt + sizeof(ih), cur_enc, cur_sz);
+                            if (sub.prev_len > 0) {
+                                std::memcpy(pkt + sizeof(ih) + cur_sz, sub.prev_payload, sub.prev_len);
+                            }
+                            (void)::sendto(iem_fd_, pkt, sizeof(ih) + cur_sz + sub.prev_len, MSG_DONTWAIT,
+                                           reinterpret_cast<const struct sockaddr *>(&sub.dst), sizeof(sub.dst));
+                            std::memcpy(sub.prev_payload, cur_enc, cur_sz);
+                            sub.prev_len = static_cast<uint16_t>(cur_sz);
+                            iem_tx_pkts_[bus].fetch_add(1U, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                iem_active_mask_.store(amask, std::memory_order_relaxed);
+            }
+
             if (acc_frames >= 96U) {
                 acc_frames = 0;
                 ulac_config_t cfg{};
@@ -1262,6 +1662,31 @@ private:
         bool recording = false;
 
         while (!g_stop.load(std::memory_order_acquire)) {
+            /* Service non-RT atomic Scene Save / Recall & Persistent Show Auto-Save on Core 10! */
+            int32_t s_save = pending_scene_save_slot_.exchange(-1, std::memory_order_acq_rel);
+            if (s_save >= 0 && s_save < static_cast<int32_t>(CHRONO_MAX_SCENES)) {
+                char spath[128];
+                std::snprintf(spath, sizeof(spath), "/etc/chrono/scenes/scene_%02d.chrscene", s_save);
+                if (chrono::audio::save_snapshot_atomic(spath, pending_scene_save_)) {
+                    scenes_saved_mask_.fetch_or(1ULL << static_cast<uint32_t>(s_save), std::memory_order_relaxed);
+                }
+            }
+            int32_t s_rec = pending_scene_recall_slot_.exchange(-1, std::memory_order_acq_rel);
+            if (s_rec >= 0 && s_rec < static_cast<int32_t>(CHRONO_MAX_SCENES)) {
+                char spath[128];
+                std::snprintf(spath, sizeof(spath), "/etc/chrono/scenes/scene_%02d.chrscene", s_rec);
+                if (chrono::audio::load_snapshot_verified(spath, loaded_scene_buf_)) {
+                    loaded_scene_buf_.scene_id = static_cast<uint32_t>(s_rec);
+                    loaded_scene_morph_ms_.store(pending_scene_recall_ms_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                    loaded_scene_ready_.store(true, std::memory_order_release);
+                }
+            }
+            if (show_save_now_.exchange(false, std::memory_order_acq_rel)) {
+                if (chrono::audio::save_snapshot_atomic("/etc/chrono/active_show.chrshow", pending_show_save_)) {
+                    show_save_count_.fetch_add(1U, std::memory_order_relaxed);
+                }
+            }
+
             uint32_t req = rec_cmd_state_.load(std::memory_order_acquire);
 
             /* Handle Start Recording transition: open RF64 Poly-WAV and splice RAM Pre-Roll! */
@@ -1342,13 +1767,155 @@ private:
         if (recording) writer.close();
     }
 
+    void mark_show_dirty() noexcept {
+        show_dirty_ = true;
+        show_dirty_since_ns_ = mono_ns();
+    }
+
+    void capture_snapshot(chrono::audio::SceneSnapshot &out, uint32_t scene_id) const noexcept {
+        out.scene_id = scene_id;
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            out.preamp_db_x10[c] = channels_[c].preamp_db_x10;
+            out.fader_db_x10[c]  = channels_[c].fader_db_x10;
+            out.tap_mode[c]      = channels_[c].tap_mode;
+            out.muted[c]         = channels_[c].muted;
+            out.hot_spare_b[c]   = channels_[c].hot_spare_target_b;
+            out.recall_safe[c]   = recall_safe_[c];
+        }
+        for (uint32_t c = 0; c < kStageDspCh; ++c) {
+            for (uint32_t b = 0; b < 8U; ++b) {
+                out.eq_gain_x10[c][b] = static_cast<int16_t>(std::lround(channels_[c].eq_params.bands[b].gain_db.load(std::memory_order_relaxed) * 10.0f));
+            }
+        }
+        for (uint32_t b = 0; b < kAuxBuses; ++b) {
+            out.aux_master_x10[b] = aux_master_x10_[b];
+            for (uint32_t s = 0; s < kAuxQuickStems; ++s) out.aux_send_x10[b][s] = aux_send_x10_[b][s];
+        }
+        for (uint32_t d = 0; d < CHRONO_MATRIX_DIM; ++d) {
+            out.matrix_src[d]      = matrix_src_[d];
+            out.matrix_gain_x10[d] = matrix_gain_x10_[d];
+        }
+    }
+
+    void apply_snapshot_immediate(const chrono::audio::SceneSnapshot &snap, bool respect_safe) noexcept {
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            if (!respect_safe) {
+                recall_safe_[c] = snap.recall_safe[c];
+                audio_state_.recall_safe[c] = snap.recall_safe[c];
+            } else if (recall_safe_[c]) {
+                continue; /* Recall Safe protects this channel 100% bit-exactly! */
+            }
+            channels_[c].preamp_db_x10      = snap.preamp_db_x10[c];
+            channels_[c].fader_db_x10       = snap.fader_db_x10[c];
+            channels_[c].tap_mode           = snap.tap_mode[c];
+            channels_[c].muted              = snap.muted[c];
+            channels_[c].hot_spare_target_b = snap.hot_spare_b[c];
+            audio_state_.stage_preamp_db_x10[c]     = snap.preamp_db_x10[c];
+            audio_state_.studio_trim_comp_db_x10[c] = static_cast<int16_t>(-(snap.preamp_db_x10[c] - channels_[c].ref_preamp_db_x10));
+            audio_state_.stage_fader_db_x10[c]      = snap.fader_db_x10[c];
+            audio_state_.tap_mode[c]                = snap.tap_mode[c];
+            audio_state_.stage_muted[c]             = snap.muted[c];
+            audio_state_.hot_spare_active_b[c]      = snap.hot_spare_b[c];
+        }
+        for (uint32_t c = 0; c < kStageDspCh; ++c) {
+            if (respect_safe && recall_safe_[c]) continue;
+            for (uint32_t b = 0; b < 8U; ++b) {
+                channels_[c].eq_params.bands[b].gain_db.store(static_cast<float>(snap.eq_gain_x10[c][b]) * 0.1f, std::memory_order_relaxed);
+            }
+        }
+        for (uint32_t b = 0; b < kAuxBuses; ++b) {
+            aux_master_x10_[b] = snap.aux_master_x10[b];
+            audio_state_.aux_master_gain_x10[b] = snap.aux_master_x10[b];
+            for (uint32_t s = 0; s < kAuxQuickStems; ++s) {
+                if (respect_safe && recall_safe_[s]) continue;
+                aux_send_x10_[b][s] = snap.aux_send_x10[b][s];
+                audio_state_.aux_send_gain_x10[b][s] = snap.aux_send_x10[b][s];
+            }
+        }
+    }
+
+    void apply_snapshot_morph(const chrono::audio::SceneSnapshot &a, const chrono::audio::SceneSnapshot &b, float t) noexcept {
+        auto lerp_i16 = [t](int16_t v0, int16_t v1) -> int16_t {
+            return static_cast<int16_t>(std::lround(static_cast<float>(v0) + (static_cast<float>(v1) - static_cast<float>(v0)) * t));
+        };
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            if (recall_safe_[c]) continue;
+            int16_t f = lerp_i16(a.fader_db_x10[c], b.fader_db_x10[c]);
+            channels_[c].fader_db_x10 = f;
+            audio_state_.stage_fader_db_x10[c] = f;
+            if (t >= 1.0f) {
+                channels_[c].muted = b.muted[c];
+                audio_state_.stage_muted[c] = b.muted[c];
+            }
+        }
+        for (uint32_t c = 0; c < kStageDspCh; ++c) {
+            if (recall_safe_[c]) continue;
+            for (uint32_t bd = 0; bd < 8U; ++bd) {
+                int16_t g = lerp_i16(a.eq_gain_x10[c][bd], b.eq_gain_x10[c][bd]);
+                channels_[c].eq_params.bands[bd].gain_db.store(static_cast<float>(g) * 0.1f, std::memory_order_relaxed);
+            }
+        }
+        for (uint32_t bus = 0; bus < kAuxBuses; ++bus) {
+            int16_t mg = lerp_i16(a.aux_master_x10[bus], b.aux_master_x10[bus]);
+            aux_master_x10_[bus] = mg;
+            audio_state_.aux_master_gain_x10[bus] = mg;
+            for (uint32_t s = 0; s < kAuxQuickStems; ++s) {
+                if (recall_safe_[s]) continue;
+                int16_t sg = lerp_i16(a.aux_send_x10[bus][s], b.aux_send_x10[bus][s]);
+                aux_send_x10_[bus][s] = sg;
+                audio_state_.aux_send_gain_x10[bus][s] = sg;
+            }
+        }
+    }
+
     ChronoSharedBus *bus_ = nullptr;
     ChronoAudioState audio_state_{};
     chrono::audio::AlsaMmapHal alsa_;
-    ulac::net::UdpEngine udp_tx_;
+    ulac::net::UdpEngine udp_tx_, udp_tx_b_, udp_rx_a_, udp_rx_b_;
     ulac::transport::SfPacketizer split_pktz_;
     ulac::transport::Raid6Encoder split_fec_;
+    ulac::transport::ChronoRxMatrix rx_matrix_;
+    chrono::tandem::Smpte20227Dedup rx_dedup_;
     int manifest_fd_ = -1;
+    int iem_fd_      = -1;
+
+    /* 512x512 Non-Blocking RCU Matrix & Recall Safe */
+    uint16_t matrix_src_[CHRONO_MATRIX_DIM]{};
+    uint16_t matrix_prev_src_[CHRONO_MATRIX_DIM]{};
+    int16_t  matrix_gain_x10_[CHRONO_MATRIX_DIM]{};
+    uint16_t matrix_xfade_[CHRONO_MATRIX_DIM]{};
+    uint8_t  recall_safe_[kNumChannels]{};
+
+    /* 16x ULAC-IEM Subscribers (Core 3) */
+    IemSubSlot iem_subs_[kAuxBuses]{};
+    std::atomic<uint16_t> iem_active_mask_{0};
+    std::atomic<uint64_t> iem_tx_pkts_[kAuxBuses]{};
+
+    /* AoIP Return RX Ring (Core 2 -> Core 4) */
+    std::vector<AoipRxBlock> rx_return_ring_;
+    std::atomic<uint32_t> rx_ret_w_{0}, rx_ret_r_{0};
+    int32_t last_rx_ret_pcm_[kNumChannels * kBlockSamples]{};
+    std::atomic<uint64_t> aoip_rx_pkts_{0}, aoip_rx_frames_{0}, aoip_rx_fec_rec_{0};
+
+    /* SMPTE 2022-7 Dual-Path Atomics */
+    std::atomic<bool>     smpte_dual_path_{false};
+    std::atomic<uint32_t> smpte_path_b_ip_be_{0};
+    std::atomic<uint16_t> smpte_path_b_port_{CHRONO_PORT_SPLIT_TX_B};
+    std::atomic<uint8_t>  smpte_drop_mask_{0};
+    std::atomic<uint64_t> smpte_path_a_pkts_{0}, smpte_path_b_pkts_{0}, smpte_dedup_merged_{0};
+
+    /* 64 Scenes Morph & Non-Volatile Show Persistence (disk I/O on Core 10 only) */
+    bool     show_dirty_ = false;
+    uint64_t show_dirty_since_ns_ = 0;
+    bool     morph_active_ = false;
+    uint32_t morph_step_ = 0, morph_total_ = 0;
+    chrono::audio::SceneSnapshot morph_from_{}, morph_to_{};
+    chrono::audio::SceneSnapshot pending_scene_save_{}, loaded_scene_buf_{}, pending_show_save_{};
+    std::atomic<int32_t>  pending_scene_save_slot_{-1}, pending_scene_recall_slot_{-1};
+    std::atomic<uint32_t> pending_scene_recall_ms_{0}, loaded_scene_morph_ms_{0};
+    std::atomic<bool>     loaded_scene_ready_{false}, show_save_now_{false};
+    std::atomic<uint64_t> scenes_saved_mask_{0};
+    std::atomic<uint32_t> show_save_count_{0};
 
     std::unique_ptr<StageChannel[]> channels_;
     float stage_work_[kStageDspCh][kBlockSamples]{};
@@ -1417,7 +1984,7 @@ int main() {
         std::fprintf(stderr, "[chrono_audiod] FATAL: Failed to initialize Hard-RT audio plane.\n");
         return 1;
     }
-    std::fprintf(stderr, "[chrono_audiod] v0.3.0-stagebox-rt online (Cores 2-11, 0 ms lookahead, 0 RT alloc).\n");
+    std::fprintf(stderr, "[chrono_audiod] v0.4.0-tandem-hub online (Cores 2-11, 512x512 RCU, SMPTE 2022-7, 16x ULAC-IEM, 0 RT alloc).\n");
     daemon.run();
     return 0;
 }

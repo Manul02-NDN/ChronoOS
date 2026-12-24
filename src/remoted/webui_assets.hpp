@@ -137,6 +137,7 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
       <div class="tab" onclick="showTab(1)">RBAC & Talent IEM</div>
       <div class="tab" onclick="showTab(2)">System A/B OTA & Bundle Staging</div>
       <div class="tab" onclick="showTab(3)">Audio Matrix & Remote PFL</div>
+      <div class="tab" onclick="showTab(4)">512x512 Tandem, Scenes & Vault</div>
     </div>
 
     <div class="pane active" id="pane0">
@@ -152,6 +153,19 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
           <div class="field"><label>WAN Coordinator Endpoint (host:port for STUN / NAT Hole-Punch)</label><input id="inCoord" placeholder="host:51880"></div>
           <div class="field"><label>Rollback Safety Timer (seconds, default 60)</label><input id="inRbSec" type="number" value="60"></div>
           <button class="btn primary" onclick="applyNetwork()">Apply Transactional Network Config</button>
+          <details style="margin-top:10px;border:1px solid var(--border);border-radius:5px;padding:7px;background:#0a0e16">
+            <summary style="cursor:pointer;color:var(--amber);font-size:11px;font-weight:700">HiL NetEm Test Bench (Admin, auto-cleared on ON AIR)</summary>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:7px">
+              <div class="field"><label>Loss %</label><input id="neLoss" type="number" min="0" max="50" value="5"></div>
+              <div class="field"><label>Delay ms</label><input id="neDelay" type="number" min="0" max="500" value="0"></div>
+              <div class="field"><label>Max Sec</label><input id="neDur" type="number" min="1" max="120" value="30"></div>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn warn" onclick="applyNetem(false)">Apply NetEm</button>
+              <button class="btn" onclick="applyNetem(true)">Clear NetEm</button>
+            </div>
+            <div id="neMsg" style="margin-top:5px;font-family:Consolas,monospace;font-size:11px;color:var(--muted)"></div>
+          </details>
         </div>
       </div>
     </div>
@@ -266,6 +280,40 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
       <div id="talentIemPane" style="display:none;margin-top:12px;background:#0a1622;border:2px solid var(--cyan);border-radius:10px;padding:14px">
         <div class="card-title"><span id="talentTitle" style="color:var(--cyan);font-size:15px">Musician Personal IEM Mixer</span></div>
         <div id="talentFaders" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px"></div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane4">
+      <div class="grid2">
+        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <div class="card-title"><span>512x512 RCU Matrix, SMPTE 2022-7 &amp; Engineer Tie-Line</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+            <div class="field"><label>Dst (0..511)</label><input id="mxDst" type="number" min="0" max="511" value="0"></div>
+            <div class="field"><label>Src (0..511)</label><input id="mxSrc" type="number" min="0" max="511" value="0"></div>
+            <div class="field"><label>Gain (0.1dB)</label><input id="mxGain" type="number" min="-900" max="120" value="0"></div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn primary" onclick="setMatrixRoute()">Set RCU Crosspoint</button>
+            <button class="btn ok" onclick="toggleTieLine(1)">Talk to Stage (-20dB Cue Dim)</button>
+            <button class="btn" onclick="toggleTieLine(0)">Release Tie-Line</button>
+          </div>
+          <div id="mxMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">SMPTE 2022-7 &amp; 16x ULAC-IEM Mobile Streams ready.</div>
+        </div>
+        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <div class="card-title"><span>64 Concert Scenes (Morph + Recall Safe) &amp; RF64 Vault (25 MiB/s)</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+            <div class="field"><label>Scene (0..63)</label><input id="scSlot" type="number" min="0" max="63" value="0"></div>
+            <div class="field"><label>Morph ms</label><input id="scMorph" type="number" min="0" max="5000" value="500"></div>
+            <div class="field"><label>Recall Safe Ch</label><input id="scSafeCh" type="number" min="0" max="255" value="0"></div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn primary" onclick="sceneSave()">Save Scene</button>
+            <button class="btn ok" onclick="sceneRecall()">Recall + Morph</button>
+            <button class="btn" onclick="setRecallSafe(1)">Set Recall Safe</button>
+            <button class="btn" onclick="refreshVault()">List RF64 Vault</button>
+          </div>
+          <div id="vaultBox" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--green)"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -407,6 +455,50 @@ async function toggleOnAir(){
   const r = await apiPost('/api/v1/audio/on_air', {locked: curOnAir ? 0 : 1});
   if (r.status !== 200) alert('ON AIR toggle rejected (' + r.status + '): ' + JSON.stringify(r.data));
   refreshEvents();
+}
+async function applyNetem(clear){
+  const body = clear ? {iface:'eth0',loss_pct:0,delay_ms:0,duration_sec:1} : {
+    iface:'eth0', loss_pct:parseInt(document.getElementById('neLoss').value,10)||0,
+    delay_ms:parseInt(document.getElementById('neDelay').value,10)||0,
+    duration_sec:parseInt(document.getElementById('neDur').value,10)||30
+  };
+  const r = await apiPost('/api/v1/devtools/netem', body);
+  document.getElementById('neMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+  refreshEvents();
+}
+async function setMatrixRoute(){
+  const r = await apiPost('/api/v1/audio/matrix', {
+    dst:parseInt(document.getElementById('mxDst').value,10)||0,
+    src:parseInt(document.getElementById('mxSrc').value,10)||0,
+    gain_x10:parseInt(document.getElementById('mxGain').value,10)||0
+  });
+  document.getElementById('mxMsg').textContent = 'Matrix HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
+async function toggleTieLine(act){
+  const r = await apiPost('/api/v1/audio/tie_line', {dir:1, active:act});
+  document.getElementById('mxMsg').textContent = 'Tie-Line HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
+async function sceneSave(){
+  const s = parseInt(document.getElementById('scSlot').value,10)||0;
+  const r = await apiPost('/api/v1/audio/scene/save', {slot:s});
+  document.getElementById('vaultBox').textContent = 'Scene Save ' + s + ': ' + JSON.stringify(r.data);
+}
+async function sceneRecall(){
+  const s = parseInt(document.getElementById('scSlot').value,10)||0;
+  const m = parseInt(document.getElementById('scMorph').value,10)||0;
+  const r = await apiPost('/api/v1/audio/scene/recall', {slot:s, morph_ms:m});
+  document.getElementById('vaultBox').textContent = 'Scene Recall ' + s + ' (' + m + 'ms): ' + JSON.stringify(r.data);
+}
+async function setRecallSafe(sf){
+  const ch = parseInt(document.getElementById('scSafeCh').value,10)||0;
+  const r = await apiPost('/api/v1/audio/recall_safe', {ch:ch, safe:sf});
+  document.getElementById('vaultBox').textContent = 'RecallSafe ch' + ch + ': ' + JSON.stringify(r.data);
+}
+async function refreshVault(){
+  const r = await fetch('/api/v1/rec/list', {headers:hdrs()});
+  const j = await r.json();
+  document.getElementById('vaultBox').textContent = 'RF64 Vault (' + (j.throttle_mib_s||25) + ' MiB/s CPU11): ' +
+    (j.files||[]).map(f => f.name + ' (' + (f.bytes/1048576).toFixed(1) + ' MiB)').join(', ');
 }
 async function applyNetwork(){
   const body = {

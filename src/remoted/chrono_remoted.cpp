@@ -21,6 +21,7 @@
 #endif
 
 #include "../../include/chrono/chrono_shm.h"
+#include "../../include/chrono/chrono_tandem.h"
 #include "crypto_primitives.hpp"
 #include "ulac256_wasm_asset.hpp"
 #include "webui_assets.hpp"
@@ -59,16 +60,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <new>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
 #ifndef CHRONO_OS_VERSION_STR
-#define CHRONO_OS_VERSION_STR "0.2.0-remote-plane"
+#define CHRONO_OS_VERSION_STR "0.4.0-tandem-hub"
 #endif
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */
@@ -485,6 +488,21 @@ private:
     /* Reboot countdown after HTTP response flush */
     bool     reboot_pending_     = false;
     uint64_t reboot_deadline_ns_ = 0;
+
+    /* HiL NetEm Test Guard (Admin only, auto-cleared on ON AIR & max 120s expiry) */
+    bool        netem_active_      = false;
+    std::string netem_iface_       = "eth0";
+    uint64_t    netem_deadline_ns_ = 0;
+    uint32_t    netem_loss_x10_    = 0;
+    uint32_t    netem_delay_ms_    = 0;
+
+    /* RF64 Vault Throttled Export (CPU 11, 25 MiB/s token bucket) */
+    std::atomic<uint32_t> vault_active_exports_{0};
+    uint32_t              vault_throttle_mib_s_ = 25;
+
+    void clear_netem_qdisc(std::string_view reason);
+    void check_netem_expiry();
+    bool start_vault_throttled_download(ClientConn &c);
 
     std::unordered_map<int, ClientConn> conns_;
 };
@@ -1234,8 +1252,11 @@ void ChronoRemoted::tick_60hz() {
         }
     }
 
-    /* 3. Check 60-Second Dead-Man's Network Rollback timer */
+    /* 3. Check 60-Second Dead-Man's Network Rollback timer & HiL NetEm auto-expiry */
     check_deadman_network_rollback();
+    check_netem_expiry();
+    frame_.vault_active_exports = static_cast<uint8_t>(std::min<uint32_t>(vault_active_exports_.load(std::memory_order_relaxed), 255U));
+    frame_.vault_throttle_mib_s = vault_throttle_mib_s_;
 
     /* 4. Refresh sysfs / network / ECC / NVMe metrics every 15 ticks (4 Hz) */
     if ((tick_counter_ % 15ULL) == 1ULL || (tick_counter_ % 60ULL) == 0ULL) {
@@ -1334,6 +1355,8 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
                   "\"wan_route\":%u,\"backup_iface\":\"%s\",\"backup_up\":%u,"
                   "\"nat_state\":%u,\"coord_ep\":\"%s\","
                   "\"net_tx_pending\":%u,\"net_tx_seconds_left\":%u,\"net_tx_id\":\"%s\",\"net_rollbacks\":%u,"
+                  "\"netem_active\":%u,\"netem_loss_x10\":%u,\"netem_delay_ms\":%u,\"netem_sec_left\":%u,"
+                  "\"vault_exports\":%u,\"vault_mib_s\":%u,"
                   "\"pfl_ch\":%u,\"lufs_i_x10\":%d,\"tp_dbtp_x10\":%d,",
                   t.boot_ok, t.is_trial_boot, t.on_air_locked, t.uptime_sec,
                   t.online_cores, t.package_temp_mc, t.nvme_temp_mc,
@@ -1349,6 +1372,8 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
                   t.wan_active_route, t.backup_iface, t.backup_link_up,
                   t.coord_nat_state, t.coord_discovered_ep,
                   t.net_tx_pending, t.net_tx_seconds_left, t.net_tx_id, t.net_rollback_count,
+                  t.netem_active, t.netem_loss_pct_x10, t.netem_delay_ms, t.netem_sec_left,
+                  t.vault_active_exports, t.vault_throttle_mib_s,
                   t.pfl_target_ch, t.lufs_i_x10, t.true_peak_dbtp_x10);
     out += num;
 
@@ -2118,7 +2143,33 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << ",\"stage_pa_rms_x10\":[" << aud.stage_pa_rms_x10[0] << "," << aud.stage_pa_rms_x10[1] << "]"
            << ",\"manifest_revision\":" << aud.manifest_revision
            << ",\"clip_alert_count\":" << aud.clip_alert_count
-           << ",\"tie_line_msg\":\"" << json_escape(aud.tie_line_msg) << "\",\"aux_master_x10\":[";
+           << ",\"aoip_rx_packets\":" << aud.aoip_rx_packets
+           << ",\"aoip_rx_frames\":" << aud.aoip_rx_frames
+           << ",\"aoip_rx_fec_recovered\":" << aud.aoip_rx_fec_recovered
+           << ",\"matrix_rcu_gen\":" << aud.matrix_rcu_gen
+           << ",\"smpte_dual_path_enabled\":" << static_cast<unsigned>(aud.smpte_dual_path_enabled)
+           << ",\"smpte_drop_mask\":" << static_cast<unsigned>(aud.smpte_drop_mask)
+           << ",\"smpte_path_a_pkts\":" << aud.smpte_path_a_pkts
+           << ",\"smpte_path_b_pkts\":" << aud.smpte_path_b_pkts
+           << ",\"smpte_dedup_merged\":" << aud.smpte_dedup_merged
+           << ",\"tie_line_studio_ptt\":" << static_cast<unsigned>(aud.tie_line_studio_ptt)
+           << ",\"tie_line_stage_ptt\":" << static_cast<unsigned>(aud.tie_line_stage_ptt)
+           << ",\"cue_dim_active\":" << static_cast<unsigned>(aud.cue_dim_active)
+           << ",\"cue_dim_db_x10\":" << aud.cue_dim_db_x10
+           << ",\"cue_bus_peak_x10\":[" << aud.cue_bus_peak_x10[0] << "," << aud.cue_bus_peak_x10[1] << "]"
+           << ",\"iem_active_mask\":" << aud.iem_active_mask
+           << ",\"active_scene_id\":" << static_cast<unsigned>(aud.active_scene_id)
+           << ",\"morph_active\":" << static_cast<unsigned>(aud.morph_active)
+           << ",\"morph_progress_permille\":" << aud.morph_progress_permille
+           << ",\"show_restored_on_boot\":" << static_cast<unsigned>(aud.show_restored_on_boot)
+           << ",\"show_save_count\":" << aud.show_save_count
+           << ",\"scenes_saved_mask\":" << aud.scenes_saved_mask
+           << ",\"iem_tx_packets\":[";
+        for (int b = 0; b < CHRONO_MAX_AUX_BUSES; ++b) {
+            if (b) js << ",";
+            js << aud.iem_tx_packets[b];
+        }
+        js << "],\"tie_line_msg\":\"" << json_escape(aud.tie_line_msg) << "\",\"aux_master_x10\":[";
         for (int b = 0; b < CHRONO_MAX_AUX_BUSES; ++b) {
             if (b) js << ",";
             js << aud.aux_master_gain_x10[b];
@@ -2138,6 +2189,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                << ",\"clip\":" << static_cast<unsigned>(aud.adc_clip_alert[ch])
                << ",\"peak_x10\":" << aud.peak_dbfs_x10[ch]
                << ",\"split_peak_x10\":" << aud.split_peak_dbfs_x10[ch]
+               << ",\"recall_safe\":" << static_cast<unsigned>(aud.recall_safe[ch])
                << ",\"fb_hz\":[" << aud.feedback_notch_hz[ch][0] << "," << aud.feedback_notch_hz[ch][1] << "]}";
         }
         js << "]}";
@@ -2190,6 +2242,39 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
+    /* RF64 Vault Browser & Throttled Export (CPU 11, HTTP 206 Partial Content, 25 MiB/s) */
+    if (c.method == "GET" && c.path == "/api/v1/rec/list") {
+        std::ostringstream js;
+        js << "{\"ok\":true,\"throttle_mib_s\":" << vault_throttle_mib_s_ << ",\"files\":[";
+        DIR *d = ::opendir("/var/rec");
+        bool first = true;
+        if (d) {
+            struct dirent *de;
+            while ((de = ::readdir(d)) != nullptr) {
+                std::string nm(de->d_name);
+                if (nm.size() < 4 || nm.substr(nm.size() - 4) != ".wav") continue;
+                std::string fp = "/var/rec/" + nm;
+                struct stat st{};
+                if (::stat(fp.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                    if (!first) js << ",";
+                    first = false;
+                    js << "{\"name\":\"" << json_escape(nm) << "\",\"bytes\":" << st.st_size
+                       << ",\"mtime\":" << st.st_mtime << "}";
+                }
+            }
+            ::closedir(d);
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/rec/download") {
+        if (start_vault_throttled_download(c)) {
+            return; /* Socket handed off to CPU 11 throttled exporter thread */
+        }
+        return;
+    }
+
     if (c.method == "GET" && c.path == "/api/v1/staging/list") {
         if (c.claims.role != Role::ADMIN) {
             queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ADMIN_REQUIRED\"}", keep_alive);
@@ -2283,6 +2368,9 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             return;
         }
         frame_.on_air_locked = (locked != 0) ? 1 : 0;
+        if (frame_.on_air_locked && netem_active_) {
+            clear_netem_qdisc("ON_AIR_ENGAGED_AUTO_CLEAR");
+        }
         if (bus_) {
             ChronoCommandSlot cmd{};
             cmd.opcode         = CHRONO_CMD_SET_ON_AIR_LOCK;
@@ -2584,6 +2672,144 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
+    /* Phase 4 Audio Endpoints (Engineer + Admin): 512x512 Matrix, SMPTE 2022-7, Tie-Line, 64 Scenes, Recall Safe */
+    if (c.method == "POST" && c.path == "/api/v1/audio/matrix") {
+        int64_t dst = 0, src = 0, g_x10 = 0;
+        if (!json_get_int(body, "dst", dst) || !json_get_int(body, "src", src) ||
+            dst < 0 || dst >= CHRONO_MATRIX_DIM || src < 0 || src >= CHRONO_MATRIX_DIM) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_MATRIX_ROUTE\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "gain_x10", g_x10);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_MATRIX_ROUTE;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(dst);
+            cmd.param_u32[1] = static_cast<uint32_t>(src);
+            cmd.param_i32[0] = static_cast<int32_t>(g_x10);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/dual_path") {
+        std::string bip;
+        int64_t en = 1, bport = 50216, drop_mask = 0;
+        json_get_int(body, "enable", en);
+        json_get_string(body, "path_b_ip", bip);
+        json_get_int(body, "path_b_port", bport);
+        json_get_int(body, "drop_mask", drop_mask);
+        struct in_addr ina{};
+        if (!bip.empty()) ::inet_pton(AF_INET, bip.c_str(), &ina);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_DUAL_PATH;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(en ? 1 : 0);
+            cmd.param_u32[1] = ina.s_addr;
+            cmd.param_u32[2] = static_cast<uint32_t>(std::clamp<int64_t>(bport, 1024, 65535));
+            cmd.param_u32[3] = static_cast<uint32_t>(drop_mask & 3);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/tie_line") {
+        int64_t dir = 1, active = 0;
+        json_get_int(body, "dir", dir);
+        json_get_int(body, "active", active);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_TIE_LINE;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(dir, 0, 2));
+            cmd.param_u32[1] = static_cast<uint32_t>(active ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"cue_dim_db\":" + std::string(active ? "-20.0}" : "0.0}"), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/scene/save") {
+        int64_t slot = 0;
+        if (!json_get_int(body, "slot", slot) || slot < 0 || slot >= CHRONO_MAX_SCENES) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_SCENE_SLOT\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SCENE_SAVE;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(slot);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"saved_slot\":" + std::to_string(slot) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/scene/recall") {
+        int64_t slot = 0, morph_ms = 0;
+        if (!json_get_int(body, "slot", slot) || slot < 0 || slot >= CHRONO_MAX_SCENES) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_SCENE_SLOT\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "morph_ms", morph_ms);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SCENE_RECALL;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(slot);
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(morph_ms, 0, 5000));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"recalled_slot\":" + std::to_string(slot) +
+                            ",\"morph_ms\":" + std::to_string(std::clamp<int64_t>(morph_ms, 0, 5000)) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/recall_safe") {
+        int64_t ch = 0, safe = 0;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CH\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "safe", safe);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_RECALL_SAFE;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(safe ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/show/save") {
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SAVE_SHOW_NOW;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
     /* All remaining System, Network, WireGuard, RBAC & OTA endpoints require Admin */
     if (c.claims.role != Role::ADMIN) {
         log_event(CHRONO_EVT_SECURITY, "RBAC_DENIED",
@@ -2778,6 +3004,72 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         log_event(CHRONO_EVT_WARN, "NET_MANUAL_ROLLBACK", "Manually rolled back network tx_id=" + rb_id);
         queue_http_response(c, 200, "OK", "application/json",
                             "{\"ok\":true,\"state\":\"ROLLED_BACK\",\"tx_id\":\"" + rb_id + "\"}", keep_alive);
+        return;
+    }
+
+    /* Admin Endpoint: HiL NetEm Test Bench (strictly blocked with HTTP 423 when ON AIR = 1, max 120s auto-clear) */
+    if (c.method == "POST" && c.path == "/api/v1/devtools/netem") {
+        if (frame_.on_air_locked) {
+            log_event(CHRONO_EVT_SECURITY, "ON_AIR_INTERLOCK",
+                      "Blocked POST /api/v1/devtools/netem with HTTP 423 Locked while ON AIR is active!");
+            queue_http_response(c, 423, "Locked", "application/json",
+                                "{\"error\":\"ON_AIR_INTERLOCK\",\"message\":\"HiL NetEm is hardware-blocked while ON AIR\"}",
+                                keep_alive);
+            return;
+        }
+        std::string iface = "eth0";
+        int64_t loss_x10 = 0, delay_ms = 0, dur_sec = 30;
+        json_get_string(body, "iface", iface);
+        json_get_int(body, "loss_pct_x10", loss_x10);
+        int64_t loss_pct = -1;
+        if (json_get_int(body, "loss_pct", loss_pct) && loss_pct >= 0) loss_x10 = loss_pct * 10;
+        json_get_int(body, "delay_ms", delay_ms);
+        json_get_int(body, "duration_sec", dur_sec);
+        if (iface != "eth0" && iface != "lo" && iface != "wg0") iface = "eth0";
+        loss_x10 = std::clamp<int64_t>(loss_x10, 0, 500);
+        delay_ms = std::clamp<int64_t>(delay_ms, 0, 500);
+        dur_sec  = std::clamp<int64_t>(dur_sec, 1, 120);
+
+        netem_iface_ = iface;
+        if (loss_x10 == 0 && delay_ms == 0) {
+            clear_netem_qdisc("ADMIN_CLEAR");
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"netem_active\":0}", keep_alive);
+            return;
+        }
+
+        std::vector<std::string> tc_cmd = {"/sbin/tc", "qdisc", "replace", "dev", iface, "root", "netem"};
+        if (loss_x10 > 0) {
+            char lbuf[32];
+            std::snprintf(lbuf, sizeof(lbuf), "%.1f%%", static_cast<double>(loss_x10) * 0.1);
+            tc_cmd.push_back("loss");
+            tc_cmd.push_back(lbuf);
+        }
+        if (delay_ms > 0) {
+            tc_cmd.push_back("delay");
+            tc_cmd.push_back(std::to_string(delay_ms) + "ms");
+        }
+        int rc = run_proc(tc_cmd);
+        if (rc != 0) {
+            tc_cmd[0] = "/usr/sbin/tc";
+            rc = run_proc(tc_cmd);
+        }
+        netem_active_      = (rc == 0);
+        netem_loss_x10_    = static_cast<uint32_t>(loss_x10);
+        netem_delay_ms_    = static_cast<uint32_t>(delay_ms);
+        netem_deadline_ns_ = mono_ns() + static_cast<uint64_t>(dur_sec) * 1000000000ULL;
+        frame_.netem_active       = netem_active_ ? 1 : 0;
+        frame_.netem_loss_pct_x10 = netem_loss_x10_;
+        frame_.netem_delay_ms     = netem_delay_ms_;
+        frame_.netem_sec_left     = static_cast<uint32_t>(dur_sec);
+        log_event(CHRONO_EVT_WARN, "HIL_NETEM_ARMED",
+                  "HiL NetEm on " + iface + " loss=" + std::to_string(loss_x10 / 10.0) +
+                  "% delay=" + std::to_string(delay_ms) + "ms auto-clear=" + std::to_string(dur_sec) + "s");
+        std::ostringstream ok;
+        ok << "{\"ok\":" << (rc == 0 ? "true" : "false") << ",\"netem_active\":" << (netem_active_ ? 1 : 0)
+           << ",\"iface\":\"" << iface << "\",\"loss_pct_x10\":" << loss_x10
+           << ",\"delay_ms\":" << delay_ms << ",\"duration_sec\":" << dur_sec << "}";
+        queue_http_response(c, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error",
+                            "application/json", ok.str(), keep_alive);
         return;
     }
 
@@ -3055,6 +3347,174 @@ int ChronoRemoted::run() {
     }
     shutdown_clean();
     return 0;
+}
+
+void ChronoRemoted::clear_netem_qdisc(std::string_view reason) {
+    if (run_proc({"/sbin/tc", "qdisc", "del", "dev", netem_iface_, "root"}) != 0) {
+        run_proc({"/usr/sbin/tc", "qdisc", "del", "dev", netem_iface_, "root"});
+    }
+    netem_active_      = false;
+    netem_loss_x10_    = 0;
+    netem_delay_ms_    = 0;
+    netem_deadline_ns_ = 0;
+    frame_.netem_active       = 0;
+    frame_.netem_loss_pct_x10 = 0;
+    frame_.netem_delay_ms     = 0;
+    frame_.netem_sec_left     = 0;
+    log_event(CHRONO_EVT_INFO, "HIL_NETEM_CLEARED",
+              "Cleared tc netem on " + netem_iface_ + " (reason=" + std::string(reason) + ")");
+}
+
+void ChronoRemoted::check_netem_expiry() {
+    if (!netem_active_) return;
+    uint64_t now = mono_ns();
+    if (now >= netem_deadline_ns_) {
+        clear_netem_qdisc("AUTO_TIMER_EXPIRED");
+    } else {
+        frame_.netem_sec_left = static_cast<uint32_t>((netem_deadline_ns_ - now) / 1000000000ULL);
+    }
+}
+
+bool ChronoRemoted::start_vault_throttled_download(ClientConn &c) {
+    std::string raw_fn;
+    size_t fp = c.query.find("file=");
+    if (fp != std::string::npos) {
+        raw_fn = c.query.substr(fp + 5);
+        size_t amp = raw_fn.find('&');
+        if (amp != std::string::npos) raw_fn = raw_fn.substr(0, amp);
+    }
+    std::string clean = sanitize_filename(raw_fn);
+    if (clean.empty()) {
+        queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_FILE\"}", false);
+        return false;
+    }
+    std::string full_path = "/var/rec/" + clean;
+    int rfd = ::open(full_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (rfd < 0) {
+        queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"FILE_NOT_FOUND\"}", false);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(rfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(rfd);
+        queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"NOT_REGULAR_FILE\"}", false);
+        return false;
+    }
+    uint64_t total_sz = static_cast<uint64_t>(st.st_size);
+    uint64_t start_off = 0;
+    uint64_t end_off   = (total_sz > 0) ? (total_sz - 1ULL) : 0ULL;
+    bool is_partial = false;
+
+    auto rng_it = c.headers.find("range");
+    if (rng_it != c.headers.end()) {
+        std::string_view rv = trim_sv(rng_it->second);
+        if (rv.rfind("bytes=", 0) == 0) {
+            rv.remove_prefix(6);
+            size_t dash = rv.find('-');
+            if (dash != std::string_view::npos) {
+                std::string s_a(rv.substr(0, dash));
+                std::string s_b(rv.substr(dash + 1));
+                if (!s_a.empty()) {
+                    start_off = std::strtoull(s_a.c_str(), nullptr, 10);
+                    if (!s_b.empty()) {
+                        end_off = std::min<uint64_t>(std::strtoull(s_b.c_str(), nullptr, 10), total_sz - 1ULL);
+                    }
+                    if (start_off < total_sz && start_off <= end_off) {
+                        is_partial = true;
+                    }
+                }
+            }
+        }
+    }
+
+    uint64_t send_len = (total_sz > 0 && start_off <= end_off) ? (end_off - start_off + 1ULL) : 0ULL;
+    uint32_t mib_s    = vault_throttle_mib_s_;
+    int sock_fd       = c.fd;
+
+    /* Detach socket from epoll & conns_ map so CPU 11 worker streams at strict 25 MiB/s without blocking Cores 0-1 */
+    ::epoll_ctl(ep_fd_, EPOLL_CTL_DEL, sock_fd, nullptr);
+    conns_.erase(sock_fd);
+
+    int fl = ::fcntl(sock_fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(sock_fd, F_SETFL, fl & ~O_NONBLOCK);
+
+    vault_active_exports_.fetch_add(1U, std::memory_order_relaxed);
+    std::atomic<uint32_t> *cnt_ptr = &vault_active_exports_;
+
+    std::thread([sock_fd, rfd, total_sz, start_off, end_off, send_len, is_partial, mib_s, cnt_ptr]() {
+        /* Pin RF64 Vault reader strictly to Core 11 (Async Storage Export Plane, isolated from Core 10 Recorder!) */
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(11, &mask);
+        ::sched_setaffinity(0, sizeof(mask), &mask);
+
+        std::ostringstream hdr;
+        if (is_partial) {
+            hdr << "HTTP/1.1 206 Partial Content\r\n"
+                << "Content-Range: bytes " << start_off << "-" << end_off << "/" << total_sz << "\r\n";
+        } else {
+            hdr << "HTTP/1.1 200 OK\r\n";
+        }
+        hdr << "Content-Type: audio/wav\r\n"
+            << "Accept-Ranges: bytes\r\n"
+            << "X-Chrono-Vault-Core: 11\r\n"
+            << "X-Chrono-Vault-Throttle-MiBs: " << mib_s << "\r\n"
+            << "Content-Length: " << send_len << "\r\n"
+            << "Connection: close\r\n\r\n";
+
+        auto send_all = [sock_fd](const void *buf, size_t n) -> bool {
+            const char *p = static_cast<const char *>(buf);
+            size_t rem = n;
+            while (rem > 0) {
+                ssize_t w = ::send(sock_fd, p, rem, MSG_NOSIGNAL);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
+                p += w;
+                rem -= static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        std::string hs = hdr.str();
+        if (send_all(hs.data(), hs.size()) && send_len > 0) {
+            ::lseek(rfd, static_cast<off_t>(start_off), SEEK_SET);
+            constexpr size_t kChunk = 262144U; /* 256 KiB */
+            std::vector<uint8_t> buf(kChunk);
+            const uint64_t bytes_per_sec = static_cast<uint64_t>(mib_s) * 1024ULL * 1024ULL;
+            uint64_t rem = send_len;
+            uint64_t t0  = mono_ns();
+            uint64_t sent_total = 0;
+
+            while (rem > 0) {
+                size_t ask = static_cast<size_t>(std::min<uint64_t>(rem, kChunk));
+                ssize_t rd = ::read(rfd, buf.data(), ask);
+                if (rd <= 0) break;
+                if (!send_all(buf.data(), static_cast<size_t>(rd))) break;
+                rem -= static_cast<uint64_t>(rd);
+                sent_total += static_cast<uint64_t>(rd);
+
+                /* Strict Token-Bucket pacing at 25 MiB/s */
+                uint64_t expected_ns = (sent_total * 1000000000ULL) / bytes_per_sec;
+                uint64_t elapsed_ns  = mono_ns() - t0;
+                if (expected_ns > elapsed_ns) {
+                    uint64_t sleep_ns = expected_ns - elapsed_ns;
+                    struct timespec ts{
+                        static_cast<time_t>(sleep_ns / 1000000000ULL),
+                        static_cast<long>(sleep_ns % 1000000000ULL)
+                    };
+                    ::nanosleep(&ts, nullptr);
+                }
+            }
+        }
+        ::close(rfd);
+        ::shutdown(sock_fd, SHUT_WR);
+        ::close(sock_fd);
+        cnt_ptr->fetch_sub(1U, std::memory_order_relaxed);
+    }).detach();
+    return true;
 }
 
 void ChronoRemoted::shutdown_clean() {
