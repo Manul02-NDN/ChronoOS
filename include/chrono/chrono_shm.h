@@ -33,7 +33,7 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00050000U           /* v1.0.0-certified */
+#define CHRONO_SHM_VERSION       0x00060000U           /* v1.1.0-access-hotplug */
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -124,9 +124,49 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_SET_DUAL_PATH    = 21, /* param_u32[0]=enable(0/1), [1]=path_b_ip_be, [2]=path_b_port, [3]=drop_mask */
     CHRONO_CMD_SCENE_SAVE       = 22, /* param_u32[0]=slot(0..63) */
     CHRONO_CMD_SCENE_RECALL     = 23, /* param_u32[0]=slot(0..63), [1]=morph_ms(0..5000) */
-    CHRONO_CMD_SET_RECALL_SAFE  = 24, /* param_u32[0]=ch(0..255), [1]=safe(0/1) */
-    CHRONO_CMD_SAVE_SHOW_NOW    = 25  /* Force atomic write of /etc/chrono/active_show.chrshow */
+    CHRONO_CMD_SET_RECALL_SAFE    = 24, /* param_u32[0]=ch(0..255), [1]=safe(0/1) */
+    CHRONO_CMD_SAVE_SHOW_NOW      = 25, /* Force atomic write of /etc/chrono/active_show.chrshow */
+    CHRONO_CMD_SET_HOTPLUG_POLICY = 26, /* param_u32[0]=0(SMART_STAGE)|1(FULL_AUTO)|2(MANUAL_QUARANTINE) */
+    CHRONO_CMD_APPROVE_AUDIO_DEV  = 27, /* param_u32[0]=slot(1..7), param_u32[1]=start_ch(0xFFFF=auto) */
+    CHRONO_CMD_SIM_HOTPLUG_DEV    = 28  /* param_u32[0]=plug(1|0), param_u32[1]=ch(2..32), param_u32[2]=seed, param_i32[0]=ppm_x10 */
 };
+
+enum ChronoHotplugPolicy {
+    CHRONO_AUTO_AIR_SMART_STAGE       = 0,
+    CHRONO_AUTO_AIR_FULL_AUTO         = 1,
+    CHRONO_AUTO_AIR_MANUAL_QUARANTINE = 2
+};
+
+enum ChronoAudioDevState {
+    CHRONO_DEV_OFFLINE           = 0,
+    CHRONO_DEV_STABILIZING_350MS = 1,
+    CHRONO_DEV_READY_MUTED       = 2,
+    CHRONO_DEV_LIVE              = 3,
+    CHRONO_DEV_QUARANTINED       = 4,
+    CHRONO_DEV_UNPLUGGED         = 5
+};
+
+#define CHRONO_MAX_HW_AUDIO_DEVS 8
+
+typedef struct ChronoAudioDevSlot {
+    uint8_t  present;
+    uint8_t  state;
+    uint8_t  is_master;
+    uint8_t  is_usb;
+    uint8_t  is_virtual;
+    uint8_t  known_in_show;
+    uint8_t  in_channels;
+    uint8_t  out_channels;
+    uint16_t start_matrix_ch;
+    int16_t  asrc_ppm_x10;
+    int16_t  peak_dbfs_x10;
+    uint16_t fade_permille;
+    uint32_t sample_rate;
+    uint32_t asrc_slips;
+    uint32_t xruns;
+    char     hw_uid[40];
+    char     name[40];
+} ChronoAudioDevSlot;
 
 /* Event Severity */
 enum ChronoEventLevel {
@@ -241,6 +281,8 @@ typedef struct ChronoTelemetryFrame {
     uint16_t netem_sec_left;
     uint16_t vault_throttle_mib_s;
     uint16_t daemon_respawns;      /* Total fast (<250ms) PID 1 daemon respawns */
+    uint16_t pending_role_requests;/* Live count of pending user/role requests for HUD badge */
+    uint16_t reserved_p6_net;
     uint32_t rf64_salvaged_count;  /* Unclosed RF64 files auto-salvaged after power loss/crash */
     uint32_t wan_flood_rejected;   /* Connections rejected by Slowloris/quota/rate-limit guard */
 
@@ -369,6 +411,13 @@ typedef struct ChronoAudioState {
     uint64_t scenes_saved_mask;         /* Bitmask of saved scene slots 0..63 */
     uint64_t iem_tx_packets[CHRONO_MAX_AUX_BUSES];
     uint8_t  recall_safe[CHRONO_MAX_AUDIO_CH];
+
+    /* Phase-6A Multi-Card Hot-Plug Audio Devices (2..64 ch), Q24 ASRC & Auto-Air Policy */
+    uint8_t  hotplug_policy;
+    uint8_t  active_hw_devices;
+    uint8_t  rawmidi_ready;
+    uint8_t  usb_irq_pinned;
+    ChronoAudioDevSlot hw_devs[CHRONO_MAX_HW_AUDIO_DEVS];
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */

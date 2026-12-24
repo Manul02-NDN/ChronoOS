@@ -21,6 +21,7 @@
 #endif
 
 #include "alsa_mmap_hal.hpp"
+#include "audio_hotplug.hpp"
 #include "chrono/chrono_shm.h"
 #include "chrono/chrono_tandem.h"
 #include "rf64_salvage.hpp"
@@ -415,6 +416,10 @@ public:
             audio_state_.alsa_clock_mode = 0;
             std::snprintf(audio_state_.alsa_card_name, sizeof(audio_state_.alsa_card_name), "CLOCK_MONOTONIC");
         }
+        hotplug_.init_pool(audio_state_.alsa_card_name, "PCI:card0:ALC897", alsa_.is_open() ? alsa_.info().channels : 2U);
+        audio_state_.rawmidi_ready  = chrono::audio::AudioHotplugManager::check_rawmidi_ready() ? 1 : 0;
+        audio_state_.usb_irq_pinned = (::access("/run/chrono_usb_irq_pinned", F_OK) == 0) ? 1 : 0;
+        hotplug_.publish_to_state(audio_state_);
 
         /* Configure ULAC-256 v3 Packetizer + RAID-6 (34,32) + UDP Engine on port 50210 */
         ulac_config_t ucfg{};
@@ -854,6 +859,53 @@ private:
                     futex_wake_all(rec_notify_);
                     break;
                 }
+                case CHRONO_CMD_SET_HOTPLUG_POLICY: {
+                    uint32_t pol = std::min<uint32_t>(cmd.param_u32[0], 2U);
+                    hotplug_.set_policy(static_cast<ChronoHotplugPolicy>(pol));
+                    hotplug_.publish_to_state(audio_state_);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                    break;
+                }
+                case CHRONO_CMD_APPROVE_AUDIO_DEV: {
+                    uint32_t slot = cmd.param_u32[0];
+                    uint16_t sch  = static_cast<uint16_t>(cmd.param_u32[1] & 0xFFFFU);
+                    if (hotplug_.approve_device(slot, sch)) {
+                        hotplug_.publish_to_state(audio_state_);
+                        rec_notify_.fetch_add(1U, std::memory_order_release);
+                        futex_wake_all(rec_notify_);
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SIM_HOTPLUG_DEV: {
+                    uint32_t plug = cmd.param_u32[0];
+                    uint32_t ch   = std::clamp<uint32_t>(cmd.param_u32[1], 2U, 32U);
+                    uint32_t seed = cmd.param_u32[2];
+                    double   ppm  = static_cast<double>(cmd.param_i32[0]) * 0.1;
+                    char uid[40], nm[40];
+                    std::snprintf(uid, sizeof(uid), "USB:1234:%04X:SIM%02u", 0xA000U + (seed & 0xFFU), seed & 0xFFU);
+                    std::snprintf(nm, sizeof(nm), "Virtual UAC2 %uch (#%u)", ch, seed & 0xFFU);
+                    if (plug) {
+                        (void)hotplug_.plug_device(uid, nm, static_cast<uint8_t>(ch), true, true, ppm);
+                    } else {
+                        /* Unplug matching virtual slot or slot 1 */
+                        uint32_t tslot = (seed >= 1U && seed < CHRONO_MAX_HW_AUDIO_DEVS) ? seed : 1U;
+                        (void)hotplug_.unplug_device(tslot);
+                        if (bus_) {
+                            uint64_t seq = bus_->evt_write_seq.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+                            ChronoEventEntry &e = bus_->evt_ring[(seq - 1ULL) & (CHRONO_EVT_RING_CAPACITY - 1U)];
+                            e.timestamp_unix_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
+                            e.level = CHRONO_EVT_WARN;
+                            std::snprintf(e.tag, sizeof(e.tag), "AUDIO_DEV_UNPLUGGED");
+                            std::snprintf(e.message, sizeof(e.message), "Safely unplugged secondary USB slot %u (0 XRUN on 256-ch AoIP)", tslot);
+                            e.seq.store(seq, std::memory_order_release);
+                        }
+                    }
+                    hotplug_.publish_to_state(audio_state_);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                    break;
+                }
                 default:
                     break;
             }
@@ -1115,6 +1167,22 @@ private:
                 }
             }
 
+            /* 2c. Multi-Card Hot-Plug Q24 SIMD ASRC & Auto-Air Injection (0 RT alloc!) */
+            hotplug_.process_rt_block(stx.pcm_planar, stage_work_, [&](uint16_t start_ch, uint32_t ch_cnt) {
+                /* FULL_AUTO_AIR automatic protection: HPF 80 Hz + Automixer Group 1 + Fast VCA Limiter -3 dBFS */
+                for (uint32_t k = 0; k < ch_cnt && (start_ch + k) < kStageDspCh; ++k) {
+                    auto &c = channels_[start_ch + k];
+                    c.hpf_hz = 80.0f;
+                    c.clean_hpf.prepare(kSampleRate, 80.0f);
+                    c.automix_group = 1U;
+                    c.comp_params.on.store(true, std::memory_order_relaxed);
+                    c.comp_params.thresh_db.store(-3.0f, std::memory_order_relaxed);
+                    c.comp_params.ratio.store(20.0f, std::memory_order_relaxed);
+                    c.muted = 0;
+                    audio_state_.stage_muted[start_ch + k] = 0;
+                }
+            });
+
             /* Publish 256-ch Split block to Core 2 AoIP TX thread (lock-free SPSC) */
             if (split_tx_enabled_.load(std::memory_order_acquire)) {
                 uint32_t sr = split_r_.load(std::memory_order_acquire);
@@ -1340,6 +1408,7 @@ private:
                 audio_state_.iem_active_mask      = iem_active_mask_.load(std::memory_order_relaxed);
                 audio_state_.scenes_saved_mask    = scenes_saved_mask_.load(std::memory_order_relaxed);
                 audio_state_.show_save_count      = show_save_count_.load(std::memory_order_relaxed);
+                hotplug_.publish_to_state(audio_state_);
                 for (uint32_t b = 0; b < kAuxBuses; ++b) {
                     audio_state_.iem_tx_packets[b] = iem_tx_pkts_[b].load(std::memory_order_relaxed);
                 }
@@ -1743,6 +1812,7 @@ private:
                     show_save_count_.fetch_add(1U, std::memory_order_relaxed);
                 }
             }
+            hotplug_.save_known_devices_if_dirty();
 
             uint32_t req = rec_cmd_state_.load(std::memory_order_acquire);
 
@@ -1939,6 +2009,7 @@ private:
     ChronoSharedBus *bus_ = nullptr;
     ChronoAudioState audio_state_{};
     chrono::audio::AlsaMmapHal alsa_;
+    chrono::audio::AudioHotplugManager hotplug_;
     ulac::net::UdpEngine udp_tx_, udp_tx_b_, udp_rx_a_, udp_rx_b_;
     ulac::transport::SfPacketizer split_pktz_;
     ulac::transport::Raid6Encoder split_fec_;

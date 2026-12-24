@@ -61,6 +61,11 @@ bool sha256_file(const char *path, std::array<uint8_t, 32> &out_digest) noexcept
 std::array<uint8_t, 32> hmac_sha256(const void *key, size_t key_len,
                                     const void *data, size_t data_len) noexcept;
 
+/* PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 8018 — password hashing, 0 plaintext on disk) */
+std::array<uint8_t, 32> pbkdf2_hmac_sha256(std::string_view password,
+                                           const uint8_t *salt, size_t salt_len,
+                                           uint32_t iterations = 15000) noexcept;
+
 /* Streaming SHA-512 */
 class Sha512 {
 public:

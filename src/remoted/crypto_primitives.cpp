@@ -844,10 +844,38 @@ bool ed25519_verify_detached(const uint8_t pk[32],
     return ct_memeq(check_R, sig, 32);
 }
 
+std::array<uint8_t, 32> pbkdf2_hmac_sha256(std::string_view password,
+                                           const uint8_t *salt, size_t salt_len,
+                                           uint32_t iterations) noexcept {
+    std::array<uint8_t, 32> out{};
+    if (iterations == 0U) iterations = 1U;
+    std::vector<uint8_t> sbuf(salt_len + 4U);
+    if (salt_len > 0U && salt) std::memcpy(sbuf.data(), salt, salt_len);
+    sbuf[salt_len + 0U] = 0x00U;
+    sbuf[salt_len + 1U] = 0x00U;
+    sbuf[salt_len + 2U] = 0x00U;
+    sbuf[salt_len + 3U] = 0x01U;
+
+    auto u = hmac_sha256(password.data(), password.size(), sbuf.data(), sbuf.size());
+    out = u;
+    for (uint32_t i = 1U; i < iterations; ++i) {
+        u = hmac_sha256(password.data(), password.size(), u.data(), u.size());
+        for (size_t k = 0; k < 32U; ++k) out[k] ^= u[k];
+    }
+    return out;
+}
+
 bool run_crypto_selftest() noexcept {
     /* 1. FIPS 180-4 SHA-256("abc") */
     const char *abc = "abc";
     if (sha256_hex(abc, 3) != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
+        return false;
+    }
+
+    /* 1b. PBKDF2-HMAC-SHA256("password", "salt", c=1, dkLen=32) test vector */
+    const uint8_t psalt[4] = {'s', 'a', 'l', 't'};
+    auto pdk = pbkdf2_hmac_sha256("password", psalt, 4, 1);
+    if (to_hex(pdk.data(), pdk.size()) != "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b") {
         return false;
     }
 

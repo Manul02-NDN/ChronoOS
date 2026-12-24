@@ -89,9 +89,10 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
   <div class="brand">
     <div class="brand-dot" id="wsDot"></div>
     <h1 id="hudHost">CHRONO-OS</h1>
-    <span id="hudVer">v1.0.0-certified</span>
+    <span id="hudVer">v1.1.0-access-hotplug</span>
   </div>
   <div class="pills">
+    <div class="pill warn" id="hudReqBadge" style="display:none;cursor:pointer" onclick="showTab(5)">+0 Requests</div>
     <div class="pill ok" id="hudSlot">SLOT: -</div>
     <div class="pill ok" id="hudWdt">iTCO_wdt: ARMED</div>
     <div class="pill ok" id="hudEcc">ECC: S4ECD4ED (0/0)</div>
@@ -110,11 +111,57 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
 </div>
 
 <div class="authbar">
-  <span style="color:var(--muted);font-size:11px">RBAC Bearer Token:</span>
-  <input type="password" id="tokInput" placeholder="Paste Admin / Engineer / Talent / Observer token...">
-  <button class="btn primary" onclick="applyToken()">Connect WS / Auth</button>
+  <button class="btn primary" onclick="openAuthModal()">Sign In / Request Role</button>
+  <span style="color:var(--muted);font-size:11px">or Token:</span>
+  <input type="password" id="tokInput" placeholder="Paste Bearer token (or use Sign In)...">
+  <button class="btn" onclick="applyToken()">Connect</button>
   <span class="pill" id="authRole">ROLE:connecting...</span>
   <span style="margin-left:auto;color:var(--muted);font-family:Consolas,monospace;font-size:11px" id="wsFps">WS: 0 fps</span>
+</div>
+
+<div id="authModal" style="display:none;position:fixed;inset:0;background:#000b;z-index:99;align-items:center;justify-content:center">
+  <div class="card" style="width:420px;max-width:94vw;border-color:var(--cyan)">
+    <div class="card-title"><span>ChronoOS Access — Sign In / Request Role</span><button class="btn" onclick="closeAuthModal()">X</button></div>
+    <div style="display:flex;gap:6px;margin-bottom:10px">
+      <button class="btn primary" onclick="setAuthMode(0)">Sign In (admin/admin)</button>
+      <button class="btn" onclick="setAuthMode(1)">Request Role</button>
+    </div>
+    <div id="authLoginBox">
+      <div class="field"><label>Username</label><input id="lgUser" value="admin"></div>
+      <div class="field"><label>Password</label><input id="lgPass" type="password" value="admin"></div>
+      <button class="btn ok" style="width:100%" onclick="doLogin()">Sign In</button>
+    </div>
+    <div id="authReqBox" style="display:none">
+      <div class="field"><label>Desired Username</label><input id="rqUser" placeholder="e.g. sound_eng"></div>
+      <div class="field"><label>Password (min 4 chars)</label><input id="rqPass" type="password"></div>
+      <div class="field"><label>Desired Role</label>
+        <select id="rqRole"><option>Engineer</option><option>Talent</option><option>Observer</option><option>Admin</option></select>
+      </div>
+      <div class="field"><label>Talent Aux Bus (1..16)</label><input id="rqAux" type="number" min="1" max="16" value="1"></div>
+      <div class="field"><label>Note (Name / Instrument)</label><input id="rqNote" placeholder="e.g. FOH / Guitar IEM"></div>
+      <button class="btn primary" style="width:100%" onclick="doRequestRole()">Submit Role Request</button>
+    </div>
+    <div id="authPendingBox" style="display:none;padding:10px;background:#1a1500;border:1px solid var(--amber);border-radius:6px;margin-top:8px">
+      <b style="color:var(--amber)">Request sent to Administrator...</b>
+      <div style="font-size:11px;margin-top:4px">Waiting for approval. Console will open automatically without re-login.</div>
+    </div>
+    <div id="authMsg" style="margin-top:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
+  </div>
+</div>
+
+<div id="firstLoginModal" style="display:none;position:fixed;inset:0;background:#000b;z-index:100;align-items:center;justify-content:center">
+  <div class="card" style="width:440px;max-width:94vw;border-color:var(--amber)">
+    <div class="card-title"><span style="color:var(--amber)">Default Admin Credentials Active (Optional)</span></div>
+    <p style="font-size:12px;color:var(--muted);margin-bottom:10px">You signed in with default <b>admin / admin</b>. You may change them now or keep working immediately.</p>
+    <div class="field"><label>New Username (optional)</label><input id="chUser" placeholder="Leave blank to keep 'admin'"></div>
+    <div class="field"><label>New Password (min 4 chars)</label><input id="chPass" type="password" placeholder="New password"></div>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
+      <button class="btn ok" onclick="doChangeCreds()">Змінити нік та пароль</button>
+      <button class="btn" onclick="document.getElementById('firstLoginModal').style.display='none'">Нагадати наступного разу</button>
+      <button class="btn" onclick="doDismissPrompt()">Залишити як є (більше не питати)</button>
+    </div>
+    <div id="chMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
+  </div>
 </div>
 
 <div class="wrap">
@@ -138,6 +185,8 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
       <div class="tab" onclick="showTab(2)">System A/B OTA & Bundle Staging</div>
       <div class="tab" onclick="showTab(3)">Audio Matrix & Remote PFL</div>
       <div class="tab" onclick="showTab(4)">512x512 Tandem, Scenes & Vault</div>
+      <div class="tab" onclick="showTab(5);refreshUsers()">Users & Role Requests</div>
+      <div class="tab" onclick="showTab(6);refreshDevices()">Audio Devices & Auto-Air</div>
     </div>
 
     <div class="pane active" id="pane0">
@@ -316,6 +365,41 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
         </div>
       </div>
     </div>
+
+    <div class="pane" id="pane5">
+      <div class="grid2">
+        <div>
+          <div class="card-title"><span>Users &amp; Pending Role Requests</span><button class="btn" onclick="refreshUsers()">Refresh</button></div>
+          <div id="usersList" class="logbox" style="max-height:240px"></div>
+        </div>
+        <div>
+          <div class="card-title"><span>Create User Directly (Admin / OwnerAdmin)</span></div>
+          <div class="field"><label>Username</label><input id="cuName" placeholder="username"></div>
+          <div class="field"><label>Password</label><input id="cuPass" type="password"></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+            <div class="field"><label>Role</label><select id="cuRole"><option>Engineer</option><option>Talent</option><option>Observer</option><option>Admin</option></select></div>
+            <div class="field"><label>Aux Bus (Talent)</label><input id="cuAux" type="number" min="1" max="16" value="1"></div>
+          </div>
+          <button class="btn ok" onclick="createUser()">Create User</button>
+          <div id="cuMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane6">
+      <div class="card-title">
+        <span>Hot-Plug USB / PCIe Audio Interfaces (2..64 ch, Q24 SIMD ASRC) &amp; Auto-Air Policy</span>
+        <div style="display:flex;gap:6px;align-items:center">
+          <select id="hpPolicy" onchange="setHotplugPolicy()" style="background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px 8px;border-radius:4px">
+            <option value="0">Smart Stage (Default)</option>
+            <option value="1">Full Auto-Air</option>
+            <option value="2">Manual Quarantine</option>
+          </select>
+          <button class="btn" onclick="refreshDevices()">Refresh</button>
+        </div>
+      </div>
+      <div id="devList" class="logbox" style="max-height:240px"></div>
+    </div>
   </div>
 
   <div class="card">
@@ -357,6 +441,12 @@ function renderTelem(d){
   document.getElementById('hudVer').textContent = 'v' + (d.os_version||'0.2.0');
   const rb = d.last_rollback_from ? (' [RB<-' + d.last_rollback_from + ']') : '';
   document.getElementById('hudSlot').textContent = 'SLOT ' + d.active_slot + (d.boot_ok?' (OK)':' (TRIAL)') + rb;
+  const reqB = document.getElementById('hudReqBadge');
+  if (reqB) {
+    const pc = d.pending_requests || 0;
+    reqB.style.display = pc > 0 ? 'inline-block' : 'none';
+    reqB.textContent = '+' + pc + ' Requests';
+  }
   document.getElementById('hudWdt').textContent = 'iTCO_wdt: ' + (d.wdt_active ? (d.wdt_timeout_sec+'s OK') : 'OFF');
   document.getElementById('hudEcc').textContent = 'ECC ' + d.ecc_mode + ' (' + d.ecc_ce + '/' + d.ecc_ue + ')';
   document.getElementById('hudEcc').className = 'pill ' + (d.ecc_ue>0 ? 'bad' : 'ok');
@@ -499,6 +589,112 @@ async function refreshVault(){
   const j = await r.json();
   document.getElementById('vaultBox').textContent = 'RF64 Vault (' + (j.throttle_mib_s||25) + ' MiB/s CPU11): ' +
     (j.files||[]).map(f => f.name + ' (' + (f.bytes/1048576).toFixed(1) + ' MiB)').join(', ');
+}
+function openAuthModal(){ document.getElementById('authModal').style.display='flex'; }
+function closeAuthModal(){ document.getElementById('authModal').style.display='none'; }
+function setAuthMode(m){
+  document.getElementById('authLoginBox').style.display = m===0?'block':'none';
+  document.getElementById('authReqBox').style.display = m===1?'block':'none';
+}
+let pendTimer = null;
+async function doLogin(){
+  const r = await apiPost('/api/v1/auth/login', {username:document.getElementById('lgUser').value.trim(), password:document.getElementById('lgPass').value});
+  if (r.status === 200 && r.data.token) {
+    token = r.data.token; sessionStorage.setItem('chrono_tok', token);
+    document.getElementById('tokInput').value = token;
+    if (r.data.status === 'PENDING') { startPendingPoll(); return; }
+    closeAuthModal(); connectWs(); refreshEvents();
+    if (r.data.suggest_credential_change) document.getElementById('firstLoginModal').style.display='flex';
+  } else {
+    document.getElementById('authMsg').textContent = 'Login failed (' + r.status + '): ' + JSON.stringify(r.data);
+  }
+}
+async function doRequestRole(){
+  const r = await apiPost('/api/v1/auth/request-role', {
+    username:document.getElementById('rqUser').value.trim(), password:document.getElementById('rqPass').value,
+    requested_role:document.getElementById('rqRole').value, aux_bus:parseInt(document.getElementById('rqAux').value,10)||1,
+    note:document.getElementById('rqNote').value.trim()
+  });
+  if (r.status === 200 && r.data.token) {
+    token = r.data.token; sessionStorage.setItem('chrono_tok', token);
+    startPendingPoll();
+  } else {
+    document.getElementById('authMsg').textContent = 'Request failed: ' + JSON.stringify(r.data);
+  }
+}
+function startPendingPoll(){
+  document.getElementById('authPendingBox').style.display = 'block';
+  if (pendTimer) clearInterval(pendTimer);
+  pendTimer = setInterval(async () => {
+    const r = await fetch('/api/v1/auth/status', {headers:hdrs()});
+    if (r.status === 200) {
+      const j = await r.json();
+      if (j.status === 'ACTIVE' && j.token) {
+        clearInterval(pendTimer); pendTimer = null;
+        token = j.token; sessionStorage.setItem('chrono_tok', token);
+        document.getElementById('tokInput').value = token;
+        document.getElementById('authPendingBox').style.display = 'none';
+        closeAuthModal(); connectWs(); refreshEvents();
+      }
+    }
+  }, 2000);
+}
+async function doChangeCreds(){
+  const r = await apiPost('/api/v1/auth/change-credentials', {
+    new_username:document.getElementById('chUser').value.trim(), new_password:document.getElementById('chPass').value
+  });
+  if (r.status === 200 && r.data.token) {
+    token = r.data.token; sessionStorage.setItem('chrono_tok', token);
+    document.getElementById('tokInput').value = token;
+    document.getElementById('firstLoginModal').style.display='none';
+    connectWs();
+  } else {
+    document.getElementById('chMsg').textContent = JSON.stringify(r.data);
+  }
+}
+async function doDismissPrompt(){
+  await apiPost('/api/v1/auth/dismiss-prompt', {});
+  document.getElementById('firstLoginModal').style.display='none';
+}
+async function refreshUsers(){
+  const r = await fetch('/api/v1/users/list', {headers:hdrs()});
+  if (r.status !== 200) { document.getElementById('usersList').textContent = 'Admin required (' + r.status + ')'; return; }
+  const j = await r.json();
+  document.getElementById('usersList').innerHTML = (j.users||[]).map(u => {
+    const acts = u.status === 'PENDING'
+      ? `<button class="btn ok" onclick="approveUser('${u.username}')">Approve</button> <button class="btn danger" onclick="rejectUser('${u.username}')">Reject</button>`
+      : (u.is_owner ? '<span style="color:var(--amber)">[OWNER]</span>' : `<button class="btn danger" onclick="deleteUser('${u.username}')">Delete</button>`);
+    return `<div class="logline"><b>${u.username}</b> | ${u.role}${u.aux_bus?(' Aux'+u.aux_bus):''} | ${u.status} ${u.note?('('+u.note+')'):''} ${acts}</div>`;
+  }).join('');
+}
+async function createUser(){
+  const r = await apiPost('/api/v1/users/create', {
+    username:document.getElementById('cuName').value.trim(), password:document.getElementById('cuPass').value,
+    role:document.getElementById('cuRole').value, aux_bus:parseInt(document.getElementById('cuAux').value,10)||1
+  });
+  document.getElementById('cuMsg').textContent = JSON.stringify(r.data);
+  refreshUsers();
+}
+async function approveUser(u){ await apiPost('/api/v1/users/approve', {username:u}); refreshUsers(); }
+async function rejectUser(u){ await apiPost('/api/v1/users/reject', {username:u}); refreshUsers(); }
+async function deleteUser(u){ await apiPost('/api/v1/users/delete', {username:u}); refreshUsers(); }
+async function setHotplugPolicy(){
+  await apiPost('/api/v1/audio/devices/policy', {policy:parseInt(document.getElementById('hpPolicy').value,10)||0});
+  refreshDevices();
+}
+async function approveDev(slot){ await apiPost('/api/v1/audio/devices/approve', {slot:slot}); refreshDevices(); }
+async function refreshDevices(){
+  const r = await fetch('/api/v1/audio/devices', {headers:hdrs()});
+  if (r.status !== 200) return;
+  const j = await r.json();
+  const stNames = ['OFFLINE','STABILIZING_350MS','READY_MUTED','LIVE','QUARANTINED','UNPLUGGED'];
+  document.getElementById('hpPolicy').value = String(j.hotplug_policy||0);
+  document.getElementById('devList').innerHTML =
+    `<div class="logline" style="color:var(--cyan)">RawMIDI=${j.rawmidi_ready?'READY':'OFF'} | USB_IRQ_Cores2_3=${j.usb_irq_pinned?'PINNED':'DEFAULT'} | Active=${j.active_hw_devices}</div>` +
+    (j.devices||[]).filter(d=>d.present).map(d => {
+      const btn = (d.state===2||d.state===4) ? ` <button class="btn ok" onclick="approveDev(${d.slot})">Approve &amp; Go Live</button>` : '';
+      return `<div class="logline"><b>[Slot ${d.slot}] ${d.name}</b> (${d.hw_uid}) | ${d.in_ch}ch | ${stNames[d.state]||d.state} | ${d.is_master?'MASTER':'ASRC '+(d.asrc_ppm_x10/10).toFixed(1)+'ppm'} | ch=${d.start_ch===65535?'unpatched':d.start_ch} | VU=${(d.peak_x10/10).toFixed(1)}dB${btn}</div>`;
+    }).join('');
 }
 async function applyNetwork(){
   const body = {

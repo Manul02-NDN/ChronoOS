@@ -10,6 +10,7 @@
 - [`docs/phase3_stagebox_audio_report.md`](docs/phase3_stagebox_audio_report.md) — **`v0.3.0-stagebox-rt`** (`chrono_audiod` на Ядрах `2–11`, `0 ms` lookahead `Stage MixRack`, Двопультовий Цифровий Спліт, `ALSA Direct MMAP`, `260-ch RF64 + 30s RAM Pre-Roll`, браузерний `Remote PFL` `ulac256.wasm`).
 - [`docs/phase4_tandem_hub_report.md`](docs/phase4_tandem_hub_report.md) — **`v0.4.0-tandem-hub`** (`512×512` RCU AoIP-хаб, `SMPTE 2022-7` Dual-Path `lost=0`, `16× ULAC-IEM` `0.50 ms Twin-Tail`, `64` Сцени з морфінгом + `Recall Safe`, `RF64 Vault` `25 MiB/s` на `CPU 11`, живий тандем `BroadcastDAW <-> ChronoOS` з автокомпенсацією преампа `0.0005 dB`).
 - [`docs/phase5_v1_certification_report.md`](docs/phase5_v1_certification_report.md) — **`v1.0.0-certified`** (Crash-Safe `RF64` Auto-Salvage після знеструмлення, `100 ms` `SIGKILL` самозцілення, WAN-флуд/Slowloris-захист `0` FD-витоків, `2^32` wraparound, 10-хвилинний Full-Stack Burn-In `ΔRSS = 0 KiB` / `ECC 0/0`, холодне перезавантаження `33.1 s` із автоперезахопленням `max_err = 0`, Фабричний UEFI/Ventoy інсталятор).
+- [`docs/phase6a_auth_and_hotplug_report.md`](docs/phase6a_auth_and_hotplug_report.md) — **`v1.1.0-access-hotplug`** (авторизація `admin / admin` із `PBKDF2-HMAC-SHA256`, ненав'язливою зміною при першому вході, заявками на ролі та захистом `OwnerAdmin`, гаряче автопідключення багатоканальних USB-інтерфейсів `2..64 ch` + `Q24 SIMD ASRC` + 3 режими `Auto-Air`, підготовка `CONFIG_SND_RAWMIDI=y` та прив'язка USB IRQ до `CPU 2–3`, **`9.28 µs`** RT Max, `rt_alloc = 0`).
 
 > [!CAUTION]
 > **Критичне правило BIOS `Huananzhi X99-QD4`:** НІКОЛИ не вмикайте штатний пункт `UEFI Network Stack (PXE)` у BIOS цієї материнської плати — дефект заводської прошивки викликає зависання POST до фізичного скидання `CLR_CMOS`. Для мережевого завантаження використовується виключно локальний `iPXE` (`\EFI\BOOT\ipxe.efi`) із розділу `CHRONO_EFI` або фабричної флешки.
@@ -20,8 +21,7 @@
 
 ### 1. Доступ у локальній мережі (LAN) та Вебконсоль
 - Після ввімкнення живлення сервер за `~33 с` завантажує `rootfs.squashfs` у `64 ГБ ECC RAM`, відмонтовує завантажувальний слот NVMe (`toram`), проходить `iTCO_wdt` Health-Gate та відкриває вбудовану Вебконсоль (`0` CDN) на порту **`:8080`**:
-  - Відкрийте `http://<SERVER_LAN_IP>:8080` у браузері.
-  - Вставте RBAC Bearer-токен із `/etc/chrono/rbac.json` (`Admin`, `Engineer`, `Talent (Aux k)` або `Observer`) для підключення `60 FPS` телеметрії та браузерного прослуховування **`Remote PFL (ulac256.wasm)`**.
+  - Відкрийте `http://<SERVER_LAN_IP>:8080` у браузері та натисніть **`Sign In / Request Role`**: початковий вхід Головного адміністратора — **`admin` / `admin`** (із необов'язковою пропозицією змінити нік і пароль при першому вході). Також підтримуються сервісні Bearer-токени з `/etc/chrono/rbac.json` для `BroadcastDAW`.
   - Перед початком ефіру натисніть **`ON AIR: LOCKED`** — це апаратно блокує (`HTTP 423 Locked`) OTA-оновлення, зміну мережі, `HiL NetEm` та перезавантаження.
 
 ### 2. Дистанційне керування через Інтернет (`WireGuard` WAN + CGNAT Traversal)

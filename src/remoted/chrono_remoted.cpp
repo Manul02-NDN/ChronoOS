@@ -24,6 +24,7 @@
 #include "../../include/chrono/chrono_tandem.h"
 #include "crypto_primitives.hpp"
 #include "ulac256_wasm_asset.hpp"
+#include "user_store.hpp"
 #include "webui_assets.hpp"
 
 #include <arpa/inet.h>
@@ -71,7 +72,7 @@
 #include <vector>
 
 #ifndef CHRONO_OS_VERSION_STR
-#define CHRONO_OS_VERSION_STR "1.0.0-certified"
+#define CHRONO_OS_VERSION_STR "1.1.0-access-hotplug"
 #endif
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */
@@ -328,7 +329,8 @@ enum class Role : uint8_t {
     ADMIN    = 1,
     ENGINEER = 2,
     TALENT   = 3,
-    OBSERVER = 4
+    OBSERVER = 4,
+    PENDING  = 5
 };
 
 const char *role_to_str(Role r) noexcept {
@@ -337,21 +339,26 @@ const char *role_to_str(Role r) noexcept {
         case Role::ENGINEER: return "Engineer";
         case Role::TALENT:   return "Talent";
         case Role::OBSERVER: return "Observer";
+        case Role::PENDING:  return "Pending";
         default:             return "Unauthenticated";
     }
 }
 
 Role parse_role_str(std::string_view s) noexcept {
-    if (s == "Admin" || s == "admin")       return Role::ADMIN;
-    if (s == "Engineer" || s == "engineer") return Role::ENGINEER;
-    if (s == "Talent" || s == "talent")     return Role::TALENT;
-    if (s == "Observer" || s == "observer") return Role::OBSERVER;
+    if (s == "OwnerAdmin" || s == "Admin" || s == "admin") return Role::ADMIN;
+    if (s == "Engineer" || s == "engineer")                return Role::ENGINEER;
+    if (s == "Talent" || s == "talent")                    return Role::TALENT;
+    if (s == "Observer" || s == "observer")                return Role::OBSERVER;
+    if (s == "Pending" || s == "pending")                  return Role::PENDING;
     return Role::NONE;
 }
 
 struct AuthClaims {
-    Role        role    = Role::NONE;
-    uint8_t     aux_bus = 0; /* 1..16 for Talent */
+    Role        role       = Role::NONE;
+    uint8_t     aux_bus    = 0; /* 1..16 for Talent */
+    bool        is_owner   = false;
+    bool        is_pending = false;
+    std::string username;
     std::string label;
 };
 
@@ -464,6 +471,7 @@ private:
     std::array<uint8_t, 32> rbac_secret_{};
     std::array<uint8_t, 32> ota_pubkey_{};
     std::string             wan_shared_key_;
+    chrono::auth::UserStore users_;
 
     /* Telemetry state */
     ChronoTelemetryFrame frame_{};
@@ -552,6 +560,8 @@ bool ChronoRemoted::init_shm() {
         }
         bus_->evt_write_seq.store(0ULL, std::memory_order_relaxed);
     }
+    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -623,6 +633,25 @@ AuthClaims ChronoRemoted::verify_token(std::string_view token) const {
         return empty;
     }
     c.label = payload.substr(bar2 + 1);
+    if (c.label == "root_admin") {
+        c.is_owner = true;
+        c.username = "admin";
+    } else if (c.label.rfind("u:", 0) == 0 || c.label.rfind("p:", 0) == 0) {
+        c.username = c.label.substr(2);
+        const auto *u = users_.find(c.username);
+        if (!u) return empty;
+        if (u->status == chrono::auth::UserStatus::REJECTED) return empty;
+        if (u->status == chrono::auth::UserStatus::PENDING) {
+            c.role       = Role::PENDING;
+            c.is_pending = true;
+            c.is_owner   = false;
+        } else {
+            c.role       = parse_role_str(u->role);
+            c.aux_bus    = u->aux_bus;
+            c.is_owner   = u->is_owner;
+            c.is_pending = false;
+        }
+    }
     return c;
 }
 
@@ -682,6 +711,8 @@ bool ChronoRemoted::init_rbac() {
        << "  \"wan_coord_secret\": \"" << wan_shared_key_ << "\"\n"
        << "}\n";
     write_text_file("/etc/chrono/rbac.json", js.str(), 0600);
+    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -752,6 +783,8 @@ bool ChronoRemoted::init_wireguard_and_network() {
 
     log_event(CHRONO_EVT_INFO, "WG_WAN_UP",
               "WireGuard wg0 online at " + wg_server_cidr_ + " (Cores 0-1 workqueue pinned)");
+    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -1283,8 +1316,9 @@ void ChronoRemoted::tick_60hz() {
             frame_.rf64_salvaged_count = sc;
         }
     }
-    frame_.wan_flood_rejected   = wan_flood_rejected_;
-    frame_.vault_active_exports = static_cast<uint8_t>(std::min<uint32_t>(vault_active_exports_.load(std::memory_order_relaxed), 255U));
+    frame_.wan_flood_rejected    = wan_flood_rejected_;
+    frame_.pending_role_requests = static_cast<uint16_t>(users_.pending_count());
+    frame_.vault_active_exports  = static_cast<uint8_t>(std::min<uint32_t>(vault_active_exports_.load(std::memory_order_relaxed), 255U));
     frame_.vault_throttle_mib_s = vault_throttle_mib_s_;
 
     /* 4. Refresh sysfs / network / ECC / NVMe metrics every 15 ticks (4 Hz) */
@@ -1385,7 +1419,7 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
                   "\"nat_state\":%u,\"coord_ep\":\"%s\","
                   "\"net_tx_pending\":%u,\"net_tx_seconds_left\":%u,\"net_tx_id\":\"%s\",\"net_rollbacks\":%u,"
                   "\"netem_active\":%u,\"netem_loss_x10\":%u,\"netem_delay_ms\":%u,\"netem_sec_left\":%u,"
-                  "\"vault_exports\":%u,\"vault_mib_s\":%u,\"daemon_respawns\":%u,\"rf64_salvaged\":%u,\"wan_flood_rejected\":%u,"
+                  "\"vault_exports\":%u,\"vault_mib_s\":%u,\"daemon_respawns\":%u,\"pending_requests\":%u,\"rf64_salvaged\":%u,\"wan_flood_rejected\":%u,"
                   "\"pfl_ch\":%u,\"lufs_i_x10\":%d,\"tp_dbtp_x10\":%d,",
                   t.boot_ok, t.is_trial_boot, t.on_air_locked, t.uptime_sec,
                   t.online_cores, t.package_temp_mc, t.nvme_temp_mc,
@@ -1402,7 +1436,7 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
                   t.coord_nat_state, t.coord_discovered_ep,
                   t.net_tx_pending, t.net_tx_seconds_left, t.net_tx_id, t.net_rollback_count,
                   t.netem_active, t.netem_loss_pct_x10, t.netem_delay_ms, t.netem_sec_left,
-                  t.vault_active_exports, t.vault_throttle_mib_s, t.daemon_respawns, t.rf64_salvaged_count, t.wan_flood_rejected,
+                  t.vault_active_exports, t.vault_throttle_mib_s, t.daemon_respawns, t.pending_role_requests, t.rf64_salvaged_count, t.wan_flood_rejected,
                   t.pfl_target_ch, t.lufs_i_x10, t.true_peak_dbtp_x10);
     out += num;
 
@@ -1754,6 +1788,8 @@ bool ChronoRemoted::init_listeners() {
         ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wan_fd_, &ev);
     }
 
+    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -2165,6 +2201,125 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
+    /* Public Auth Endpoints: Login (PBKDF2-HMAC-SHA256), Role Request, and Pending Status Poll */
+    if (c.method == "POST" && c.path == "/api/v1/auth/login") {
+        std::string uname, pwd;
+        if (!json_get_string(body, "username", uname) || !json_get_string(body, "password", pwd)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_CREDENTIALS\"}", false);
+            return;
+        }
+        auto *u = users_.find(uname);
+        if (!u || !chrono::auth::UserStore::verify_password(*u, pwd)) {
+            uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
+            if (++fails > 20U) {
+                wan_flood_rejected_++;
+                queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"AUTH_RATE_LIMITED\"}", false);
+                return;
+            }
+            queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"INVALID_CREDENTIALS\"}", false);
+            return;
+        }
+        if (u->status == chrono::auth::UserStatus::REJECTED) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ACCOUNT_REJECTED\"}", false);
+            return;
+        }
+        bool is_pend = (u->status == chrono::auth::UserStatus::PENDING);
+        Role r = is_pend ? Role::PENDING : parse_role_str(u->role);
+        std::string tok = mint_token(r, u->aux_bus, (is_pend ? "p:" : "u:") + u->username);
+        bool suggest_chg = (!is_pend && u->using_default_creds && !u->prompt_dismissed);
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"token\":\"" << tok << "\",\"username\":\"" << json_escape(u->username)
+           << "\",\"role\":\"" << (is_pend ? "Pending" : u->role)
+           << "\",\"is_owner\":" << (u->is_owner ? "true" : "false")
+           << ",\"aux_bus\":" << static_cast<unsigned>(u->aux_bus)
+           << ",\"status\":\"" << (is_pend ? "PENDING" : "ACTIVE")
+           << "\",\"suggest_credential_change\":" << (suggest_chg ? "true" : "false") << "}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/auth/request-role") {
+        uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
+        if (fails > 20U) {
+            wan_flood_rejected_++;
+            queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"RATE_LIMITED\"}", false);
+            return;
+        }
+        if (users_.pending_count() >= chrono::auth::UserStore::kMaxPendingRequests) {
+            queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"PENDING_QUEUE_FULL\"}", false);
+            return;
+        }
+        std::string uname, pwd, rrole, note;
+        int64_t aux_b = 1;
+        if (!json_get_string(body, "username", uname) || !json_get_string(body, "password", pwd) ||
+            !json_get_string(body, "requested_role", rrole) || pwd.size() < 4 ||
+            !chrono::auth::UserStore::valid_username(uname) ||
+            (rrole != "Admin" && rrole != "Engineer" && rrole != "Talent" && rrole != "Observer")) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_REQUEST_PARAMS\"}", false);
+            return;
+        }
+        json_get_int(body, "aux_bus", aux_b);
+        json_get_string(body, "note", note);
+        if (users_.find(uname) != nullptr) {
+            queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"USERNAME_EXISTS\"}", false);
+            return;
+        }
+        chrono::auth::UserRecord rec{};
+        rec.username       = uname;
+        rec.role           = rrole;
+        rec.is_owner       = false;
+        rec.aux_bus        = (rrole == "Talent") ? static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 1, 16)) : 0;
+        rec.status         = chrono::auth::UserStatus::PENDING;
+        rec.requested_role = rrole;
+        rec.requested_aux  = rec.aux_bus;
+        rec.note           = note.substr(0, 64);
+        rec.created_unix   = static_cast<uint64_t>(std::time(nullptr));
+        chrono::auth::UserStore::set_password_hash(rec, pwd);
+        users_.add_user(rec);
+        std::string ptok = mint_token(Role::PENDING, rec.aux_bus, "p:" + rec.username);
+        log_event(CHRONO_EVT_INFO, "ROLE_REQUEST", "New pending role request: " + uname + " -> " + rrole);
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"status\":\"PENDING\",\"username\":\"" << json_escape(uname)
+           << "\",\"requested_role\":\"" << rrole << "\",\"token\":\"" << ptok << "\"}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "GET" && c.path == "/api/v1/auth/status") {
+        if (c.claims.role == Role::NONE) {
+            queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"AUTH_REQUIRED\"}", false);
+            return;
+        }
+        const auto *u = users_.find(c.claims.username);
+        if (!u) {
+            /* Legacy service token */
+            std::ostringstream ok;
+            ok << "{\"ok\":true,\"status\":\"ACTIVE\",\"role\":\"" << role_to_str(c.claims.role)
+               << "\",\"is_owner\":" << (c.claims.is_owner ? "true" : "false")
+               << ",\"aux_bus\":" << static_cast<unsigned>(c.claims.aux_bus) << "}";
+            queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+            return;
+        }
+        if (u->status == chrono::auth::UserStatus::PENDING) {
+            queue_http_response(c, 200, "OK", "application/json",
+                                "{\"ok\":true,\"status\":\"PENDING\",\"username\":\"" + json_escape(u->username) +
+                                "\",\"requested_role\":\"" + json_escape(u->requested_role) + "\"}", keep_alive);
+            return;
+        }
+        Role r = parse_role_str(u->role);
+        std::string fresh_tok = mint_token(r, u->aux_bus, "u:" + u->username);
+        bool suggest_chg = (u->using_default_creds && !u->prompt_dismissed);
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"status\":\"ACTIVE\",\"token\":\"" << fresh_tok
+           << "\",\"username\":\"" << json_escape(u->username)
+           << "\",\"role\":\"" << u->role
+           << "\",\"is_owner\":" << (u->is_owner ? "true" : "false")
+           << ",\"aux_bus\":" << static_cast<unsigned>(u->aux_bus)
+           << ",\"suggest_credential_change\":" << (suggest_chg ? "true" : "false") << "}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
     // All other /api/v1/... endpoints require valid cryptographic RBAC Bearer token
     if (c.claims.role == Role::NONE) {
         uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
@@ -2178,6 +2333,112 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         queue_http_response(c, 401, "Unauthorized", "application/json",
                             "{\"error\":\"AUTH_REQUIRED\",\"message\":\"Valid RBAC Bearer token required\"}",
                             false);
+        return;
+    }
+
+    /* Pending accounts have ZERO control/telemetry access until approved by Admin! */
+    if (c.claims.role == Role::PENDING || c.claims.is_pending) {
+        queue_http_response(c, 403, "Forbidden", "application/json",
+                            "{\"error\":\"ACCOUNT_PENDING_APPROVAL\"}", keep_alive);
+        return;
+    }
+
+    /* Authenticated Self-Service Auth Endpoints (any active user) */
+    if (c.method == "POST" && c.path == "/api/v1/auth/dismiss-prompt") {
+        if (auto *u = users_.find(c.claims.username)) {
+            u->prompt_dismissed = true;
+            users_.save_atomic();
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"prompt_dismissed\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/auth/change-credentials") {
+        auto *u = users_.find(c.claims.username);
+        if (!u) {
+            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
+            return;
+        }
+        std::string new_u, new_p;
+        json_get_string(body, "new_username", new_u);
+        json_get_string(body, "new_password", new_p);
+        if (!new_u.empty() && new_u != u->username) {
+            if (!chrono::auth::UserStore::valid_username(new_u) || users_.find(new_u) != nullptr) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_OR_TAKEN_USERNAME\"}", keep_alive);
+                return;
+            }
+            u->username = new_u;
+        }
+        if (!new_p.empty()) {
+            if (new_p.size() < 4) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"PASSWORD_TOO_SHORT\"}", keep_alive);
+                return;
+            }
+            chrono::auth::UserStore::set_password_hash(*u, new_p);
+        }
+        u->using_default_creds = false;
+        u->prompt_dismissed    = true;
+        users_.save_atomic();
+        std::string fresh_tok = mint_token(parse_role_str(u->role), u->aux_bus, "u:" + u->username);
+        log_event(CHRONO_EVT_SECURITY, "AUTH_CREDS_CHANGED", "User updated credentials: " + u->username);
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"username\":\"" + json_escape(u->username) +
+                            "\",\"token\":\"" + fresh_tok + "\",\"using_default_creds\":false}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/auth/request-upgrade") {
+        auto *u = users_.find(c.claims.username);
+        std::string rrole, note;
+        int64_t aux_b = 0;
+        if (!u || !json_get_string(body, "requested_role", rrole) ||
+            (rrole != "Admin" && rrole != "Engineer" && rrole != "Talent" && rrole != "Observer")) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_UPGRADE_REQ\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "aux_bus", aux_b);
+        json_get_string(body, "note", note);
+        u->requested_role = rrole;
+        u->requested_aux  = static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 0, 16));
+        if (!note.empty()) u->note = note.substr(0, 64);
+        users_.save_atomic();
+        log_event(CHRONO_EVT_INFO, "ROLE_UPGRADE_REQ", u->username + " requested upgrade -> " + rrole);
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    /* Audio Hot-Plug Devices Read Endpoint (all active roles) */
+    if (c.method == "GET" && c.path == "/api/v1/audio/devices") {
+        ChronoAudioState aud{};
+        bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":" << (ok ? "true" : "false")
+           << ",\"hotplug_policy\":" << static_cast<unsigned>(aud.hotplug_policy)
+           << ",\"active_hw_devices\":" << static_cast<unsigned>(aud.active_hw_devices)
+           << ",\"rawmidi_ready\":" << static_cast<unsigned>(aud.rawmidi_ready)
+           << ",\"usb_irq_pinned\":" << static_cast<unsigned>(aud.usb_irq_pinned)
+           << ",\"devices\":[";
+        for (int i = 0; i < CHRONO_MAX_HW_AUDIO_DEVS; ++i) {
+            const auto &d = aud.hw_devs[i];
+            if (i > 0) js << ",";
+            js << "{\"slot\":" << i
+               << ",\"present\":" << static_cast<unsigned>(d.present)
+               << ",\"state\":" << static_cast<unsigned>(d.state)
+               << ",\"is_master\":" << static_cast<unsigned>(d.is_master)
+               << ",\"is_usb\":" << static_cast<unsigned>(d.is_usb)
+               << ",\"is_virtual\":" << static_cast<unsigned>(d.is_virtual)
+               << ",\"known\":" << static_cast<unsigned>(d.known_in_show)
+               << ",\"in_ch\":" << static_cast<unsigned>(d.in_channels)
+               << ",\"out_ch\":" << static_cast<unsigned>(d.out_channels)
+               << ",\"start_ch\":" << d.start_matrix_ch
+               << ",\"asrc_ppm_x10\":" << d.asrc_ppm_x10
+               << ",\"peak_x10\":" << d.peak_dbfs_x10
+               << ",\"fade_permille\":" << d.fade_permille
+               << ",\"asrc_slips\":" << d.asrc_slips
+               << ",\"xruns\":" << d.xruns
+               << ",\"hw_uid\":\"" << json_escape(d.hw_uid)
+               << "\",\"name\":\"" << json_escape(d.name) << "\"}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
 
@@ -2893,12 +3154,254 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
+    /* Phase-6A Audio Hot-Plug Policy & Device Approval (Engineer + Admin) */
+    if (c.method == "POST" && c.path == "/api/v1/audio/devices/policy") {
+        int64_t pol = 0;
+        if (!json_get_int(body, "policy", pol) || pol < 0 || pol > 2) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_POLICY\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_HOTPLUG_POLICY;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(pol);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"policy\":" + std::to_string(pol) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/devices/approve") {
+        int64_t slot = 1, sch = 0xFFFF;
+        if (!json_get_int(body, "slot", slot) || slot < 1 || slot >= CHRONO_MAX_HW_AUDIO_DEVS) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_SLOT\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "start_ch", sch);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_APPROVE_AUDIO_DEV;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(slot);
+            cmd.param_u32[1] = static_cast<uint32_t>(sch & 0xFFFF);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"approved_slot\":" + std::to_string(slot) + "}", keep_alive);
+        return;
+    }
+
     /* All remaining System, Network, WireGuard, RBAC & OTA endpoints require Admin */
     if (c.claims.role != Role::ADMIN) {
         log_event(CHRONO_EVT_SECURITY, "RBAC_DENIED",
                   std::string("Role ") + role_to_str(c.claims.role) + " denied on Admin endpoint " + c.path);
         queue_http_response(c, 403, "Forbidden", "application/json",
                             "{\"error\":\"ADMIN_REQUIRED\"}", keep_alive);
+        return;
+    }
+
+    /* Admin / OwnerAdmin User Account & Role Request Management */
+    if (c.method == "GET" && c.path == "/api/v1/users/list") {
+        std::ostringstream js;
+        js << "{\"ok\":true,\"caller_is_owner\":" << (c.claims.is_owner ? "true" : "false")
+           << ",\"pending_count\":" << users_.pending_count() << ",\"users\":[";
+        const auto &all = users_.all();
+        for (size_t i = 0; i < all.size(); ++i) {
+            const auto &u = all[i];
+            if (i > 0) js << ",";
+            js << "{\"username\":\"" << json_escape(u.username)
+               << "\",\"role\":\"" << json_escape(u.role)
+               << "\",\"is_owner\":" << (u.is_owner ? "true" : "false")
+               << ",\"aux_bus\":" << static_cast<unsigned>(u.aux_bus)
+               << ",\"status\":\"" << (u.status == chrono::auth::UserStatus::ACTIVE ? "ACTIVE" :
+                                       (u.status == chrono::auth::UserStatus::PENDING ? "PENDING" : "REJECTED"))
+               << "\",\"requested_role\":\"" << json_escape(u.requested_role)
+               << "\",\"requested_aux\":" << static_cast<unsigned>(u.requested_aux)
+               << "\",\"note\":\"" << json_escape(u.note)
+               << "\",\"using_default_creds\":" << (u.using_default_creds ? "true" : "false") << "}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/users/create") {
+        std::string uname, pwd, role, note;
+        int64_t aux_b = 0;
+        if (!json_get_string(body, "username", uname) || !json_get_string(body, "password", pwd) ||
+            !json_get_string(body, "role", role) || pwd.size() < 4 ||
+            !chrono::auth::UserStore::valid_username(uname) ||
+            (role != "Admin" && role != "Engineer" && role != "Talent" && role != "Observer")) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_USER_PARAMS\"}", keep_alive);
+            return;
+        }
+        if (role == "Admin" && !c.claims.is_owner) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}", keep_alive);
+            return;
+        }
+        if (users_.find(uname) != nullptr) {
+            queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"USERNAME_EXISTS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "aux_bus", aux_b);
+        json_get_string(body, "note", note);
+        chrono::auth::UserRecord rec{};
+        rec.username     = uname;
+        rec.role         = role;
+        rec.is_owner     = false;
+        rec.aux_bus      = (role == "Talent") ? static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 1, 16)) : 0;
+        rec.status       = chrono::auth::UserStatus::ACTIVE;
+        rec.note         = note.substr(0, 64);
+        rec.created_unix = static_cast<uint64_t>(std::time(nullptr));
+        chrono::auth::UserStore::set_password_hash(rec, pwd);
+        users_.add_user(rec);
+        log_event(CHRONO_EVT_INFO, "USER_CREATED", "Created user " + uname + " role=" + role);
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"username\":\"" + json_escape(uname) + "\"}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/users/approve") {
+        std::string uname, ov_role;
+        int64_t ov_aux = -1;
+        if (!json_get_string(body, "username", uname)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
+            return;
+        }
+        auto *u = users_.find(uname);
+        if (!u) {
+            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
+            return;
+        }
+        json_get_string(body, "role", ov_role);
+        json_get_int(body, "aux_bus", ov_aux);
+        std::string target_role = !ov_role.empty() ? ov_role : (!u->requested_role.empty() ? u->requested_role : u->role);
+        if (target_role == "Admin" && !c.claims.is_owner) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}", keep_alive);
+            return;
+        }
+        u->role           = target_role;
+        u->aux_bus        = (target_role == "Talent")
+                                ? static_cast<uint8_t>(std::clamp<int64_t>(ov_aux > 0 ? ov_aux : (u->requested_aux ? u->requested_aux : 1), 1, 16))
+                                : 0;
+        u->status         = chrono::auth::UserStatus::ACTIVE;
+        u->requested_role.clear();
+        u->requested_aux  = 0;
+        users_.save_atomic();
+        log_event(CHRONO_EVT_INFO, "USER_APPROVED", "Approved " + uname + " as " + u->role);
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"username\":\"" + json_escape(uname) + "\",\"role\":\"" + u->role + "\"}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/users/reject") {
+        std::string uname;
+        if (!json_get_string(body, "username", uname)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
+            return;
+        }
+        auto *u = users_.find(uname);
+        if (!u || u->is_owner) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"CANNOT_REJECT_OWNER\"}", keep_alive);
+            return;
+        }
+        if (u->status == chrono::auth::UserStatus::PENDING) {
+            u->status = chrono::auth::UserStatus::REJECTED;
+        }
+        u->requested_role.clear();
+        users_.save_atomic();
+        log_event(CHRONO_EVT_INFO, "USER_REJECTED", "Rejected request for " + uname);
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/users/update") {
+        std::string uname, nrole, npwd;
+        int64_t naux = -1;
+        if (!json_get_string(body, "username", uname)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
+            return;
+        }
+        auto *u = users_.find(uname);
+        if (!u) {
+            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
+            return;
+        }
+        /* Hard OwnerAdmin Protection Invariant */
+        if (u->is_owner && !c.claims.is_owner) {
+            log_event(CHRONO_EVT_SECURITY, "OWNER_PROTECTED", "Secondary Admin blocked from modifying OwnerAdmin");
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_PROTECTED\"}", keep_alive);
+            return;
+        }
+        if (json_get_string(body, "role", nrole) && !nrole.empty()) {
+            if (u->is_owner && nrole != "OwnerAdmin") {
+                queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"CANNOT_DEMOTE_OWNER\"}", keep_alive);
+                return;
+            }
+            if (nrole == "Admin" && !c.claims.is_owner) {
+                queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}", keep_alive);
+                return;
+            }
+            u->role = nrole;
+        }
+        if (json_get_int(body, "aux_bus", naux) && naux >= 0 && naux <= 16) {
+            u->aux_bus = static_cast<uint8_t>(naux);
+        }
+        if (json_get_string(body, "new_password", npwd) && npwd.size() >= 4) {
+            chrono::auth::UserStore::set_password_hash(*u, npwd);
+            u->using_default_creds = false;
+        }
+        users_.save_atomic();
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/users/delete") {
+        std::string uname;
+        if (!json_get_string(body, "username", uname)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
+            return;
+        }
+        auto *u = users_.find(uname);
+        if (!u) {
+            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
+            return;
+        }
+        if (u->is_owner) {
+            log_event(CHRONO_EVT_SECURITY, "OWNER_PROTECTED", "Blocked attempt to delete OwnerAdmin account!");
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_CANNOT_BE_DELETED\"}", keep_alive);
+            return;
+        }
+        users_.remove_user(uname);
+        log_event(CHRONO_EVT_WARN, "USER_DELETED", "Deleted user account: " + uname);
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    /* Admin DevTools: Virtual Hot-Plug UAC2 Device Simulator (blocked with HTTP 423 when ON AIR = 1!) */
+    if (c.method == "POST" && c.path == "/api/v1/devtools/sim_hotplug") {
+        if (frame_.on_air_locked) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        int64_t plug = 1, ch = 16, seed = 1, ppm_x10 = 1000;
+        json_get_int(body, "plug", plug);
+        json_get_int(body, "channels", ch);
+        json_get_int(body, "seed", seed);
+        json_get_int(body, "ppm_x10", ppm_x10);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SIM_HOTPLUG_DEV;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(plug ? 1 : 0);
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(ch, 2, 32));
+            cmd.param_u32[2] = static_cast<uint32_t>(seed & 0xFF);
+            cmd.param_i32[0] = static_cast<int32_t>(std::clamp<int64_t>(ppm_x10, -10000, 10000));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
         return;
     }
 
@@ -3392,6 +3895,8 @@ bool ChronoRemoted::init() {
     log_event(CHRONO_EVT_INFO, "REMOTED_READY",
               std::string("chrono_remoted v") + CHRONO_OS_VERSION_STR +
               " listening on :8080 (Cores 0-1 pinned, Ed25519 + SHA-256 self-test PASS)");
+    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -3598,6 +4103,8 @@ bool ChronoRemoted::start_vault_throttled_download(ClientConn &c) {
         ::close(sock_fd);
         cnt_ptr->fetch_sub(1U, std::memory_order_relaxed);
     }).detach();
+    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 

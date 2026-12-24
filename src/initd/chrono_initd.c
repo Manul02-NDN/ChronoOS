@@ -225,22 +225,32 @@ static void tune_rt_hardware_and_irqs(void) {
         closedir(msi_dir);
     }
 
-    /* Also scan /proc/interrupts for eth0 line in case of legacy/single MSI */
+    /* Also scan /proc/interrupts for eth0 (Cores 0-1) AND USB host controllers xhci_hcd/ehci_hcd (Cores 2-3 for UAC2/RawMIDI!) */
+    int usb_pinned = 0;
     FILE *irqs = fopen("/proc/interrupts", "r");
     if (irqs) {
         char ln[512];
         while (fgets(ln, sizeof(ln), irqs)) {
+            int irq_num = -1;
+            if (sscanf(ln, " %d:", &irq_num) != 1 || irq_num < 0) continue;
             if (strstr(ln, "eth0") || strstr(ln, "r8169")) {
-                int irq_num = -1;
-                if (sscanf(ln, " %d:", &irq_num) == 1 && irq_num >= 0) {
-                    char irq_path[128];
-                    snprintf(irq_path, sizeof(irq_path), "/proc/irq/%d/smp_affinity_list", irq_num);
-                    write_str_file(irq_path, "0-1\n");
-                    log_msg("Confirmed eth0 IRQ %d affinity -> Cores 0-1", irq_num);
+                char irq_path[128];
+                snprintf(irq_path, sizeof(irq_path), "/proc/irq/%d/smp_affinity_list", irq_num);
+                write_str_file(irq_path, "0-1\n");
+                log_msg("Confirmed eth0 IRQ %d affinity -> Cores 0-1", irq_num);
+            } else if (strstr(ln, "xhci_hcd") || strstr(ln, "ehci_hcd") || strstr(ln, "ehci_pci") || strstr(ln, "usb")) {
+                char irq_path[128];
+                snprintf(irq_path, sizeof(irq_path), "/proc/irq/%d/smp_affinity_list", irq_num);
+                if (write_str_file(irq_path, "2-3\n") == 0) {
+                    usb_pinned++;
+                    log_msg("Pinned USB/RawMIDI controller IRQ %d -> Cores 2-3", irq_num);
                 }
             }
         }
         fclose(irqs);
+    }
+    if (usb_pinned > 0) {
+        write_str_file("/run/chrono_usb_irq_pinned", "1\n");
     }
 
     /* 4. Disable Energy-Efficient Ethernet (EEE) on eth0 */
@@ -562,7 +572,7 @@ int main(int argc, char **argv) {
             commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
             char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nVERSION=1.0.0-certified\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     "STATE=HEALTHY\nVERSION=1.1.0-access-hotplug\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
                      slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;
