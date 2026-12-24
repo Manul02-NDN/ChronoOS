@@ -34,9 +34,10 @@ int main(int argc, char **argv) {
 
     chrono::tandem::ChronoTandemClient cli;
     chrono::tandem::TandemReport rep{};
-    if (mode == "iem")        rep = cli.run_iem_session(cfg);
-    else if (mode == "smpte") rep = cli.run_smpte_session(cfg);
-    else                      rep = cli.run_tandem_session(cfg);
+    if (mode == "iem")           rep = cli.run_iem_session(cfg);
+    else if (mode == "smpte")    rep = cli.run_smpte_session(cfg);
+    else if (mode == "linkwait") rep = cli.run_linkwait_session(cfg);
+    else                         rep = cli.run_tandem_session(cfg);
 
     std::printf(
         "{\"ok\":%s,\"mode\":\"%s\",\"rx_packets_a\":%llu,\"rx_packets_b\":%llu,"
@@ -46,7 +47,9 @@ int main(int argc, char **argv) {
         "\"comp_rms_min_db\":%.3f,\"comp_rms_max_db\":%.3f,\"comp_delta_db\":%.4f,"
         "\"last_preamp_db\":%.2f,\"last_comp_db\":%.2f,"
         "\"iem_rx_packets\":%llu,\"iem_sim_dropped\":%llu,\"iem_twintail_recovered\":%llu,"
-        "\"iem_unrecovered_gaps\":%llu,\"iem_decoded_samples\":%llu}\n",
+        "\"iem_unrecovered_gaps\":%llu,\"iem_decoded_samples\":%llu,"
+        "\"link_lost_seen\":%s,\"link_relocked\":%s,\"link_downtime_sec\":%.2f,"
+        "\"post_relock_frames\":%llu,\"post_relock_max_err\":%d}\n",
         rep.ok ? "true" : "false", mode.c_str(),
         static_cast<unsigned long long>(rep.rx_packets_a),
         static_cast<unsigned long long>(rep.rx_packets_b),
@@ -65,6 +68,11 @@ int main(int argc, char **argv) {
         static_cast<unsigned long long>(rep.iem_sim_dropped),
         static_cast<unsigned long long>(rep.iem_twintail_recovered),
         static_cast<unsigned long long>(rep.iem_unrecovered_gaps),
-        static_cast<unsigned long long>(rep.iem_decoded_samples));
+        static_cast<unsigned long long>(rep.iem_decoded_samples),
+        rep.link_lost_seen ? "true" : "false",
+        rep.link_relocked ? "true" : "false",
+        rep.link_downtime_sec,
+        static_cast<unsigned long long>(rep.post_relock_frames),
+        rep.post_relock_max_err);
     return rep.ok ? 0 : 1;
 }

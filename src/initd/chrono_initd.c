@@ -562,7 +562,7 @@ int main(int argc, char **argv) {
             commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
             char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nVERSION=0.4.0-tandem-hub\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     "STATE=HEALTHY\nVERSION=1.0.0-certified\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
                      slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;
@@ -581,24 +581,37 @@ int main(int argc, char **argv) {
         log_msg("[HEALTH_GATE_FAIL] Network/SSH/chrono_remoted did not pass within 20s! Withholding watchdog keepalive for hardware rollback!");
     }
 
-    /* 9. Steady-State PID 1 Supervisor & 5-Second Watchdog Keepalive Loop */
+    /* 9. Steady-State PID 1 Supervisor (50ms fast self-healing < 250ms) & 5-Second Watchdog Keepalive Loop */
     time_t last_wd_feed = 0;
+    unsigned long daemon_respawns = 0;
+    write_str_file("/run/chrono_respawns", "0\n");
     while (!g_shutdown_action) {
         int st = 0;
         pid_t dead;
         while ((dead = waitpid(-1, &st, WNOHANG)) > 0) {
+            int respawned = 0;
             if (dead == sshd_pid && !g_shutdown_action) {
                 log_msg("[SUPERVISOR] sshd exited; respawning...");
                 sshd_pid = spawn_daemon("/var/log/sshd.log", sshd_argv);
+                respawned = 1;
             } else if (dead == beacon_pid && !g_shutdown_action) {
                 log_msg("[SUPERVISOR] chrono_beacon exited; respawning...");
                 beacon_pid = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
+                respawned = 1;
             } else if (dead == remoted_pid && !g_shutdown_action) {
-                log_msg("[SUPERVISOR] chrono_remoted exited; respawning...");
+                log_msg("[SUPERVISOR] chrono_remoted exited; respawning (<250ms)...");
                 remoted_pid = spawn_daemon("/var/log/chrono_remoted.log", remoted_argv);
+                respawned = 1;
             } else if (dead == audiod_pid && !g_shutdown_action) {
-                log_msg("[SUPERVISOR] chrono_audiod exited; respawning...");
+                log_msg("[SUPERVISOR] chrono_audiod exited; respawning (<250ms)...");
                 audiod_pid = spawn_daemon_with_mask("/var/log/chrono_audiod.log", audiod_argv, 1);
+                respawned = 1;
+            }
+            if (respawned) {
+                daemon_respawns++;
+                char rbuf[32];
+                snprintf(rbuf, sizeof(rbuf), "%lu\n", daemon_respawns);
+                write_str_file("/run/chrono_respawns", rbuf);
             }
         }
 
@@ -609,7 +622,7 @@ int main(int argc, char **argv) {
             last_wd_feed = now;
         }
 
-        struct timespec sleep_ts = {1, 0};
+        struct timespec sleep_ts = {0, 50000000L}; /* 50 ms polling -> < 100 ms self-healing respawn */
         nanosleep(&sleep_ts, NULL);
     }
 

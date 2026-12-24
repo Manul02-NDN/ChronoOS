@@ -71,7 +71,7 @@
 #include <vector>
 
 #ifndef CHRONO_OS_VERSION_STR
-#define CHRONO_OS_VERSION_STR "0.4.0-tandem-hub"
+#define CHRONO_OS_VERSION_STR "1.0.0-certified"
 #endif
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */
@@ -394,6 +394,9 @@ struct ClientConn {
     chrono::crypto::Sha256 stream_sha;
     bool                  close_after_tx = false;
     bool                  activate_ota   = false;
+    uint64_t              connected_ns   = 0;
+    uint64_t              last_rx_ns     = 0;
+    uint32_t              peer_ip        = 0;
 };
 
 /* ============================ Main Daemon State ============================ */
@@ -500,8 +503,17 @@ private:
     std::atomic<uint32_t> vault_active_exports_{0};
     uint32_t              vault_throttle_mib_s_ = 25;
 
+    /* WAN Flood / Slowloris / Auth Brute-Force Hardening (CPU 0-1) */
+    static constexpr size_t   kMaxTotalConns      = 128;
+    static constexpr size_t   kReservedAuthSlots  = 16;
+    static constexpr uint64_t kHeaderTimeoutNs    = 3000000000ULL; /* 3.0 s Slowloris guard */
+    std::unordered_map<uint32_t, uint32_t> auth_fail_by_ip_;
+    uint64_t                  auth_fail_window_ns_ = 0;
+    uint32_t                  wan_flood_rejected_  = 0;
+
     void clear_netem_qdisc(std::string_view reason);
     void check_netem_expiry();
+    void reap_slowloris_connections();
     bool start_vault_throttled_download(ClientConn &c);
 
     std::unordered_map<int, ClientConn> conns_;
@@ -1252,9 +1264,26 @@ void ChronoRemoted::tick_60hz() {
         }
     }
 
-    /* 3. Check 60-Second Dead-Man's Network Rollback timer & HiL NetEm auto-expiry */
+    /* 3. Check 60-Second Dead-Man's Network Rollback timer, HiL NetEm expiry & Slowloris reaper */
     check_deadman_network_rollback();
     check_netem_expiry();
+    if ((tick_counter_ % 15ULL) == 0ULL) {
+        reap_slowloris_connections();
+        std::string rsp = read_text_file("/run/chrono_respawns", 32);
+        if (!rsp.empty()) frame_.daemon_respawns = static_cast<uint16_t>(std::strtoul(rsp.c_str(), nullptr, 10));
+        if (bus_) {
+            uint64_t hi = bus_->evt_write_seq.load(std::memory_order_acquire);
+            uint64_t lo = (hi > 64ULL) ? (hi - 64ULL) : 1ULL;
+            uint32_t sc = 0;
+            for (uint64_t s = hi; s >= lo && hi > 0; --s) {
+                const ChronoEventEntry &e = bus_->evt_ring[(s - 1ULL) & (CHRONO_EVT_RING_CAPACITY - 1U)];
+                if (e.seq.load(std::memory_order_acquire) == s && std::strcmp(e.tag, "RF64_CRASH_SALVAGED") == 0) sc++;
+                if (s == lo) break;
+            }
+            frame_.rf64_salvaged_count = sc;
+        }
+    }
+    frame_.wan_flood_rejected   = wan_flood_rejected_;
     frame_.vault_active_exports = static_cast<uint8_t>(std::min<uint32_t>(vault_active_exports_.load(std::memory_order_relaxed), 255U));
     frame_.vault_throttle_mib_s = vault_throttle_mib_s_;
 
@@ -1356,7 +1385,7 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
                   "\"nat_state\":%u,\"coord_ep\":\"%s\","
                   "\"net_tx_pending\":%u,\"net_tx_seconds_left\":%u,\"net_tx_id\":\"%s\",\"net_rollbacks\":%u,"
                   "\"netem_active\":%u,\"netem_loss_x10\":%u,\"netem_delay_ms\":%u,\"netem_sec_left\":%u,"
-                  "\"vault_exports\":%u,\"vault_mib_s\":%u,"
+                  "\"vault_exports\":%u,\"vault_mib_s\":%u,\"daemon_respawns\":%u,\"rf64_salvaged\":%u,\"wan_flood_rejected\":%u,"
                   "\"pfl_ch\":%u,\"lufs_i_x10\":%d,\"tp_dbtp_x10\":%d,",
                   t.boot_ok, t.is_trial_boot, t.on_air_locked, t.uptime_sec,
                   t.online_cores, t.package_temp_mc, t.nvme_temp_mc,
@@ -1373,7 +1402,7 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
                   t.coord_nat_state, t.coord_discovered_ep,
                   t.net_tx_pending, t.net_tx_seconds_left, t.net_tx_id, t.net_rollback_count,
                   t.netem_active, t.netem_loss_pct_x10, t.netem_delay_ms, t.netem_sec_left,
-                  t.vault_active_exports, t.vault_throttle_mib_s,
+                  t.vault_active_exports, t.vault_throttle_mib_s, t.daemon_respawns, t.rf64_salvaged_count, t.wan_flood_rejected,
                   t.pfl_target_ch, t.lufs_i_x10, t.true_peak_dbtp_x10);
     out += num;
 
@@ -1761,18 +1790,63 @@ void ChronoRemoted::accept_clients() {
             if (errno == EINTR) continue;
             break;
         }
+        /* Hard Connection Quota (max 128) with 16 reserved slots for Admin/Engineer sessions */
+        if (conns_.size() >= (kMaxTotalConns - kReservedAuthSlots)) {
+            int evict_fd = -1;
+            uint64_t oldest_ns = UINT64_MAX;
+            for (const auto &kv : conns_) {
+                if (kv.second.claims.role == Role::NONE &&
+                    kv.second.mode == ConnMode::HTTP_HEADERS &&
+                    kv.second.connected_ns < oldest_ns) {
+                    oldest_ns = kv.second.connected_ns;
+                    evict_fd  = kv.first;
+                }
+            }
+            if (evict_fd >= 0) {
+                close_client(evict_fd);
+                wan_flood_rejected_++;
+            } else if (conns_.size() >= kMaxTotalConns) {
+                wan_flood_rejected_++;
+                ::close(cfd);
+                continue;
+            }
+        }
         set_nonblock(cfd);
         int nodelay = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
+        uint64_t now = mono_ns();
         ClientConn c{};
-        c.fd = cfd;
+        c.fd           = cfd;
+        c.connected_ns = now;
+        c.last_rx_ns   = now;
+        c.peer_ip      = cli.sin_addr.s_addr;
         conns_.emplace(cfd, std::move(c));
 
         struct epoll_event ev{};
         ev.events  = EPOLLIN;
         ev.data.fd = cfd;
         ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, cfd, &ev);
+    }
+}
+
+void ChronoRemoted::reap_slowloris_connections() {
+    uint64_t now = mono_ns();
+    if (now - auth_fail_window_ns_ >= 10000000000ULL) {
+        auth_fail_by_ip_.clear();
+        auth_fail_window_ns_ = now;
+    }
+    std::vector<int> stale;
+    for (const auto &kv : conns_) {
+        const ClientConn &c = kv.second;
+        if ((c.mode == ConnMode::HTTP_HEADERS || c.mode == ConnMode::HTTP_SMALL_BODY) &&
+            (now - c.last_rx_ns) >= kHeaderTimeoutNs) {
+            stale.push_back(kv.first);
+        }
+    }
+    for (int fd : stale) {
+        close_client(fd);
+        wan_flood_rejected_++;
     }
 }
 
@@ -2005,9 +2079,10 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         return;
     }
 
-    /* 3. Small HTTP JSON / GET API requests */
-    if (c.content_length > 1048576) {
-        queue_http_response(c, 413, "Payload Too Large", "application/json", "{\"error\":\"PAYLOAD_TOO_LARGE\"}");
+    /* 3. Small HTTP JSON / GET API requests (strict 64 KiB cap against WAN body flood) */
+    if (c.content_length > 65536) {
+        wan_flood_rejected_++;
+        queue_http_response(c, 413, "Payload Too Large", "application/json", "{\"error\":\"PAYLOAD_TOO_LARGE\"}", false);
         return;
     }
     c.mode = ConnMode::HTTP_SMALL_BODY;
@@ -2092,9 +2167,17 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
 
     // All other /api/v1/... endpoints require valid cryptographic RBAC Bearer token
     if (c.claims.role == Role::NONE) {
+        uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
+        fails++;
+        if (fails > 20U) {
+            wan_flood_rejected_++;
+            queue_http_response(c, 429, "Too Many Requests", "application/json",
+                                "{\"error\":\"AUTH_RATE_LIMITED\"}", false);
+            return;
+        }
         queue_http_response(c, 401, "Unauthorized", "application/json",
                             "{\"error\":\"AUTH_REQUIRED\",\"message\":\"Valid RBAC Bearer token required\"}",
-                            keep_alive);
+                            false);
         return;
     }
 
@@ -3123,7 +3206,7 @@ void ChronoRemoted::consume_ws_frames(ClientConn &c) {
             for (int i = 0; i < 8; ++i) plen = (plen << 8) | b[2 + i];
             pos = 10;
         }
-        if (plen > 65536) { close_client(c.fd); return; }
+        if (plen > 16384) { wan_flood_rejected_++; close_client(c.fd); return; }
         size_t need = pos + (masked ? 4 : 0) + static_cast<size_t>(plen);
         if (c.rx_buf.size() < need) return;
 
@@ -3171,6 +3254,7 @@ void ChronoRemoted::on_client_readable(int fd) {
         auto cur_it = conns_.find(fd);
         if (cur_it == conns_.end()) return;
         ClientConn &c = cur_it->second;
+        c.last_rx_ns = mono_ns();
         if (c.mode == ConnMode::HTTP_STREAM_STAGING || c.mode == ConnMode::HTTP_STREAM_OTA) {
             size_t rem  = c.content_length - c.body_received;
             size_t take = std::min(static_cast<size_t>(n), rem);
@@ -3206,7 +3290,7 @@ void ChronoRemoted::on_client_readable(int fd) {
             if (cc.mode == ConnMode::HTTP_HEADERS) {
                 size_t hdr_end = cc.rx_buf.find("\r\n\r\n");
                 if (hdr_end == std::string::npos) {
-                    if (cc.rx_buf.size() > 16384) { close_client(fd); return; }
+                    if (cc.rx_buf.size() > 8192) { wan_flood_rejected_++; close_client(fd); return; }
                     break;
                 }
                 std::string hdr_block = cc.rx_buf.substr(0, hdr_end);

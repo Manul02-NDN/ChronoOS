@@ -502,17 +502,18 @@ TandemReport ChronoTandemClient::run_iem_session(const TandemConfig &cfg) {
         const uint8_t *cur_ptr  = buf + sizeof(hdr);
         const uint8_t *prev_ptr = cur_ptr + hdr.cur_len;
 
-        if (has_seq && hdr.seq > last_delivered_seq + 1U) {
-            if (hdr.seq == last_delivered_seq + 2U && (hdr.flags & CHRONO_IEM_FLAG_TWIN_TAIL) && hdr.prev_len > 0) {
-                /* Recover missed frame (seq-1) directly from 1+1 Twin-Tail payload! */
+        if (has_seq) {
+            uint32_t delta = static_cast<uint32_t>(hdr.seq - last_delivered_seq);
+            if (delta == 2U && (hdr.flags & CHRONO_IEM_FLAG_TWIN_TAIL) && hdr.prev_len > 0) {
+                /* Recover missed frame (seq-1) directly from 1+1 Twin-Tail payload (2^32 wrap-safe!) */
                 if (ulac_decode_superframe(prev_ptr, hdr.prev_len, pcm_out, 128U, &info) == ULAC_OK) {
                     rep.iem_twintail_recovered++;
                     rep.iem_decoded_samples += hdr.frame_samples;
                 } else {
                     rep.iem_unrecovered_gaps++;
                 }
-            } else {
-                rep.iem_unrecovered_gaps += (hdr.seq - last_delivered_seq - 1U);
+            } else if (delta > 1U && delta < 0x80000000U) {
+                rep.iem_unrecovered_gaps += (delta - 1U);
             }
         }
 
@@ -529,6 +530,86 @@ TandemReport ChronoTandemClient::run_iem_session(const TandemConfig &cfg) {
 
     close_sock(s);
     rep.ok = (rep.iem_rx_packets > 50 && rep.iem_unrecovered_gaps == 0);
+    return rep;
+}
+
+TandemReport ChronoTandemClient::run_linkwait_session(const TandemConfig &cfg) {
+    TandemReport rep{};
+    sock_t s_rx = make_udp_socket(CHRONO_PORT_SPLIT_TX_A);
+    if (s_rx == kInvalidSock) { rep.note = "bind failed"; return rep; }
+
+    const uint8_t probe[8] = {'U', 'K', 0, 0, 0, 0, 0, 0};
+    send_udp(s_rx, cfg.server_ip, CHRONO_PORT_SPLIT_TX_A, probe, sizeof(probe));
+
+    ulac::transport::ChronoRxMatrix rx_mat;
+    rx_mat.configure(kNumCh, kBlock, 24U, true, false, false, 32U, 512U);
+    std::vector<int32_t> rx_pcm(kNumCh * kBlock, 0);
+    std::vector<uint8_t> pkt(2048);
+
+    const uint64_t t_end = mono_us() + static_cast<uint64_t>(cfg.duration_ms) * 1000ULL;
+    uint64_t last_rx_us    = 0;
+    uint64_t link_lost_us  = 0;
+    uint64_t last_probe_us = mono_us();
+
+    while (mono_us() < t_end) {
+        bool got = false;
+        for (int i = 0; i < 128; ++i) {
+            struct sockaddr_in sa{};
+            socklen_t sl = sizeof(sa);
+            int n = ::recvfrom(s_rx, reinterpret_cast<char *>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                               reinterpret_cast<struct sockaddr *>(&sa), &sl);
+            if (n <= 0) break;
+            got = true;
+            ulac::transport::ChronoHeader hdr{};
+            if (!ulac::transport::parse_chrono_header(pkt.data(), static_cast<size_t>(n), hdr)) continue;
+            uint64_t now = mono_us();
+            if (rep.link_lost_seen && !rep.link_relocked) {
+                /* Server returned after cold hardware reboot: reset RX matrix for fresh seq=0 timeline */
+                rx_mat.configure(kNumCh, kBlock, 24U, true, false, false, 32U, 512U);
+                rep.link_relocked     = true;
+                rep.link_downtime_sec = static_cast<double>(now - link_lost_us) / 1000000.0;
+            }
+            last_rx_us = now;
+            rep.rx_packets_a++;
+            bool is_fec = (hdr.version_flags & ulac::transport::kFlagIsFec) != 0U;
+            rx_mat.ingest_packet(pkt.data(), static_cast<size_t>(n));
+            if (!is_fec && rx_mat.frame_complete(hdr.sample_seq_64)) {
+                rx_mat.pop_frame(hdr.sample_seq_64, rx_pcm.data());
+                rep.rx_frames++;
+                if (rep.link_relocked) {
+                    rep.post_relock_frames++;
+                    /* Verify 100% bit-exact deterministic 256-ch pattern after cold reboot! */
+                    for (uint32_t c = 0; c < kNumCh; ++c) {
+                        for (uint32_t s = 0; s < kBlock; ++s) {
+                            uint64_t idx = hdr.sample_seq_64 + s;
+                            int32_t tri = static_cast<int32_t>(((idx * (3U + (c & 31U)) + c * 97U) & 0xFFFFU) - 32768);
+                            int32_t exp = tri * 64;
+                            int32_t err = std::abs(rx_pcm[c * kBlock + s] - exp);
+                            if (err > rep.post_relock_max_err) rep.post_relock_max_err = err;
+                        }
+                    }
+                    if (rep.post_relock_frames >= 1000ULL) {
+                        close_sock(s_rx);
+                        rep.ok = (rep.post_relock_max_err == 0);
+                        return rep;
+                    }
+                }
+            }
+        }
+        uint64_t now = mono_us();
+        if (last_rx_us > 0 && !rep.link_lost_seen && (now - last_rx_us) > 1500000ULL) {
+            rep.link_lost_seen = true;
+            link_lost_us = last_rx_us;
+        }
+        if (now - last_probe_us > 500000ULL) {
+            send_udp(s_rx, cfg.server_ip, CHRONO_PORT_SPLIT_TX_A, probe, sizeof(probe));
+            last_probe_us = now;
+        }
+        if (!got) std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+
+    close_sock(s_rx);
+    rep.ok = (rep.link_lost_seen && rep.link_relocked && rep.post_relock_frames >= 200ULL && rep.post_relock_max_err == 0);
     return rep;
 }
 

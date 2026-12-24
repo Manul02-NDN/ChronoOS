@@ -23,6 +23,7 @@
 #include "alsa_mmap_hal.hpp"
 #include "chrono/chrono_shm.h"
 #include "chrono/chrono_tandem.h"
+#include "rf64_salvage.hpp"
 #include "show_scenes.hpp"
 
 #include "ulac/ulac.h"
@@ -343,11 +344,45 @@ public:
             matrix_xfade_[d]    = 0;
         }
         ::mkdir("/etc/chrono/scenes", 0755);
+        /* Crash-Safe RF64 Auto-Salvage on startup (truncates fallocate tail & patches ds64) */
+        {
+            auto salv = chrono::audio::salvage_unclosed_rf64("/var/rec");
+            if (salv.salvaged_files > 0U && bus_) {
+                uint64_t seq = bus_->evt_write_seq.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+                ChronoEventEntry &e = bus_->evt_ring[(seq - 1ULL) & (CHRONO_EVT_RING_CAPACITY - 1U)];
+                e.timestamp_unix_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
+                e.level             = CHRONO_EVT_WARN;
+                std::snprintf(e.tag, sizeof(e.tag), "RF64_CRASH_SALVAGED");
+                std::snprintf(e.message, sizeof(e.message), "Salvaged %u unclosed RF64 file(s): %s (%llu frames)",
+                              salv.salvaged_files, salv.last_file,
+                              static_cast<unsigned long long>(salv.salvaged_frames));
+                e.seq.store(seq, std::memory_order_release);
+            }
+        }
         /* Restore persistent non-volatile show if present & SHA-256 verified */
         chrono::audio::SceneSnapshot boot_show{};
         if (chrono::audio::load_snapshot_verified("/etc/chrono/active_show.chrshow", boot_show)) {
             apply_snapshot_immediate(boot_show, false);
             audio_state_.show_restored_on_boot = 1;
+        }
+        /* Restore persistent Studio Split destination so cold reboots auto-resume 256-ch tandem! */
+        if (FILE *sf = std::fopen("/etc/chrono/split_dest.conf", "r")) {
+            char ipbuf[64]{};
+            unsigned pt = 50210U, en = 0U, tm = 0U;
+            if (std::fscanf(sf, "%63s %u %u %u", ipbuf, &pt, &en, &tm) >= 3 && en != 0U) {
+                struct in_addr ina{};
+                if (::inet_pton(AF_INET, ipbuf, &ina) == 1) {
+                    split_dest_ip_be_.store(ina.s_addr, std::memory_order_relaxed);
+                    split_dest_port_.store(static_cast<uint16_t>(pt), std::memory_order_relaxed);
+                    split_tx_enabled_.store(true, std::memory_order_release);
+                    test_source_mode_.store(tm, std::memory_order_relaxed);
+                    std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip), "%s", ipbuf);
+                    audio_state_.split_dest_port  = static_cast<uint16_t>(pt);
+                    audio_state_.split_tx_enabled = 1;
+                    audio_state_.hub_state        = CHRONO_HUB_LOCKED_STREAMING;
+                }
+            }
+            std::fclose(sf);
         }
         audio_state_.scenes_saved_mask = chrono::audio::scan_saved_scenes_mask();
         audio_state_.matrix_active_routes = CHRONO_MATRIX_DIM;
@@ -717,6 +752,9 @@ private:
                     audio_state_.split_tx_enabled = (cmd.param_u32[2] != 0U) ? 1 : 0;
                     audio_state_.hub_state        = (cmd.param_u32[2] != 0U)
                                                         ? CHRONO_HUB_LOCKED_STREAMING : CHRONO_HUB_STANDBY;
+                    split_dest_dirty_.store(true, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
                     break;
                 }
                 case CHRONO_CMD_REC_TRANSPORT: {
@@ -1660,8 +1698,27 @@ private:
         uint32_t preroll_head  = 0;
         uint32_t preroll_count = 0;
         bool recording = false;
+        std::string cur_rec_fname;
+        uint64_t last_journal_ns = 0;
 
         while (!g_stop.load(std::memory_order_acquire)) {
+            /* Persist split_dest.conf on Core 10 (off RT cores) for cold-reboot auto-resume */
+            if (split_dest_dirty_.exchange(false, std::memory_order_acq_rel)) {
+                struct in_addr ina{};
+                ina.s_addr = split_dest_ip_be_.load(std::memory_order_relaxed);
+                char ipbuf[INET_ADDRSTRLEN]{};
+                ::inet_ntop(AF_INET, &ina, ipbuf, sizeof(ipbuf));
+                if (FILE *sf = std::fopen("/etc/chrono/split_dest.conf.tmp", "w")) {
+                    std::fprintf(sf, "%s %u %u %u\n", ipbuf,
+                                 static_cast<unsigned>(split_dest_port_.load(std::memory_order_relaxed)),
+                                 split_tx_enabled_.load(std::memory_order_relaxed) ? 1U : 0U,
+                                 static_cast<unsigned>(test_source_mode_.load(std::memory_order_relaxed)));
+                    ::fflush(sf);
+                    ::fsync(::fileno(sf));
+                    std::fclose(sf);
+                    ::rename("/etc/chrono/split_dest.conf.tmp", "/etc/chrono/split_dest.conf");
+                }
+            }
             /* Service non-RT atomic Scene Save / Recall & Persistent Show Auto-Save on Core 10! */
             int32_t s_save = pending_scene_save_slot_.exchange(-1, std::memory_order_acq_rel);
             if (s_save >= 0 && s_save < static_cast<int32_t>(CHRONO_MAX_SCENES)) {
@@ -1700,7 +1757,7 @@ private:
                 fmt.map.push_back(daw::disk::kMapPgmR);
                 fmt.map.push_back(daw::disk::kMapCleanL);
                 fmt.map.push_back(daw::disk::kMapCleanR);
-                fmt.bext.description = "ChronoOS v0.3.0 260-ch Stagebox Blackbox RF64";
+                fmt.bext.description = "ChronoOS v1.0.0 260-ch Stagebox Blackbox RF64";
                 fmt.bext.originator  = "ChronoOS";
 
                 std::time_t now_t = std::time(nullptr);
@@ -1709,6 +1766,7 @@ private:
                 std::string full_path = std::string("/var/rec/") + fname;
 
                 if (writer.open(full_path, fmt, 4U << 20, 256ULL << 20)) {
+                    cur_rec_fname = fname;
                     std::snprintf(rec_filename_buf_, sizeof(rec_filename_buf_), "%s", fname);
                     rec_fn_gen_.fetch_add(1U, std::memory_order_release);
                     recording = true;
@@ -1724,12 +1782,16 @@ private:
                         const uint8_t *src = preroll_ring_.data() + static_cast<size_t>(idx) * kRecBlockBytes;
                         (void)writer.write_encoded(src, kRecBlockBytes);
                     }
+                    uint64_t committed = (writer.data_bytes() / (4ULL << 20)) * (4ULL << 20);
+                    chrono::audio::write_rf64_journal_atomic("/var/rec", cur_rec_fname.c_str(), 4096ULL, kRecChannels * 3U, committed);
+                    last_journal_ns = mono_ns();
                     rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
                     rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
                     rec_chunk_max_us_.store(static_cast<uint32_t>(writer.max_block_ns() / 1000LL), std::memory_order_relaxed);
                 }
             } else if (req != CHRONO_REC_RECORDING && recording) {
                 writer.close();
+                chrono::audio::remove_rf64_journal("/var/rec");
                 recording = false;
                 rec_live_state_.store(CHRONO_REC_PREROLL_ARMED, std::memory_order_release);
             }
@@ -1755,6 +1817,12 @@ private:
 
                 if (recording) {
                     (void)writer.write_encoded(rb.packed_i24, kRecBlockBytes);
+                    uint64_t now_j = mono_ns();
+                    if (now_j - last_journal_ns >= 2000000000ULL) {
+                        uint64_t committed = (writer.data_bytes() / (4ULL << 20)) * (4ULL << 20);
+                        chrono::audio::write_rf64_journal_atomic("/var/rec", cur_rec_fname.c_str(), 4096ULL, kRecChannels * 3U, committed);
+                        last_journal_ns = now_j;
+                    }
                     rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
                     rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
                     rec_chunk_max_us_.store(static_cast<uint32_t>(writer.max_block_ns() / 1000LL), std::memory_order_relaxed);
@@ -1949,6 +2017,7 @@ private:
 
     /* Runtime Atomic Controls & Stats */
     std::atomic<bool>     split_tx_enabled_{false};
+    std::atomic<bool>     split_dest_dirty_{false};
     std::atomic<uint32_t> split_dest_ip_be_{0};
     std::atomic<uint16_t> split_dest_port_{kDefaultSplitPort};
     std::atomic<bool>     manifest_dirty_{false};

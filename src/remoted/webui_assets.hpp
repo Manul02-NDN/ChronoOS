@@ -89,7 +89,7 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
   <div class="brand">
     <div class="brand-dot" id="wsDot"></div>
     <h1 id="hudHost">CHRONO-OS</h1>
-    <span id="hudVer">v0.2.0-remote-plane</span>
+    <span id="hudVer">v1.0.0-certified</span>
   </div>
   <div class="pills">
     <div class="pill ok" id="hudSlot">SLOT: -</div>

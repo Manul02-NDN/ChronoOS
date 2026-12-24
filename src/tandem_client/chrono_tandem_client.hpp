@@ -58,6 +58,11 @@ struct TandemReport {
     uint64_t iem_twintail_recovered = 0;
     uint64_t iem_unrecovered_gaps   = 0;
     uint64_t iem_decoded_samples    = 0;
+    bool     link_lost_seen         = false;
+    bool     link_relocked          = false;
+    double   link_downtime_sec      = 0.0;
+    uint64_t post_relock_frames     = 0;
+    int32_t  post_relock_max_err    = 0;
     std::string note;
 };
 
@@ -79,6 +84,9 @@ public:
 
     /* Run 0.50 ms ULAC-IEM Mobile Client + 1+1 Twin-Tail Wi-Fi Loss Resilience test */
     TandemReport run_iem_session(const TandemConfig &cfg);
+
+    /* Run Persistent Link-Wait session across a cold hardware reboot of Xeon */
+    TandemReport run_linkwait_session(const TandemConfig &cfg);
 };
 
 } /* namespace chrono::tandem */

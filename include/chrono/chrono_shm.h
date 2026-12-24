@@ -33,7 +33,7 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00040000U           /* v0.4.0-tandem-hub */
+#define CHRONO_SHM_VERSION       0x00050000U           /* v1.0.0-certified */
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -233,14 +233,16 @@ typedef struct ChronoTelemetryFrame {
     uint64_t wg_rx_bytes;
     uint64_t wg_tx_bytes;
 
-    /* 3b. Phase-4 HiL NetEm Guard & RF64 Vault Export Telemetry */
+    /* 3b. Phase-4/5 HiL NetEm Guard, RF64 Vault Export & Self-Healing Telemetry */
     uint8_t  netem_active;
     uint8_t  vault_active_exports;
     uint16_t netem_loss_pct_x10;
     uint16_t netem_delay_ms;
     uint16_t netem_sec_left;
     uint16_t vault_throttle_mib_s;
-    uint16_t reserved_p4_net;
+    uint16_t daemon_respawns;      /* Total fast (<250ms) PID 1 daemon respawns */
+    uint32_t rf64_salvaged_count;  /* Unclosed RF64 files auto-salvaged after power loss/crash */
+    uint32_t wan_flood_rejected;   /* Connections rejected by Slowloris/quota/rate-limit guard */
 
     /* 4. Mirrored Audio Summary for legacy consumers */
     uint8_t  ulac_hubd_state;      /* ChronoHubState */
