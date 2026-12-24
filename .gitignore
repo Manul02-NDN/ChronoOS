@@ -8,8 +8,9 @@
 # Raw hardware reconnaissance & LAN probe logs (NEVER COMMIT)
 probe_logs/
 
-# Build outputs, downloaded upstream kernel/initramfs caches, disk images
+# Build outputs, downloaded upstream kernel/initramfs caches, disk images, staged bundles
 build/
+.staging_cache/
 *.img
 *.iso
 *.rom

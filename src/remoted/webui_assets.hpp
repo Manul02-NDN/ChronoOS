@@ -202,15 +202,70 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
 
     <div class="pane" id="pane3">
       <div class="card-title">
-        <span>256-Channel ULAC-256 / BroadcastDAW Bridge & ulac256.wasm Remote PFL Scaffold</span>
-        <span id="audStat">HUB: STANDBY | REC: STOPPED | LUFS-I: -23.0 | TP: -1.2 dBTP</span>
+        <span>Stage FOH 0-ms MixRack, Tandem Digital Split &amp; ulac256.wasm Remote PFL</span>
+        <span id="audStat">DSP: 0ms Lookahead | REC: ARMED (30s Pre-Roll) | Split Rev: 0</span>
       </div>
-      <canvas id="meterCanvas" width="1200" height="120"></canvas>
-      <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
-        <span style="color:var(--muted);font-size:12px">Remote Cue / PFL Target Channel (0..255):</span>
-        <input id="inPflCh" type="number" min="0" max="255" value="0" style="width:80px;background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px 7px;border-radius:4px">
-        <button class="btn primary" onclick="selectPfl()">Route Remote PFL</button>
-        <span style="font-family:Consolas,monospace;font-size:11px;color:var(--muted)" id="pflMsg">Phase-3 ulac256.wasm SIMD128 decoder hook ready.</span>
+      <div id="tieLineBox" style="background:#101a2a;border:1px solid #264060;padding:6px 10px;border-radius:6px;margin-bottom:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">
+        Tie-Line (Stage &harr; Studio): Ready
+      </div>
+      <canvas id="meterCanvas" width="1200" height="110"></canvas>
+      <div class="grid2" style="margin-top:10px">
+        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <div class="card-title"><span>Channel Strip, Digital Split Tap &amp; Studio Auto-Trim</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div class="field"><label>Channel (0..63)</label><input id="stCh" type="number" min="0" max="63" value="0"></div>
+            <div class="field"><label>Split Tap Point</label>
+              <select id="stTap" onchange="setSplitTap()">
+                <option value="0">TAP_PRE_DSP (Bit-Exact L0)</option>
+                <option value="1">TAP_POST_CLEAN (HPF + De-Hum)</option>
+              </select>
+            </div>
+            <div class="field"><label>Stage Preamp (0.1 dB): <b id="preAutoComp" style="color:var(--green)">Studio Comp: 0.0 dB</b></label>
+              <input id="stPreamp" type="range" min="-120" max="360" value="0" oninput="onPreampSlide()">
+            </div>
+            <div class="field"><label>Stage Fader (0.1 dB)</label>
+              <input id="stFader" type="range" min="-600" max="120" value="0" oninput="applyStageFader()">
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+            <button class="btn primary" onclick="applyEqBoost()">8-Band ZDF EQ (+6dB @ 1k)</button>
+            <button class="btn warn" onclick="killFeedback()">1-Click Kill Feedback</button>
+            <button class="btn" onclick="toggleHotSpare()">Hot-Spare A/B</button>
+            <button class="btn ok" onclick="recAction('start')">REC RF64 (30s Pre-Roll)</button>
+            <button class="btn danger" onclick="recAction('stop')">STOP REC</button>
+          </div>
+          <div id="stageMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--muted)"></div>
+        </div>
+        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <div class="card-title"><span>Browser Remote Cue / PFL (ulac256.wasm SIMD128)</span><span id="pflKbps">0 kbps</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+            <div class="field"><label>Source</label>
+              <select id="pflSrcType">
+                <option value="1">Stage Main PA</option>
+                <option value="0">Channel (0..255)</option>
+                <option value="2">Aux IEM (1..16)</option>
+                <option value="3">Engineer Cue</option>
+              </select>
+            </div>
+            <div class="field"><label>Index</label><input id="inPflCh" type="number" min="0" max="255" value="0"></div>
+            <div class="field"><label>WAN Profile</label>
+              <select id="pflProf">
+                <option value="0">L0 Lossless (LAN)</option>
+                <option value="2" selected>L2 Clean (~190k)</option>
+                <option value="3">L3 Mobile (~100k)</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;margin-top:8px">
+            <button class="btn primary" onclick="selectPfl()">Apply Route</button>
+            <button class="btn ok" id="btnPflListen" onclick="toggleWasmPfl()">Listen Remote PFL (WASM)</button>
+          </div>
+          <div id="pflMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">ulac256.wasm embedded (0 CDN). Click Listen to start AudioWorklet.</div>
+        </div>
+      </div>
+      <div id="talentIemPane" style="display:none;margin-top:12px;background:#0a1622;border:2px solid var(--cyan);border-radius:10px;padding:14px">
+        <div class="card-title"><span id="talentTitle" style="color:var(--cyan);font-size:15px">Musician Personal IEM Mixer</span></div>
+        <div id="talentFaders" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px"></div>
       </div>
     </div>
   </div>
@@ -340,7 +395,10 @@ function connectWs(){
     }
     try {
       const m = JSON.parse(ev.data);
-      if (m.role) document.getElementById('authRole').textContent = 'ROLE: ' + m.role + (m.aux_bus ? (' (Aux '+m.aux_bus+')') : '');
+      if (m.role) {
+        document.getElementById('authRole').textContent = 'ROLE: ' + m.role + (m.aux_bus ? (' (Aux '+m.aux_bus+')') : '');
+        if (m.role === 'Talent' && m.aux_bus > 0) initTalentIemView(m.aux_bus);
+      }
       if (m.telemetry) renderTelem(m.telemetry);
     } catch(_){}
   };
@@ -415,11 +473,132 @@ function uploadStaging(){
   if (!f) { alert('Select a file'); return; }
   xhrUpload('/api/v1/staging/upload?name=' + encodeURIComponent(f.name), f, 'stgProg', 'stgMsg');
 }
-async function selectPfl(){
-  const ch = parseInt(document.getElementById('inPflCh').value, 10) || 0;
-  const r = await apiPost('/api/v1/audio/pfl', {channel: ch});
-  document.getElementById('pflMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+let pflWs = null, pflCtx = null, pflNode = null, hsState = 0, talentInitBus = 0;
+function initTalentIemView(bus){
+  if (talentInitBus === bus) return;
+  talentInitBus = bus;
+  showTab(3);
+  document.getElementById('talentIemPane').style.display = 'block';
+  document.getElementById('talentTitle').textContent = 'Musician Personal IEM Mixer — Aux ' + bus + ' (Touch Ready)';
+  const stems = ['Master IEM','Vocals','Lead Gtr','Keys','Drums','Bass','Click','Playback'];
+  document.getElementById('talentFaders').innerHTML = stems.map((nm,i)=>
+    `<div style="background:#0f1826;padding:10px;border-radius:8px;text-align:center"><div style="font-weight:700;margin-bottom:6px">${nm}</div>`+
+    `<input type="range" min="-600" max="60" value="0" style="width:100%" oninput="sendTalentFader(${bus},${i-1},this.value)"></div>`
+  ).join('');
 }
+async function sendTalentFader(bus, stemCh, val){
+  const body = {aux_bus_id: bus, master_gain_x10: parseInt(val,10)};
+  if (stemCh >= 0) body.stem_ch = stemCh;
+  await apiPost('/api/v1/audio/aux', body);
+}
+async function onPreampSlide(){
+  const ch = parseInt(document.getElementById('stCh').value,10)||0;
+  const v = parseInt(document.getElementById('stPreamp').value,10)||0;
+  document.getElementById('preAutoComp').textContent = 'Studio Comp: ' + (-v/10).toFixed(1) + ' dB';
+  await apiPost('/api/v1/audio/preamp', {ch, preamp_db_x10: v});
+}
+async function setSplitTap(){
+  const ch = parseInt(document.getElementById('stCh').value,10)||0;
+  const tap = parseInt(document.getElementById('stTap').value,10)||0;
+  const r = await apiPost('/api/v1/audio/split_tap', {ch, tap_mode: tap});
+  document.getElementById('stageMsg').textContent = 'Split Tap CH'+(ch+1)+' -> '+(tap?'POST_CLEAN':'PRE_DSP')+' (HTTP '+r.status+')';
+}
+async function applyStageFader(){
+  const ch = parseInt(document.getElementById('stCh').value,10)||0;
+  const v = parseInt(document.getElementById('stFader').value,10)||0;
+  await apiPost('/api/v1/audio/stage_fader', {ch, fader_db_x10: v, muted: 0});
+}
+async function applyEqBoost(){
+  const ch = parseInt(document.getElementById('stCh').value,10)||0;
+  const r = await apiPost('/api/v1/audio/eq', {ch, band:3, freq_hz:1000, gain_x10:60, q_x100:141, type:0, on:1});
+  document.getElementById('stageMsg').textContent = '8-Band ZDF EQ applied (HTTP '+r.status+')';
+}
+async function killFeedback(){
+  const ch = parseInt(document.getElementById('stCh').value,10)||0;
+  const r = await apiPost('/api/v1/audio/kill_feedback', {ch, freq_hz:2400});
+  document.getElementById('stageMsg').textContent = 'Kill Feedback Notch placed on CH'+(ch+1)+' (HTTP '+r.status+')';
+}
+async function toggleHotSpare(){
+  hsState = hsState ? 0 : 1;
+  const ch = parseInt(document.getElementById('stCh').value,10)||0;
+  const r = await apiPost('/api/v1/audio/hot_spare', {ch, use_b: hsState});
+  document.getElementById('stageMsg').textContent = 'Hot-Spare CH'+(ch+1)+' -> Capsule '+(hsState?'B':'A')+' (HTTP '+r.status+')';
+}
+async function recAction(act){
+  const r = await apiPost('/api/v1/audio/recorder', {action: act, preroll_sec: 30});
+  document.getElementById('stageMsg').textContent = 'RF64 Recorder '+act+': HTTP '+r.status;
+}
+async function selectPfl(){
+  const src_type = parseInt(document.getElementById('pflSrcType').value, 10) || 0;
+  const src_idx  = parseInt(document.getElementById('inPflCh').value, 10) || 0;
+  const profile  = parseInt(document.getElementById('pflProf').value, 10) || 2;
+  const r = await apiPost('/api/v1/audio/pfl', {src_type, src_idx, profile});
+  document.getElementById('pflMsg').textContent = 'PFL Route HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
+async function toggleWasmPfl(){
+  const btn = document.getElementById('btnPflListen');
+  if (pflWs) {
+    try { pflWs.close(); } catch(_){}
+    if (pflCtx) { try { await pflCtx.close(); } catch(_){} }
+    pflWs = null; pflCtx = null; pflNode = null;
+    btn.textContent = 'Listen Remote PFL (WASM)';
+    document.getElementById('pflMsg').textContent = 'Remote PFL stopped.';
+    return;
+  }
+  try {
+    const wasmResp = await fetch('/assets/ulac256.wasm');
+    const wasmBytes = await wasmResp.arrayBuffer();
+    const wkCode = `class UlacPflProc extends AudioWorkletProcessor{
+      constructor(){super();this.w=null;this.q=[];this.o=0;this.cur=null;
+        this.port.onmessage=async e=>{
+          if(e.data.t==='init'){const m=await WebAssembly.instantiate(e.data.b,{});this.w=m.instance.exports;
+            const mem=this.w.memory.buffer;this.pcm=new Int32Array(mem,this.w.ulac_wasm_pcm_ptr(),32*192);
+            this.bit=new Uint8Array(mem,this.w.ulac_wasm_bit_ptr(),32768);}
+          else if(e.data.t==='f'&&this.w){const u=new Uint8Array(e.data.b);this.bit.set(u,0);
+            if(this.w.ulac_wasm_decode_frame(u.length,192)){
+              const l=new Float32Array(96),r=new Float32Array(96),k=1/8388608;
+              for(let i=0;i<96;i++){l[i]=this.pcm[i]*k;r[i]=this.pcm[96+i]*k;}
+              if(this.q.length<32)this.q.push([l,r]);}}};}
+      process(_,outs){const o=outs[0];if(!o||o.length<2)return true;const L=o[0],R=o[1];
+        for(let i=0;i<L.length;i++){if(!this.cur||this.o>=96){this.cur=this.q.shift()||null;this.o=0;}
+          if(this.cur){L[i]=this.cur[0][this.o];R[i]=this.cur[1][this.o];this.o++;}else{L[i]=0;R[i]=0;}}return true;}
+    }registerProcessor('ulac-pfl',UlacPflProc);`;
+    pflCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 48000});
+    const url = URL.createObjectURL(new Blob([wkCode], {type:'application/javascript'}));
+    await pflCtx.audioWorklet.addModule(url);
+    pflNode = new AudioWorkletNode(pflCtx, 'ulac-pfl', {outputChannelCount:[2]});
+    pflNode.connect(pflCtx.destination);
+    pflNode.port.postMessage({t:'init', b:wasmBytes}, [wasmBytes]);
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const q = token ? ('?token=' + encodeURIComponent(token)) : '';
+    pflWs = new WebSocket(proto + '//' + location.host + '/ws/pfl' + q);
+    pflWs.binaryType = 'arraybuffer';
+    let rxFrames = 0;
+    pflWs.onmessage = ev => {
+      const buf = ev.data;
+      if (buf && buf.byteLength > 16) {
+        const pay = buf.slice(16);
+        pflNode.port.postMessage({t:'f', b:pay}, [pay]);
+        if (++rxFrames % 50 === 0) document.getElementById('pflMsg').textContent = 'Streaming ULAC-256 WASM PFL (' + rxFrames + ' frames)';
+      }
+    };
+    btn.textContent = 'Stop Remote PFL';
+  } catch(err) {
+    document.getElementById('pflMsg').textContent = 'PFL error: ' + err;
+  }
+}
+setInterval(async ()=>{
+  try {
+    const r = await fetch('/api/v1/audio/state', {headers: hdrs()});
+    if (r.status !== 200) return;
+    const a = await r.json();
+    document.getElementById('audStat').textContent =
+      'DSP: '+a.dsp_proc_us_avg+'us avg / '+a.dsp_proc_us_max+'us max ('+a.stage_lookahead_samples+'ms LA) | '+
+      'ALSA: '+a.alsa_card_name+' (xrun='+a.alsa_xruns+') | Split Rev '+a.manifest_revision;
+    document.getElementById('pflKbps').textContent = (a.pfl_kbps||0) + ' kbps';
+    document.getElementById('tieLineBox').textContent = 'Tie-Line (Stage <-> Studio): ' + (a.tie_line_msg||'') + ' | Clips=' + (a.clip_alert_count||0);
+  } catch(_){}
+}, 1000);
 async function refreshEvents(){
   try {
     const r = await fetch('/api/v1/events', {headers: hdrs()});

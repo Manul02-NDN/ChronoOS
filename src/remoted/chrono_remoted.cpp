@@ -22,6 +22,7 @@
 
 #include "../../include/chrono/chrono_shm.h"
 #include "crypto_primitives.hpp"
+#include "ulac256_wasm_asset.hpp"
 #include "webui_assets.hpp"
 
 #include <arpa/inet.h>
@@ -367,6 +368,7 @@ enum class ConnMode : uint8_t {
     HTTP_STREAM_STAGING,
     HTTP_STREAM_OTA,
     WEBSOCKET,
+    WEBSOCKET_PFL,
     CLOSING
 };
 
@@ -439,6 +441,8 @@ private:
     void queue_http_response(ClientConn &c, int status, std::string_view status_text,
                              std::string_view content_type, std::string_view body, bool keep_alive = false);
     void queue_ws_text(ClientConn &c, std::string_view payload);
+    void queue_ws_binary(ClientConn &c, const uint8_t *data, size_t len);
+    void drain_pfl_ring_to_ws();
     void dispatch_http_headers_ready(ClientConn &c);
     void dispatch_json_api(ClientConn &c, std::string_view body);
     void finish_streaming_body(ClientConn &c);
@@ -1238,10 +1242,28 @@ void ChronoRemoted::tick_60hz() {
         refresh_slow_telemetry();
     }
 
-    /* 5. Publish wait-free SeqLock snapshot to /dev/shm/chrono_bus_v1 */
+    /* 5. Mirror live Phase-3 Audio Plane SeqLock snapshot into System Telemetry */
     if (bus_) {
+        ChronoAudioState aud{};
+        if (chrono_audio_read(bus_, aud, 4U) && aud.audiod_online) {
+            frame_.ulac_hubd_state   = aud.hub_state;
+            frame_.rf64_rec_state    = aud.rec_state;
+            frame_.active_audio_ch   = aud.active_audio_ch;
+            frame_.audio_sample_rate = aud.sample_rate;
+            frame_.pfl_target_ch     = aud.pfl_src_idx;
+            frame_.lufs_m_x10        = aud.lufs_m_x10;
+            frame_.lufs_s_x10        = aud.lufs_s_x10;
+            frame_.lufs_i_x10        = aud.lufs_i_x10;
+            frame_.true_peak_dbtp_x10 = aud.true_peak_dbtp_x10;
+            std::memcpy(frame_.peak_dbfs_x10, aud.peak_dbfs_x10, sizeof(frame_.peak_dbfs_x10));
+            std::memcpy(frame_.rms_dbfs_x10,  aud.rms_dbfs_x10,  sizeof(frame_.rms_dbfs_x10));
+            std::memcpy(frame_.aux_master_gain_x10, aud.aux_master_gain_x10, sizeof(frame_.aux_master_gain_x10));
+        }
         chrono_seqlock_write_begin(bus_, frame_);
     }
+
+    /* 5b. Stream encoded ULAC-256 Remote PFL binary frames to /ws/pfl listeners */
+    drain_pfl_ring_to_ws();
 
     /* 6. Broadcast 60 FPS WebSocket telemetry frame to all connected WS clients */
     bool any_ws = false;
@@ -1775,6 +1797,67 @@ void ChronoRemoted::queue_ws_text(ClientConn &c, std::string_view payload) {
     mod_epoll(c.fd, EPOLLIN | EPOLLOUT);
 }
 
+void ChronoRemoted::queue_ws_binary(ClientConn &c, const uint8_t *data, size_t len) {
+    uint8_t hdr[10];
+    size_t hlen = 0;
+    hdr[0] = 0x82; /* FIN + Binary frame */
+    if (len <= 125) {
+        hdr[1] = static_cast<uint8_t>(len);
+        hlen = 2;
+    } else if (len <= 65535) {
+        hdr[1] = 126;
+        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
+        hdr[3] = static_cast<uint8_t>(len & 0xFF);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        uint64_t sz = len;
+        for (int i = 0; i < 8; ++i) hdr[2 + i] = static_cast<uint8_t>((sz >> ((7 - i) * 8)) & 0xFF);
+        hlen = 10;
+    }
+    c.tx_buf.append(reinterpret_cast<const char *>(hdr), hlen);
+    c.tx_buf.append(reinterpret_cast<const char *>(data), len);
+    mod_epoll(c.fd, EPOLLIN | EPOLLOUT);
+}
+
+void ChronoRemoted::drain_pfl_ring_to_ws() {
+    if (!bus_) return;
+    bool any_pfl = false;
+    for (const auto &kv : conns_) {
+        if (kv.second.mode == ConnMode::WEBSOCKET_PFL) { any_pfl = true; break; }
+    }
+    ChronoPflSlot slot{};
+    int burst = 0;
+    while (burst < 16 && chrono_pfl_pop(bus_, slot)) {
+        ++burst;
+        if (!any_pfl || slot.encoded_len == 0 || slot.encoded_len > CHRONO_PFL_MAX_FRAME_BYTES) continue;
+        /* Binary Wire Frame: 16B header ("CPFL" + seq + samples + prof + src_type + src_idx + len) + ULAC-256 superframe */
+        uint8_t pkt[16 + CHRONO_PFL_MAX_FRAME_BYTES];
+        pkt[0] = 'C'; pkt[1] = 'P'; pkt[2] = 'F'; pkt[3] = 'L';
+        uint32_t seq32 = static_cast<uint32_t>(slot.frame_seq);
+        pkt[4] = static_cast<uint8_t>(seq32 & 0xFFU);
+        pkt[5] = static_cast<uint8_t>((seq32 >> 8) & 0xFFU);
+        pkt[6] = static_cast<uint8_t>((seq32 >> 16) & 0xFFU);
+        pkt[7] = static_cast<uint8_t>((seq32 >> 24) & 0xFFU);
+        pkt[8]  = static_cast<uint8_t>(slot.frame_samples & 0xFFU);
+        pkt[9]  = static_cast<uint8_t>((slot.frame_samples >> 8) & 0xFFU);
+        pkt[10] = slot.profile;
+        pkt[11] = slot.src_type;
+        pkt[12] = static_cast<uint8_t>(slot.src_idx & 0xFFU);
+        pkt[13] = static_cast<uint8_t>((slot.src_idx >> 8) & 0xFFU);
+        pkt[14] = static_cast<uint8_t>(slot.encoded_len & 0xFFU);
+        pkt[15] = static_cast<uint8_t>((slot.encoded_len >> 8) & 0xFFU);
+        std::memcpy(pkt + 16, slot.payload, slot.encoded_len);
+        const size_t total = 16U + slot.encoded_len;
+        for (auto &kv : conns_) {
+            ClientConn &c = kv.second;
+            if (c.mode != ConnMode::WEBSOCKET_PFL) continue;
+            if (c.tx_buf.size() > 131072) continue;
+            queue_ws_binary(c, pkt, total);
+        }
+    }
+}
+
 static std::string sanitize_filename(std::string_view raw) {
     std::string out;
     for (char ch : raw) {
@@ -1790,16 +1873,20 @@ static std::string sanitize_filename(std::string_view raw) {
 void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
     c.claims = authenticate_headers(c.headers, c.query);
 
-    /* 1. WebSocket Upgrade (/ws/telemetry) */
+    /* 1. WebSocket Upgrade (/ws/telemetry and binary /ws/pfl) */
     auto up_it = c.headers.find("upgrade");
     auto key_it = c.headers.find("sec-websocket-key");
-    if (c.method == "GET" && c.path == "/ws/telemetry" &&
+    if (c.method == "GET" && (c.path == "/ws/telemetry" || c.path == "/ws/pfl") &&
         up_it != c.headers.end() && key_it != c.headers.end()) {
-        /* If a token was explicitly provided and invalid, reject; allow Observer read-only for local console HUD if empty or valid */
         bool has_tok_param = (c.headers.count("authorization") > 0) || (c.query.find("token=") != std::string::npos);
         if (has_tok_param && c.claims.role == Role::NONE) {
             queue_http_response(c, 401, "Unauthorized", "application/json",
                                 "{\"error\":\"INVALID_TOKEN\"}");
+            return;
+        }
+        if (c.path == "/ws/pfl" && c.claims.role == Role::NONE) {
+            queue_http_response(c, 401, "Unauthorized", "application/json",
+                                "{\"error\":\"AUTH_REQUIRED\"}");
             return;
         }
         if (c.claims.role == Role::NONE) {
@@ -1813,7 +1900,7 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
            << "Connection: Upgrade\r\n"
            << "Sec-WebSocket-Accept: " << accept_key << "\r\n\r\n";
         c.tx_buf += hs.str();
-        c.mode = ConnMode::WEBSOCKET;
+        c.mode = (c.path == "/ws/pfl") ? ConnMode::WEBSOCKET_PFL : ConnMode::WEBSOCKET;
         c.rx_buf.clear();
         mod_epoll(c.fd, EPOLLIN | EPOLLOUT);
         on_client_writable(c.fd);
@@ -1957,10 +2044,16 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         keep_alive = false;
     }
 
-    /* Public endpoints: Embedded Web UI & Local Watchdog Health-Gate */
+    /* Public endpoints: Embedded Web UI, Embedded ulac256.wasm & Local Watchdog Health-Gate */
     if (c.method == "GET" && (c.path == "/" || c.path == "/index.html")) {
         queue_http_response(c, 200, "OK", "text/html; charset=utf-8",
                             chrono::webui::kAdminConsoleHtml, keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/assets/ulac256.wasm") {
+        std::string_view wasm_sv(reinterpret_cast<const char *>(chrono::webui::kUlac256Wasm),
+                                 chrono::webui::kUlac256WasmSize);
+        queue_http_response(c, 200, "OK", "application/wasm", wasm_sv, keep_alive);
         return;
     }
     if (c.method == "GET" && c.path == "/api/v1/health") {
@@ -1986,6 +2079,69 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         if (!bus_ || !chrono_seqlock_read(bus_, snap)) snap = frame_;
         queue_http_response(c, 200, "OK", "application/json",
                             build_telemetry_json(snap, &c.claims), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && (c.path == "/api/v1/audio/state" || c.path == "/api/v1/audio/manifest")) {
+        ChronoAudioState aud{};
+        bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":" << (ok ? "true" : "false")
+           << ",\"audiod_online\":" << static_cast<unsigned>(aud.audiod_online)
+           << ",\"caller_role\":\"" << role_to_str(c.claims.role)
+           << "\",\"caller_aux_bus\":" << static_cast<unsigned>(c.claims.aux_bus)
+           << ",\"stage_lookahead_samples\":" << aud.stage_lookahead_samples
+           << ",\"rt_alloc_count\":" << aud.rt_alloc_count
+           << ",\"dsp_active_ch\":" << aud.dsp_active_ch
+           << ",\"dsp_proc_us_avg\":" << aud.dsp_proc_us_avg
+           << ",\"dsp_proc_us_max\":" << aud.dsp_proc_us_max
+           << ",\"alsa_clock_mode\":" << static_cast<unsigned>(aud.alsa_clock_mode)
+           << ",\"alsa_xruns\":" << aud.alsa_xruns
+           << ",\"alsa_card_name\":\"" << json_escape(aud.alsa_card_name)
+           << "\",\"split_tx_enabled\":" << static_cast<unsigned>(aud.split_tx_enabled)
+           << ",\"split_dest_ip\":\"" << json_escape(aud.split_dest_ip)
+           << "\",\"split_dest_port\":" << aud.split_dest_port
+           << ",\"split_tx_packets\":" << aud.split_tx_packets
+           << ",\"split_tx_bytes\":" << aud.split_tx_bytes
+           << ",\"split_tx_frames\":" << aud.split_tx_frames
+           << ",\"rf64_rec_state\":" << static_cast<unsigned>(aud.rec_state)
+           << ",\"rf64_preroll_sec\":" << aud.rf64_preroll_sec
+           << ",\"rf64_written_frames\":" << aud.rf64_written_frames
+           << ",\"rf64_written_bytes\":" << aud.rf64_written_bytes
+           << ",\"rf64_chunk_max_us\":" << aud.rf64_chunk_max_us
+           << ",\"rf64_overruns\":" << aud.rf64_overruns
+           << ",\"rf64_filename\":\"" << json_escape(aud.rf64_filename)
+           << "\",\"pfl_src_type\":" << static_cast<unsigned>(aud.pfl_src_type)
+           << ",\"pfl_src_idx\":" << aud.pfl_src_idx
+           << ",\"pfl_profile\":" << static_cast<unsigned>(aud.pfl_profile)
+           << ",\"pfl_kbps\":" << aud.pfl_kbps
+           << ",\"stage_pa_peak_x10\":[" << aud.stage_pa_peak_x10[0] << "," << aud.stage_pa_peak_x10[1] << "]"
+           << ",\"stage_pa_rms_x10\":[" << aud.stage_pa_rms_x10[0] << "," << aud.stage_pa_rms_x10[1] << "]"
+           << ",\"manifest_revision\":" << aud.manifest_revision
+           << ",\"clip_alert_count\":" << aud.clip_alert_count
+           << ",\"tie_line_msg\":\"" << json_escape(aud.tie_line_msg) << "\",\"aux_master_x10\":[";
+        for (int b = 0; b < CHRONO_MAX_AUX_BUSES; ++b) {
+            if (b) js << ",";
+            js << aud.aux_master_gain_x10[b];
+        }
+        js << "],\"channels\":[";
+        int lim = (c.path == "/api/v1/audio/manifest") ? CHRONO_MAX_AUDIO_CH : 64;
+        for (int ch = 0; ch < lim; ++ch) {
+            if (ch) js << ",";
+            js << "{\"ch\":" << ch
+               << ",\"name\":\"" << json_escape(aud.channel_name[ch])
+               << "\",\"preamp_x10\":" << aud.stage_preamp_db_x10[ch]
+               << ",\"trim_comp_x10\":" << aud.studio_trim_comp_db_x10[ch]
+               << ",\"fader_x10\":" << aud.stage_fader_db_x10[ch]
+               << ",\"tap\":" << static_cast<unsigned>(aud.tap_mode[ch])
+               << ",\"muted\":" << static_cast<unsigned>(aud.stage_muted[ch])
+               << ",\"hot_spare_b\":" << static_cast<unsigned>(aud.hot_spare_active_b[ch])
+               << ",\"clip\":" << static_cast<unsigned>(aud.adc_clip_alert[ch])
+               << ",\"peak_x10\":" << aud.peak_dbfs_x10[ch]
+               << ",\"split_peak_x10\":" << aud.split_peak_dbfs_x10[ch]
+               << ",\"fb_hz\":[" << aud.feedback_notch_hz[ch][0] << "," << aud.feedback_notch_hz[ch][1] << "]}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
     if (c.method == "GET" && c.path == "/api/v1/network/status") {
@@ -2146,22 +2302,274 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     }
 
     if (c.method == "POST" && c.path == "/api/v1/audio/pfl") {
-        int64_t ch = 0;
-        if (!json_get_int(body, "channel", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH) {
+        int64_t src_type = 0, src_idx = 0, prof = 2;
+        if (json_get_int(body, "channel", src_idx)) {
+            src_type = CHRONO_PFL_SRC_CHANNEL;
+        }
+        json_get_int(body, "src_type", src_type);
+        json_get_int(body, "src_idx", src_idx);
+        json_get_int(body, "profile", prof);
+        if (src_idx < 0 || src_idx >= CHRONO_MAX_AUDIO_CH) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CHANNEL\"}", keep_alive);
             return;
         }
-        frame_.pfl_target_ch = static_cast<uint16_t>(ch);
+        frame_.pfl_target_ch = static_cast<uint16_t>(src_idx);
         if (bus_) {
             ChronoCommandSlot cmd{};
-            cmd.opcode         = CHRONO_CMD_SET_PFL_CHANNEL;
+            cmd.opcode         = CHRONO_CMD_SET_PFL_CONFIG;
             cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
             cmd.issued_mono_ns = mono_ns();
-            cmd.param_u32[0]   = frame_.pfl_target_ch;
+            cmd.param_u32[0]   = static_cast<uint32_t>(std::clamp<int64_t>(src_type, 0, 3));
+            cmd.param_u32[1]   = static_cast<uint32_t>(src_idx);
+            cmd.param_u32[2]   = static_cast<uint32_t>(std::clamp<int64_t>(prof, 0, 3));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"src_type\":" << src_type << ",\"src_idx\":" << src_idx << ",\"profile\":" << prof << "}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/preamp") {
+        int64_t ch = 0, pre = 0, pol = 0;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH ||
+            !json_get_int(body, "preamp_db_x10", pre)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_PREAMP_PARAMS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "polarity", pol);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_STAGE_PREAMP;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(pol & 1);
+            cmd.param_i32[0] = static_cast<int32_t>(pre);
             chrono_cmd_enqueue(bus_, cmd);
         }
         queue_http_response(c, 200, "OK", "application/json",
-                            "{\"ok\":true,\"pfl_channel\":" + std::to_string(ch) + "}", keep_alive);
+                            "{\"ok\":true,\"ch\":" + std::to_string(ch) + ",\"preamp_db_x10\":" + std::to_string(pre) +
+                            ",\"recommended_studio_trim_comp_db_x10\":" + std::to_string(-pre) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/split_tap") {
+        int64_t ch = 0, tap = 0;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH ||
+            !json_get_int(body, "tap_mode", tap)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_TAP_PARAMS\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_SPLIT_TAP;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(tap ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"ch\":" + std::to_string(ch) + ",\"tap_mode\":" + std::to_string(tap ? 1 : 0) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/stage_fader") {
+        int64_t ch = 0, fad = 0, mut = 0;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_FADER_PARAMS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "fader_db_x10", fad);
+        json_get_int(body, "muted", mut);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_STAGE_FADER;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(mut ? 1 : 0);
+            cmd.param_i32[0] = static_cast<int32_t>(fad);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/eq") {
+        int64_t ch = 0, band = 0, freq = 1000, gain = 0, q = 100, type = 0, on = 1;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= 64) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_EQ_PARAMS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "band", band);
+        json_get_int(body, "freq_hz", freq);
+        json_get_int(body, "gain_x10", gain);
+        json_get_int(body, "q_x100", q);
+        json_get_int(body, "type", type);
+        json_get_int(body, "on", on);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_EQ_BAND;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(band, 0, 7));
+            cmd.param_u32[2] = static_cast<uint32_t>(std::clamp<int64_t>(freq, 20, 20000));
+            cmd.param_u32[3] = static_cast<uint32_t>((type & 0xFF) | ((on ? 1 : 0) << 8));
+            cmd.param_i32[0] = static_cast<int32_t>(gain);
+            cmd.param_i32[1] = static_cast<int32_t>(q);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/comp") {
+        int64_t ch = 0, on = 1, mode = 0, th = -180, rat = 40;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= 64) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_COMP_PARAMS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "on", on);
+        json_get_int(body, "mode", mode);
+        json_get_int(body, "thresh_x10", th);
+        json_get_int(body, "ratio_x10", rat);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_COMP;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(on ? 1 : 0);
+            cmd.param_u32[2] = static_cast<uint32_t>(mode & 1);
+            cmd.param_i32[0] = static_cast<int32_t>(th);
+            cmd.param_i32[1] = static_cast<int32_t>(rat);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/clean") {
+        int64_t ch = 0, dehum = 1, hz60 = 0, hpf = 80;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CLEAN_PARAMS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "dehum_on", dehum);
+        json_get_int(body, "dehum_60hz", hz60);
+        json_get_int(body, "hpf_hz", hpf);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_DEHUM_HPF;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(dehum ? 1 : 0);
+            cmd.param_u32[2] = static_cast<uint32_t>(hz60 ? 1 : 0);
+            cmd.param_u32[3] = static_cast<uint32_t>(std::clamp<int64_t>(hpf, 0, 400));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/kill_feedback") {
+        int64_t ch = 0, hz = 1000;
+        json_get_int(body, "ch", ch);
+        json_get_int(body, "freq_hz", hz);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_KILL_FEEDBACK;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(ch, 0, 63));
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(hz, 80, 16000));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/hot_spare") {
+        int64_t ch = 0, use_b = 0;
+        json_get_int(body, "ch", ch);
+        json_get_int(body, "use_b", use_b);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_HOT_SPARE;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(ch, 0, 255));
+            cmd.param_u32[1] = static_cast<uint32_t>(use_b ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/split_stream") {
+        std::string dip;
+        int64_t port = 50210, en = 1;
+        json_get_string(body, "dest_ip", dip);
+        json_get_int(body, "dest_port", port);
+        json_get_int(body, "enable", en);
+        struct in_addr ina{};
+        if (en && (dip.empty() || ::inet_pton(AF_INET, dip.c_str(), &ina) != 1)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_DEST_IP\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_SPLIT_DEST;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = ina.s_addr;
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(port, 1024, 65535));
+            cmd.param_u32[2] = static_cast<uint32_t>(en ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/recorder") {
+        std::string act = "arm";
+        int64_t pr = 30;
+        json_get_string(body, "action", act);
+        json_get_int(body, "preroll_sec", pr);
+        uint32_t st = CHRONO_REC_PREROLL_ARMED;
+        if (act == "start")     st = CHRONO_REC_RECORDING;
+        else if (act == "stop") st = CHRONO_REC_STOPPED;
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_REC_TRANSPORT;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = st;
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(pr, 1, 30));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"action\":\"" + json_escape(act) + "\"}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/test_source") {
+        int64_t mode = 0, act_ch = 256;
+        json_get_int(body, "mode", mode);
+        json_get_int(body, "active_ch", act_ch);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_TEST_SOURCE;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(mode, 0, 2));
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(act_ch, 1, 256));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
         return;
     }
 
@@ -2495,7 +2903,7 @@ void ChronoRemoted::on_client_readable(int fd) {
         }
         c.rx_buf.append(reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
 
-        if (c.mode == ConnMode::WEBSOCKET) {
+        if (c.mode == ConnMode::WEBSOCKET || c.mode == ConnMode::WEBSOCKET_PFL) {
             consume_ws_frames(c);
             if (conns_.find(fd) == conns_.end()) return;
             continue;

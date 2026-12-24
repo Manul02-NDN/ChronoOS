@@ -110,10 +110,16 @@ static int run_cmd_wait(char *const argv[]) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-static pid_t spawn_daemon(const char *log_path, char *const argv[]) {
+static pid_t spawn_daemon_with_mask(const char *log_path, char *const argv[], int allow_all_cores) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        if (allow_all_cores) {
+            cpu_set_t all;
+            CPU_ZERO(&all);
+            for (int c = 0; c < 12; c++) CPU_SET(c, &all);
+            sched_setaffinity(0, sizeof(all), &all);
+        }
         setsid();
         int null_fd = open("/dev/null", O_RDONLY);
         if (null_fd >= 0) {
@@ -130,6 +136,10 @@ static pid_t spawn_daemon(const char *log_path, char *const argv[]) {
         _exit(127);
     }
     return pid;
+}
+
+static pid_t spawn_daemon(const char *log_path, char *const argv[]) {
+    return spawn_daemon_with_mask(log_path, argv, 0);
 }
 
 static void parse_cmdline(char *slot_out, size_t slot_sz, int *is_trial, int *sim_fault) {
@@ -166,8 +176,8 @@ static void tune_rt_hardware_and_irqs(void) {
     write_str_file("/proc/sys/kernel/timer_migration", "0\n");
     write_str_file("/proc/sys/vm/swappiness", "0\n");
     write_str_file("/proc/sys/vm/stat_interval", "120\n");
-    write_str_file("/proc/sys/vm/dirty_background_bytes", "4194304\n");
-    write_str_file("/proc/sys/vm/dirty_bytes", "16777216\n");
+    write_str_file("/proc/sys/vm/dirty_background_bytes", "33554432\n");
+    write_str_file("/proc/sys/vm/dirty_bytes", "268435456\n");
     write_str_file("/sys/devices/virtual/workqueue/cpumask", "3\n");
     write_str_file("/sys/devices/system/cpu/intel_pstate/min_perf_pct", "100\n");
 
@@ -442,7 +452,7 @@ int main(int argc, char **argv) {
 
     const char *hname = "chrono-os";
     sethostname(hname, strlen(hname));
-    log_msg("=== ChronoOS Sovereign Supervisor v0.2.0-remote-plane Starting (Slot=%s, Trial=%d, SimFault=%d) ===",
+    log_msg("=== ChronoOS Sovereign Supervisor v0.3.0-stagebox-rt Starting (Slot=%s, Trial=%d, SimFault=%d) ===",
             slot, is_trial, sim_fault);
 
     /* 3. Open and arm Lynx Point iTCO_wdt hardware watchdog (/dev/watchdog0) */
@@ -519,13 +529,15 @@ int main(int argc, char **argv) {
         run_cmd_wait(cp_auth);
     }
 
-    /* 7. Launch supervised OpenSSH daemon, UDP discovery beacon, and chrono_remoted on Cores 0-1 */
+    /* 7. Launch supervised OpenSSH daemon, UDP discovery beacon, chrono_remoted (Cores 0-1) & chrono_audiod (Cores 2-11) */
     char *sshd_argv[]    = {"/usr/sbin/sshd", "-D", "-e", NULL};
     char *beacon_argv[]  = {"/usr/local/bin/chrono_beacon", NULL};
     char *remoted_argv[] = {"/usr/sbin/chrono_remoted", NULL};
+    char *audiod_argv[]  = {"/usr/sbin/chrono_audiod", NULL};
     pid_t sshd_pid       = spawn_daemon("/var/log/sshd.log", sshd_argv);
     pid_t beacon_pid     = spawn_daemon("/var/log/chrono_beacon.log", beacon_argv);
     pid_t remoted_pid    = -1;
+    pid_t audiod_pid     = -1;
     if (access("/usr/sbin/chrono_remoted", X_OK) == 0) {
         remoted_pid = spawn_daemon("/var/log/chrono_remoted.log", remoted_argv);
     }
@@ -550,7 +562,7 @@ int main(int argc, char **argv) {
             commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
             char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nVERSION=0.2.0-remote-plane\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     "STATE=HEALTHY\nVERSION=0.3.0-stagebox-rt\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
                      slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;
@@ -558,6 +570,11 @@ int main(int argc, char **argv) {
         }
         struct timespec ts = {0, 500000000L}; /* 500 ms */
         nanosleep(&ts, NULL);
+    }
+
+    if (access("/usr/sbin/chrono_audiod", X_OK) == 0) {
+        audiod_pid = spawn_daemon_with_mask("/var/log/chrono_audiod.log", audiod_argv, 1);
+        log_msg("Spawned Hard-RT chrono_audiod (pid=%d) on isolated Audio/Storage Cores 2-11.", (int)audiod_pid);
     }
 
     if (!health_committed) {
@@ -579,6 +596,9 @@ int main(int argc, char **argv) {
             } else if (dead == remoted_pid && !g_shutdown_action) {
                 log_msg("[SUPERVISOR] chrono_remoted exited; respawning...");
                 remoted_pid = spawn_daemon("/var/log/chrono_remoted.log", remoted_argv);
+            } else if (dead == audiod_pid && !g_shutdown_action) {
+                log_msg("[SUPERVISOR] chrono_audiod exited; respawning...");
+                audiod_pid = spawn_daemon_with_mask("/var/log/chrono_audiod.log", audiod_argv, 1);
             }
         }
 
@@ -595,6 +615,7 @@ int main(int argc, char **argv) {
 
     /* 10. Clean Graceful Shutdown / Reboot Sequence */
     log_msg("Initiating graceful %s...", (g_shutdown_action == 1) ? "POWEROFF" : "REBOOT");
+    if (audiod_pid > 0) kill(audiod_pid, SIGTERM);
     if (remoted_pid > 0) kill(remoted_pid, SIGTERM);
     if (sshd_pid > 0) kill(sshd_pid, SIGTERM);
     if (beacon_pid > 0) kill(beacon_pid, SIGTERM);

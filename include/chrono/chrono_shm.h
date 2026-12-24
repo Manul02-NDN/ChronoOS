@@ -3,13 +3,15 @@
  * Copyright (c) 2026 ChronoOS Project. Clean-Room C99 / C++20 Header (0 GPL/LGPL).
  *
  * Architectural Contract:
- *   - Connects Control/WAN Plane (Cores 0-1, chrono_remoted) with Hard-RT Audio
- *     Plane (Cores 4-9, ulac_hubd / BroadcastDAW / chrono_cyclictest) and Async
- *     Blackbox Storage Plane (Cores 10-11).
+ *   - Connects Control/WAN Plane (Cores 0-1, chrono_remoted) with NIC DMA & AoIP
+ *     Plane (Cores 2-3), Hard-RT Audio & Stage MixRack Plane (Cores 4-9, chrono_audiod),
+ *     and Async Blackbox Storage Plane (Cores 10-11).
  *   - Fixed size, 64-byte cache-line aligned, ZERO mutexes, ZERO heap allocations.
- *   - Telemetry Plane: 60-100 Hz SeqLock snapshot (wait-free writer, lock-free readers).
- *   - Control Plane  : Lock-free bounded MPSC Vyukov ring (256 x 64B command slots).
- *   - Audit Plane    : Lock-free monotonic event ring (128 x 192B structured events).
+ *   - System Telemetry Plane : 60 Hz SeqLock written by chrono_remoted (Cores 0-1).
+ *   - Audio & Tandem Split   : 60 Hz SeqLock written by chrono_audiod  (Cores 4-9).
+ *   - Remote PFL Audio Ring  : Lock-free SPSC ring (64 x 2048B ULAC-256 stereo frames).
+ *   - Control Command Plane  : Lock-free bounded MPSC Vyukov ring (256 x 64B slots).
+ *   - Audit Event Plane      : Lock-free monotonic event ring (128 x 192B events).
  */
 
 #ifndef CHRONO_SHM_H
@@ -31,7 +33,7 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00020000U           /* v0.2.0 */
+#define CHRONO_SHM_VERSION       0x00030000U           /* v0.3.0-stagebox-rt */
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -40,16 +42,18 @@
 #define CHRONO_AUX_QUICK_STEMS   32
 #define CHRONO_CMD_RING_CAPACITY 256
 #define CHRONO_EVT_RING_CAPACITY 128
+#define CHRONO_PFL_RING_CAPACITY 64
+#define CHRONO_PFL_MAX_FRAME_BYTES 2000
 
-/*RF64 260-ch 24-bit @ 48 kHz = 260 * 3 * 48000 = 37,440,000 bytes/sec */
+/* RF64 260-ch 24-bit @ 48 kHz = 260 * 3 * 48000 = 37,440,000 bytes/sec */
 #define CHRONO_RF64_260CH_BYTES_PER_SEC 37440000ULL
 
 /* Core Plane Roles */
 enum ChronoCorePlane {
     CHRONO_PLANE_CONTROL_WAN   = 0, /* Cores 0-1  : OS, chrono_remoted, WireGuard, SSH */
-    CHRONO_PLANE_NIC_DMA       = 1, /* Cores 2-3  : AoIP NIC DMA & packet queues */
-    CHRONO_PLANE_HARD_RT_AUDIO = 2, /* Cores 4-9  : Hard-RT Audio & DSP (SCHED_FIFO 92-98) */
-    CHRONO_PLANE_ASYNC_STORAGE = 3  /* Cores 10-11: NVMe XFS RF64 Blackbox & staging */
+    CHRONO_PLANE_NIC_DMA       = 1, /* Cores 2-3  : AoIP NIC DMA & ULAC-256 packet queues */
+    CHRONO_PLANE_HARD_RT_AUDIO = 2, /* Cores 4-9  : Hard-RT Stage MixRack & Digital Split */
+    CHRONO_PLANE_ASYNC_STORAGE = 3  /* Cores 10-11: NVMe XFS RF64 Blackbox & Pre-Roll */
 };
 
 /* WAN Route & NAT Traversal States */
@@ -65,7 +69,7 @@ enum ChronoNatState {
     CHRONO_NAT_RELAY_FALLBACK = 3
 };
 
-/* Phase-3 Audio Engine & Recorder States */
+/* Audio Engine & Recorder States */
 enum ChronoHubState {
     CHRONO_HUB_OFFLINE          = 0,
     CHRONO_HUB_STANDBY          = 1,
@@ -80,16 +84,42 @@ enum ChronoRecState {
     CHRONO_REC_MIRROR_FAULT  = 3
 };
 
+/* Digital Split Tap Point per Channel */
+enum ChronoSplitTapMode {
+    CHRONO_TAP_PRE_DSP    = 0, /* Bit-exact post Hot-Spare A/B, before Stage EQ/Comp/Fader */
+    CHRONO_TAP_POST_CLEAN = 1  /* Post 0-latency Stage HPF + Adaptive 50/60 Hz De-Hum */
+};
+
+/* Remote PFL Source Select */
+enum ChronoPflSourceType {
+    CHRONO_PFL_SRC_CHANNEL  = 0, /* Input channel 0..255 (mono -> stereo) */
+    CHRONO_PFL_SRC_STAGE_PA = 1, /* Stage Main PA L/R */
+    CHRONO_PFL_SRC_AUX_IEM  = 2, /* Musician Stereo Aux/IEM 1..16 */
+    CHRONO_PFL_SRC_CUE_BUS  = 3  /* Stage Engineer Cue / PFL L/R */
+};
+
 /* Control -> RT Command Opcodes */
 enum ChronoCmdOpcode {
-    CHRONO_CMD_NOP             = 0,
-    CHRONO_CMD_SET_ON_AIR_LOCK = 1, /* param_u32[0] = 0 or 1 */
-    CHRONO_CMD_SET_AUX_MASTER  = 2, /* param_u32[0] = bus (1..16), param_i32[0] = gain_x10 */
-    CHRONO_CMD_SET_AUX_SEND    = 3, /* param_u32[0] = bus (1..16), param_u32[1] = ch (0..31), param_i32[0] = gain_x10 */
-    CHRONO_CMD_SET_PFL_CHANNEL = 4, /* param_u32[0] = ch (0..255) */
-    CHRONO_CMD_SET_MATRIX_XP   = 5, /* param_u32[0] = src_ch, param_u32[1] = dst_ch, param_i32[0] = gain_x10 */
-    CHRONO_CMD_REC_TRANSPORT   = 6, /* param_u32[0] = ChronoRecState */
-    CHRONO_CMD_ENGINE_STOP     = 7  /* Blocked by 423 Locked when on_air_locked == 1 */
+    CHRONO_CMD_NOP              = 0,
+    CHRONO_CMD_SET_ON_AIR_LOCK  = 1,  /* param_u32[0] = 0 or 1 */
+    CHRONO_CMD_SET_AUX_MASTER   = 2,  /* param_u32[0] = bus (1..16), param_i32[0] = gain_x10 */
+    CHRONO_CMD_SET_AUX_SEND     = 3,  /* param_u32[0] = bus (1..16), param_u32[1] = ch (0..31), param_i32[0] = gain_x10 */
+    CHRONO_CMD_SET_PFL_CHANNEL  = 4,  /* param_u32[0] = ch (0..255) */
+    CHRONO_CMD_SET_MATRIX_XP    = 5,  /* param_u32[0] = src_ch, param_u32[1] = dst_ch, param_i32[0] = gain_x10 */
+    CHRONO_CMD_REC_TRANSPORT    = 6,  /* param_u32[0] = ChronoRecState (0=stop,1=arm,2=rec), param_u32[1] = preroll_sec */
+    CHRONO_CMD_ENGINE_STOP      = 7,  /* Blocked by 423 Locked when on_air_locked == 1 */
+    CHRONO_CMD_SET_STAGE_PREAMP = 8,  /* param_u32[0] = ch (0..255), param_i32[0] = preamp_db_x10, param_u32[1] = polarity */
+    CHRONO_CMD_SET_SPLIT_TAP    = 9,  /* param_u32[0] = ch (0..255), param_u32[1] = ChronoSplitTapMode */
+    CHRONO_CMD_SET_STAGE_FADER  = 10, /* param_u32[0] = ch (0..255), param_i32[0] = fader_db_x10, param_u32[1] = mute(0/1) */
+    CHRONO_CMD_SET_EQ_BAND      = 11, /* param_u32[0]=ch, [1]=band(0..7), [2]=freq_hz, [3]=type|on<<8; param_i32[0]=gain_x10, [1]=q_x100 */
+    CHRONO_CMD_SET_COMP         = 12, /* param_u32[0]=ch, [1]=on(0/1), [2]=mode; param_i32[0]=thresh_x10, [1]=ratio_x10 */
+    CHRONO_CMD_SET_DEHUM_HPF    = 13, /* param_u32[0]=ch, [1]=dehum_on, [2]=dehum_60hz, [3]=hpf_hz */
+    CHRONO_CMD_KILL_FEEDBACK    = 14, /* param_u32[0]=ch (0..255) */
+    CHRONO_CMD_SET_HOT_SPARE    = 15, /* param_u32[0]=ch (0..255), param_u32[1]=use_b(0/1) */
+    CHRONO_CMD_SET_PFL_CONFIG   = 16, /* param_u32[0]=src_type, [1]=src_idx, [2]=ulac_profile(0..3) */
+    CHRONO_CMD_SET_SPLIT_DEST   = 17, /* param_u32[0]=ipv4_netorder, [1]=udp_port, [2]=enable(0/1), [3]=profile(0..3) */
+    CHRONO_CMD_SET_TEST_SOURCE  = 18, /* param_u32[0]=mode(0=alsa/live,1=det_test_256ch,2=hum_test), [1]=active_ch */
+    CHRONO_CMD_SET_TIE_LINE     = 19  /* param_u32[0]=clip_ch_or_0, [1]=flags */
 };
 
 /* Event Severity */
@@ -127,7 +157,7 @@ typedef struct CHRONO_ALIGN64 ChronoRtJitterCell {
     uint8_t pad[96];
 } ChronoRtJitterCell;
 
-/* 60-100 Hz SeqLock Telemetry Snapshot Payload */
+/* 60-100 Hz SeqLock System Telemetry Snapshot Payload (written by chrono_remoted on Cores 0-1) */
 typedef struct ChronoTelemetryFrame {
     /* 1. System Passport & A/B Boot State */
     char     os_version[32];
@@ -197,7 +227,7 @@ typedef struct ChronoTelemetryFrame {
     uint64_t wg_rx_bytes;
     uint64_t wg_tx_bytes;
 
-    /* 4. Reserved Phase-3 256-Channel Audio, LUFS, Talent IEM & PFL Block */
+    /* 4. Mirrored Audio Summary for legacy consumers */
     uint8_t  ulac_hubd_state;      /* ChronoHubState */
     uint8_t  rf64_rec_state;       /* ChronoRecState */
     uint16_t active_audio_ch;      /* 0..256 */
@@ -213,6 +243,93 @@ typedef struct ChronoTelemetryFrame {
     int16_t  aux_master_gain_x10[CHRONO_MAX_AUX_BUSES];
     int16_t  aux_send_gain_x10[CHRONO_MAX_AUX_BUSES][CHRONO_AUX_QUICK_STEMS];
 } ChronoTelemetryFrame;
+
+/* Phase-3 Hard-RT Audio Plane & Tandem Split Manifest Snapshot (written by chrono_audiod on Cores 4-9) */
+typedef struct ChronoAudioState {
+    uint8_t  audiod_online;
+    uint8_t  hub_state;                 /* ChronoHubState */
+    uint8_t  rec_state;                 /* ChronoRecState */
+    uint8_t  alsa_clock_mode;           /* 0=MONOTONIC, 1=ALSA_MMAP_HW */
+    uint16_t active_audio_ch;           /* 0..256 */
+    uint16_t dsp_active_ch;             /* 0..256 (default 64) */
+    uint32_t sample_rate;               /* 48000 */
+    uint32_t block_samples;             /* 48 (1.000 ms @ 48 kHz) */
+    uint32_t stage_lookahead_samples;   /* Strictly 0 for Stage PA & Aux/IEM! */
+    uint32_t rt_alloc_count;            /* Strictly 0 inside RT cycle! */
+    uint32_t dsp_proc_us_avg;           /* Average 1 ms block DSP processing time (us) */
+    uint32_t dsp_proc_us_max;           /* Worst-case 1 ms block DSP processing time (us) */
+    uint32_t alsa_xruns;
+    uint32_t test_source_mode;          /* 0=live/ALSA, 1=deterministic 256ch, 2=50Hz hum+tone */
+    char     alsa_card_name[32];
+
+    /* 256-ch Ethernet Digital Split Transport (CPU 2-3, port 50210) */
+    uint8_t  split_tx_enabled;
+    uint8_t  split_profile;             /* 0=L0 Lossless */
+    uint16_t split_dest_port;           /* 50210 */
+    uint32_t split_active_channels;
+    uint64_t split_tx_packets;
+    uint64_t split_tx_bytes;
+    uint64_t split_tx_frames;
+    char     split_dest_ip[24];
+
+    /* RF64 Poly-WAV Blackbox + RAM Pre-Roll (CPU 10-11) */
+    uint32_t rf64_preroll_sec;          /* 15..60 (default 30) */
+    uint32_t rf64_chunk_max_us;         /* Worst-case 4 MiB write latency (us) */
+    uint32_t rf64_overruns;
+    uint32_t rf64_channels;             /* 260 */
+    uint64_t rf64_written_frames;
+    uint64_t rf64_written_bytes;
+    char     rf64_filename[64];
+
+    /* Remote PFL Stream Config */
+    uint8_t  pfl_src_type;              /* ChronoPflSourceType */
+    uint8_t  pfl_profile;               /* 0=L0, 1=L1, 2=L2, 3=L3 */
+    uint16_t pfl_src_idx;               /* 0..255 or Aux 1..16 */
+    uint32_t pfl_kbps;                  /* Live bitrate (kbps) */
+
+    /* Metering & Broadcast Loudness */
+    int16_t  stage_pa_peak_x10[2];      /* L/R peak dBFS * 10 */
+    int16_t  stage_pa_rms_x10[2];
+    int16_t  lufs_m_x10;
+    int16_t  lufs_s_x10;
+    int16_t  lufs_i_x10;
+    int16_t  true_peak_dbtp_x10;
+    int16_t  peak_dbfs_x10[CHRONO_MAX_AUDIO_CH];
+    int16_t  rms_dbfs_x10[CHRONO_MAX_AUDIO_CH];
+    int16_t  split_peak_dbfs_x10[CHRONO_MAX_AUDIO_CH]; /* Post-tap Studio Split level */
+
+    /* 16 x Stereo Aux / IEM Mixers */
+    int16_t  aux_master_gain_x10[CHRONO_MAX_AUX_BUSES];
+    int16_t  aux_send_gain_x10[CHRONO_MAX_AUX_BUSES][CHRONO_AUX_QUICK_STEMS];
+
+    /* Tandem Split Manifest (60 Hz Stage <-> Studio Synchronization) */
+    uint32_t manifest_revision;
+    uint32_t clip_alert_count;
+    int16_t  stage_preamp_db_x10[CHRONO_MAX_AUDIO_CH];
+    int16_t  ref_preamp_db_x10[CHRONO_MAX_AUDIO_CH];
+    int16_t  studio_trim_comp_db_x10[CHRONO_MAX_AUDIO_CH]; /* -(stage_preamp - ref_preamp) */
+    int16_t  stage_fader_db_x10[CHRONO_MAX_AUDIO_CH];
+    uint8_t  tap_mode[CHRONO_MAX_AUDIO_CH];                /* 0=TAP_PRE_DSP, 1=TAP_POST_CLEAN */
+    uint8_t  hot_spare_active_b[CHRONO_MAX_AUDIO_CH];
+    uint8_t  stage_muted[CHRONO_MAX_AUDIO_CH];
+    uint8_t  adc_clip_alert[CHRONO_MAX_AUDIO_CH];
+    uint16_t feedback_notch_hz[CHRONO_MAX_AUDIO_CH][4];
+    char     channel_name[CHRONO_MAX_AUDIO_CH][24];
+    char     tie_line_msg[128];
+} ChronoAudioState;
+
+/* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */
+typedef struct CHRONO_ALIGN64 ChronoPflSlot {
+    uint64_t frame_seq;
+    uint32_t sample_rate;
+    uint16_t frame_samples;        /* 96 samples (2.0 ms @ 48 kHz) */
+    uint16_t encoded_len;          /* Bytes in payload[0..encoded_len-1] */
+    uint8_t  profile;              /* 0..3 */
+    uint8_t  src_type;             /* ChronoPflSourceType */
+    uint16_t src_idx;
+    uint8_t  reserved[28];
+    uint8_t  payload[CHRONO_PFL_MAX_FRAME_BYTES];
+} ChronoPflSlot;
 
 /* 64-Byte Cache-Line Aligned Lock-Free Command Slot (Control -> RT) */
 typedef struct CHRONO_ALIGN64 ChronoCommandSlot {
@@ -247,12 +364,22 @@ typedef struct CHRONO_ALIGN64 ChronoSharedBus {
     uint32_t evt_capacity;
     uint8_t  header_pad[32];
 
-    /* Cache Line 1: SeqLock Sequence Counter (even = stable, odd = writer active) */
+    /* Cache Line 1: System Telemetry SeqLock (written by chrono_remoted on Cores 0-1) */
     CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) telemetry_seq;
     uint8_t  seqlock_pad[56];
-
-    /* Telemetry Payload */
     CHRONO_ALIGN64 ChronoTelemetryFrame telemetry;
+
+    /* Audio & Tandem Split SeqLock (written by chrono_audiod on Cores 4-9) */
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) audio_seq;
+    uint8_t  audio_seq_pad[56];
+    CHRONO_ALIGN64 ChronoAudioState audio;
+
+    /* Lock-Free SPSC Remote PFL ULAC-256 Ring (chrono_audiod -> chrono_remoted) */
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) pfl_write_pos;
+    uint8_t  pfl_w_pad[56];
+    CHRONO_ALIGN64 CHRONO_ATOMIC(uint64_t) pfl_read_pos;
+    uint8_t  pfl_r_pad[56];
+    CHRONO_ALIGN64 ChronoPflSlot pfl_ring[CHRONO_PFL_RING_CAPACITY];
 
     /* Per-Core Direct RT Jitter Mailboxes (Cores 0..15) */
     CHRONO_ALIGN64 ChronoRtJitterCell rt_jitter[CHRONO_MAX_CORES];
@@ -274,10 +401,11 @@ typedef struct CHRONO_ALIGN64 ChronoSharedBus {
 static_assert(sizeof(ChronoCommandSlot) == 64, "ChronoCommandSlot must be 64 bytes");
 static_assert(sizeof(ChronoEventEntry) == 192, "ChronoEventEntry must be 192 bytes");
 static_assert(sizeof(ChronoRtJitterCell) == 128, "ChronoRtJitterCell must be 128 bytes (2x cacheline pair)");
+static_assert(sizeof(ChronoPflSlot) == 2048, "ChronoPflSlot must be 2048 bytes");
 static_assert(alignof(ChronoSharedBus) == 64, "ChronoSharedBus must be 64-byte aligned");
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "uint64_t atomics must be hardware lock-free");
 
-/* Wait-free SeqLock Writer Helpers */
+/* Wait-free System Telemetry SeqLock Helpers */
 inline void chrono_seqlock_write_begin(ChronoSharedBus *bus, const ChronoTelemetryFrame &frame) noexcept {
     uint64_t s = bus->telemetry_seq.load(std::memory_order_relaxed);
     bus->telemetry_seq.store(s + 1ULL, std::memory_order_release);
@@ -287,21 +415,64 @@ inline void chrono_seqlock_write_begin(ChronoSharedBus *bus, const ChronoTelemet
     bus->telemetry_seq.store(s + 2ULL, std::memory_order_release);
 }
 
-/* Lock-free SeqLock Reader Helper */
 inline bool chrono_seqlock_read(const ChronoSharedBus *bus, ChronoTelemetryFrame &out, uint32_t max_spins = 64) noexcept {
     for (uint32_t i = 0; i < max_spins; ++i) {
         uint64_t s1 = bus->telemetry_seq.load(std::memory_order_acquire);
-        if ((s1 & 1ULL) != 0ULL) {
-            continue;
-        }
+        if ((s1 & 1ULL) != 0ULL) continue;
         out = bus->telemetry;
         std::atomic_thread_fence(std::memory_order_acquire);
         uint64_t s2 = bus->telemetry_seq.load(std::memory_order_acquire);
-        if (s1 == s2) {
-            return true;
-        }
+        if (s1 == s2) return true;
     }
     return false;
+}
+
+/* Wait-free Audio & Tandem Split SeqLock Helpers */
+inline void chrono_audio_write(ChronoSharedBus *bus, const ChronoAudioState &st) noexcept {
+    uint64_t s = bus->audio_seq.load(std::memory_order_relaxed);
+    bus->audio_seq.store(s + 1ULL, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    bus->audio = st;
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    bus->audio_seq.store(s + 2ULL, std::memory_order_release);
+}
+
+inline bool chrono_audio_read(const ChronoSharedBus *bus, ChronoAudioState &out, uint32_t max_spins = 64) noexcept {
+    for (uint32_t i = 0; i < max_spins; ++i) {
+        uint64_t s1 = bus->audio_seq.load(std::memory_order_acquire);
+        if ((s1 & 1ULL) != 0ULL) continue;
+        out = bus->audio;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t s2 = bus->audio_seq.load(std::memory_order_acquire);
+        if (s1 == s2) return true;
+    }
+    return false;
+}
+
+/* Lock-free SPSC Remote PFL Frame Push (chrono_audiod RT/encoder producer) */
+inline bool chrono_pfl_push(ChronoSharedBus *bus, const ChronoPflSlot &slot_in) noexcept {
+    uint64_t w = bus->pfl_write_pos.load(std::memory_order_relaxed);
+    uint64_t r = bus->pfl_read_pos.load(std::memory_order_acquire);
+    if ((w - r) >= CHRONO_PFL_RING_CAPACITY) {
+        return false; /* Consumer slow; drop oldest/skip without blocking RT! */
+    }
+    bus->pfl_ring[w & (CHRONO_PFL_RING_CAPACITY - 1U)] = slot_in;
+    bus->pfl_write_pos.store(w + 1ULL, std::memory_order_release);
+    return true;
+}
+
+/* Lock-free SPSC Remote PFL Frame Pop (chrono_remoted WebSocket consumer) */
+inline bool chrono_pfl_pop(ChronoSharedBus *bus, ChronoPflSlot &slot_out) noexcept {
+    uint64_t r = bus->pfl_read_pos.load(std::memory_order_relaxed);
+    uint64_t w = bus->pfl_write_pos.load(std::memory_order_acquire);
+    if (r == w) return false;
+    /* If reader lagged behind by > 8 frames, jump forward to stay live low-latency */
+    if ((w - r) > 8ULL) {
+        r = w - 2ULL;
+    }
+    slot_out = bus->pfl_ring[r & (CHRONO_PFL_RING_CAPACITY - 1U)];
+    bus->pfl_read_pos.store(r + 1ULL, std::memory_order_release);
+    return true;
 }
 
 /* Lock-free Vyukov Bounded MPSC Command Enqueue (0 mutexes) */
