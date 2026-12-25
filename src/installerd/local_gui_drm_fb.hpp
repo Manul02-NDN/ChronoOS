@@ -20,8 +20,16 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#if __has_include(<drm/drm.h>)
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
+#elif __has_include(<libdrm/drm.h>)
+#include <libdrm/drm.h>
+#include <libdrm/drm_mode.h>
+#else
+#include <drm.h>
+#include <drm_mode.h>
+#endif
 #include <fcntl.h>
 #include <linux/fb.h>
 #include <linux/input.h>
