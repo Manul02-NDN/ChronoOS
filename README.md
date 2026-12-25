@@ -18,6 +18,7 @@
 | **Hybrid Bootable Live-ISO (UEFI + Legacy BIOS)** | **[`chrono_os_installer.iso`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/chrono_os_installer.iso)** | Visual OS Installer (Local DRM/FB GUI + LAN Web `:8080`) & Live RAM Stagebox Trial (Ventoy / Rufus / BalenaEtcher / `dd` / IPMI / VM) |
 | **SHA-256 Checksums** | **[`SHA256SUMS.txt`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/SHA256SUMS.txt)** | Verify integrity of `.iso`, `.img`, `.ota`, and Windows Studio Tools |
 | **All Releases & Windows Tools** | **[GitHub Releases](https://github.com/Manul02-NDN/ChronoOS/releases)** | Versioned `.iso`, `.ota`, `.img`, and `ChronoOS-Windows-Studio-Tools.zip` |
+| **Windows Client Suite Installer (`v3.4.0`)** | **[`LanVid-Suite-v3.4.0-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-v3.4.0-Windows-x64-Setup.exe)** | One-Click Windows Installer: `CrossLink Studio v1.2.0`, `CrossLink ASIO (ULAC-256)`, `BroadcastDAW v4.4.0`, `obs-lanvid` & `ULLC-HE Video Suite` |
 
 ---
 
