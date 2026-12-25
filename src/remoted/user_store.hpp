@@ -54,6 +54,11 @@ struct UserRecord {
     uint64_t    created_unix        = 0;
 };
 
+struct ServiceTokenEntry {
+    std::string name;
+    std::string token;
+};
+
 class UserStore {
 public:
     static constexpr size_t   kMaxPendingRequests = 64;
@@ -152,6 +157,12 @@ public:
     }
 
     const std::vector<UserRecord> &all() const noexcept { return users_; }
+    const std::vector<ServiceTokenEntry> &service_tokens() const noexcept { return service_tokens_; }
+
+    void set_service_tokens(std::vector<ServiceTokenEntry> toks) {
+        service_tokens_ = std::move(toks);
+        (void)save_atomic();
+    }
 
     bool add_user(const UserRecord &rec) {
         if (find(rec.username) != nullptr) return false;
@@ -173,7 +184,12 @@ public:
     bool save_atomic() const {
         if (path_.empty()) return false;
         std::ostringstream js;
-        js << "{\"version\":1,\"kdf\":\"PBKDF2-HMAC-SHA256\",\"users\":[\n";
+        js << "{\"version\":2,\"kdf\":\"PBKDF2-HMAC-SHA256\",\"service_tokens\":{";
+        for (size_t i = 0; i < service_tokens_.size(); ++i) {
+            if (i > 0) js << ",";
+            js << "\"" << esc(service_tokens_[i].name) << "\":\"" << esc(service_tokens_[i].token) << "\"";
+        }
+        js << "},\"users\":[\n";
         for (size_t i = 0; i < users_.size(); ++i) {
             const auto &u = users_[i];
             if (i > 0) js << ",\n";
@@ -281,8 +297,9 @@ private:
         return !users_.empty();
     }
 
-    std::string             path_;
-    std::vector<UserRecord> users_;
+    std::string                    path_;
+    std::vector<UserRecord>        users_;
+    std::vector<ServiceTokenEntry> service_tokens_;
 };
 
 } /* namespace chrono::auth */

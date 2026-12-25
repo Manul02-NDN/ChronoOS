@@ -22,6 +22,7 @@
 
 #include "../../include/chrono/chrono_shm.h"
 #include "../../include/chrono/chrono_tandem.h"
+#include "../../include/chrono/chrono_version.h"
 #include "crypto_primitives.hpp"
 #include "ulac256_wasm_asset.hpp"
 #include "user_store.hpp"
@@ -72,7 +73,7 @@
 #include <vector>
 
 #ifndef CHRONO_OS_VERSION_STR
-#define CHRONO_OS_VERSION_STR "1.3.0-installer"
+#define CHRONO_OS_VERSION_STR CHRONO_VERSION_FULL
 #endif
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */
@@ -560,8 +561,6 @@ bool ChronoRemoted::init_shm() {
         }
         bus_->evt_write_seq.store(0ULL, std::memory_order_relaxed);
     }
-    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
-    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -700,19 +699,41 @@ bool ChronoRemoted::init_rbac() {
     }
     wan_shared_key_ = hex_sec.substr(0, 32);
 
-    /* Export deterministic pre-provisioned RBAC token manifest on /etc/chrono/rbac.json (0600) */
+    /* Bootstrap / load /etc/chrono/users.json once and consolidate service tokens into UserStore */
+    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
+    const std::string adm_tok  = mint_token(Role::ADMIN, 0, "root_admin");
+    const std::string eng_tok  = mint_token(Role::ENGINEER, 0, "foh_engineer");
+    const std::string tal3_tok = mint_token(Role::TALENT, 3, "talent_iem_aux3");
+    const std::string tal1_tok = mint_token(Role::TALENT, 1, "talent_iem_aux1");
+    const std::string obs_tok  = mint_token(Role::OBSERVER, 0, "wallboard_observer");
+    users_.set_service_tokens({
+        {"admin_token", adm_tok},
+        {"engineer_token", eng_tok},
+        {"talent_aux3_token", tal3_tok},
+        {"talent_aux1_token", tal1_tok},
+        {"observer_token", obs_tok},
+    });
+
+    /* Keep backward-compatible /etc/chrono/rbac.json mirror for legacy automation scripts */
     std::ostringstream js;
     js << "{\n"
-       << "  \"admin_token\": \"" << mint_token(Role::ADMIN, 0, "root_admin") << "\",\n"
-       << "  \"engineer_token\": \"" << mint_token(Role::ENGINEER, 0, "foh_engineer") << "\",\n"
-       << "  \"talent_aux3_token\": \"" << mint_token(Role::TALENT, 3, "talent_iem_aux3") << "\",\n"
-       << "  \"talent_aux1_token\": \"" << mint_token(Role::TALENT, 1, "talent_iem_aux1") << "\",\n"
-       << "  \"observer_token\": \"" << mint_token(Role::OBSERVER, 0, "wallboard_observer") << "\",\n"
+       << "  \"admin_token\": \"" << adm_tok << "\",\n"
+       << "  \"engineer_token\": \"" << eng_tok << "\",\n"
+       << "  \"talent_aux3_token\": \"" << tal3_tok << "\",\n"
+       << "  \"talent_aux1_token\": \"" << tal1_tok << "\",\n"
+       << "  \"observer_token\": \"" << obs_tok << "\",\n"
        << "  \"wan_coord_secret\": \"" << wan_shared_key_ << "\"\n"
        << "}\n";
     write_text_file("/etc/chrono/rbac.json", js.str(), 0600);
-    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
-    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
+
+    /* Ensure /etc/chrono/tandem.json (32-byte CSPL2 / CIEM2 / LAN MIDI2 HMAC-SHA256-64 session key) exists */
+    if (::access("/etc/chrono/tandem.json", R_OK) != 0) {
+        std::string seed_in = "CHRONO_TANDEM_CSPL2_KEY|" + hex_sec + "\n";
+        auto tdig = chrono::crypto::sha256(reinterpret_cast<const uint8_t *>(seed_in.data()), seed_in.size());
+        std::string thex = chrono::crypto::to_hex(tdig.data(), tdig.size());
+        write_text_file("/etc/chrono/tandem.json",
+                        "{\"hmac_required\":1,\"key_hex\":\"" + thex + "\"}\n", 0600);
+    }
     return true;
 }
 
@@ -783,8 +804,6 @@ bool ChronoRemoted::init_wireguard_and_network() {
 
     log_event(CHRONO_EVT_INFO, "WG_WAN_UP",
               "WireGuard wg0 online at " + wg_server_cidr_ + " (Cores 0-1 workqueue pinned)");
-    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
-    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -1787,9 +1806,6 @@ bool ChronoRemoted::init_listeners() {
         ev.data.fd = wan_fd_;
         ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wan_fd_, &ev);
     }
-
-    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
-    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 
@@ -2618,17 +2634,56 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << ",\"pfl_kbps\":" << aud.pfl_kbps
            << ",\"stage_pa_peak_x10\":[" << aud.stage_pa_peak_x10[0] << "," << aud.stage_pa_peak_x10[1] << "]"
            << ",\"stage_pa_rms_x10\":[" << aud.stage_pa_rms_x10[0] << "," << aud.stage_pa_rms_x10[1] << "]"
+           << ",\"lufs_m_x10\":" << aud.lufs_m_x10
+           << ",\"lufs_s_x10\":" << aud.lufs_s_x10
+           << ",\"lufs_i_x10\":" << aud.lufs_i_x10
+           << ",\"lra_lu_x10\":" << aud.lra_lu_x10
+           << ",\"true_peak_dbtp_x10\":" << aud.true_peak_dbtp_x10
+           << ",\"max_true_peak_dbtp_x10\":" << aud.max_true_peak_dbtp_x10
+           << ",\"cue_lufs_m_x10\":" << aud.cue_lufs_m_x10
+           << ",\"cue_lufs_s_x10\":" << aud.cue_lufs_s_x10
+           << ",\"cue_lufs_i_x10\":" << aud.cue_lufs_i_x10
+           << ",\"cue_true_peak_dbtp_x10\":" << aud.cue_true_peak_dbtp_x10
            << ",\"manifest_revision\":" << aud.manifest_revision
            << ",\"clip_alert_count\":" << aud.clip_alert_count
            << ",\"aoip_rx_packets\":" << aud.aoip_rx_packets
            << ",\"aoip_rx_frames\":" << aud.aoip_rx_frames
            << ",\"aoip_rx_fec_recovered\":" << aud.aoip_rx_fec_recovered
+           << ",\"aoip_rx_gaps\":" << aud.aoip_rx_gaps
+           << ",\"aoip_rx_in_gap\":" << static_cast<unsigned>(aud.aoip_rx_in_gap)
+           << ",\"aoip_rx_fill_samples\":" << aud.aoip_rx_fill_samples
+           << ",\"aoip_rx_pll_ppm\":" << aud.aoip_rx_pll_ppm
+           << ",\"aoip_rx_tl_relocks\":" << aud.aoip_rx_tl_relocks
+           << ",\"aoip_rx_tl_last_delta\":" << aud.aoip_rx_tl_last_delta
+           << ",\"aoip_rx_underruns\":" << aud.aoip_rx_underruns
+           << ",\"aoip_rx_exact_frames\":" << aud.aoip_rx_exact_frames
+           << ",\"aoip_rx_max_err\":" << aud.aoip_rx_max_err
+           << ",\"aoip_tx_pacing_us\":" << aud.aoip_tx_pacing_us
+           << ",\"clnk_session_active\":" << static_cast<unsigned>(aud.clnk_session_active)
+           << ",\"clnk_beacons_tx\":" << aud.clnk_beacons_tx
+           << ",\"clnk_peer_rx_port\":" << aud.clnk_peer_rx_port
+           << ",\"clnk_peer_name\":\"" << json_escape(aud.clnk_peer_name)
+           << "\",\"matrix_active_routes\":" << aud.matrix_active_routes
            << ",\"matrix_rcu_gen\":" << aud.matrix_rcu_gen
            << ",\"smpte_dual_path_enabled\":" << static_cast<unsigned>(aud.smpte_dual_path_enabled)
+           << ",\"smpte_single_nic_blocked\":" << static_cast<unsigned>(aud.smpte_single_nic_blocked)
            << ",\"smpte_drop_mask\":" << static_cast<unsigned>(aud.smpte_drop_mask)
            << ",\"smpte_path_a_pkts\":" << aud.smpte_path_a_pkts
            << ",\"smpte_path_b_pkts\":" << aud.smpte_path_b_pkts
            << ",\"smpte_dedup_merged\":" << aud.smpte_dedup_merged
+           << ",\"auth_hmac_required\":" << static_cast<unsigned>(aud.auth_hmac_required)
+           << ",\"auth_rejected_packets\":" << aud.auth_rejected_packets
+           << ",\"cspl2_tx_packets\":" << aud.cspl2_tx_packets
+           << ",\"cspl2_rx_cmds\":" << aud.cspl2_rx_cmds
+           << ",\"rf64_low_space_limit_mib\":" << aud.rf64_low_space_limit_mib
+           << ",\"rf64_free_mib\":" << aud.rf64_free_mib
+           << ",\"rf64_safe_stop_count\":" << aud.rf64_safe_stop_count
+           << ",\"uevent_hotplug_events\":" << aud.uevent_hotplug_events
+           << ",\"alsa_cap_channels\":" << static_cast<unsigned>(aud.alsa_cap_channels)
+           << ",\"alsa_play_channels\":" << static_cast<unsigned>(aud.alsa_play_channels)
+           << ",\"upper_out_peak_240_x10\":" << aud.upper_out_peak_240_x10
+           << ",\"upper_out_sample0_240\":" << aud.upper_out_sample0_240
+           << ",\"aoip_rx_sample0_250\":" << aud.aoip_rx_sample0_250
            << ",\"tie_line_studio_ptt\":" << static_cast<unsigned>(aud.tie_line_studio_ptt)
            << ",\"tie_line_stage_ptt\":" << static_cast<unsigned>(aud.tie_line_stage_ptt)
            << ",\"cue_dim_active\":" << static_cast<unsigned>(aud.cue_dim_active)
@@ -2655,10 +2710,18 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         int lim = (c.path == "/api/v1/audio/manifest") ? CHRONO_MAX_AUDIO_CH : 64;
         for (int ch = 0; ch < lim; ++ch) {
             if (ch) js << ",";
+            const uint32_t w = static_cast<uint32_t>(ch) >> 6;
+            const uint64_t b = 1ULL << (static_cast<uint32_t>(ch) & 63U);
+            const unsigned p48 = (aud.phantom_48v_mask[w] & b) ? 1U : 0U;
+            const unsigned pad = (aud.pad_on_mask[w] & b) ? 1U : 0U;
+            const unsigned phi = (aud.phase_inv_mask[w] & b) ? 1U : 0U;
             js << "{\"ch\":" << ch
                << ",\"name\":\"" << json_escape(aud.channel_name[ch])
                << "\",\"preamp_x10\":" << aud.stage_preamp_db_x10[ch]
                << ",\"trim_comp_x10\":" << aud.studio_trim_comp_db_x10[ch]
+               << ",\"phantom_48v\":" << p48
+               << ",\"pad_on\":" << pad
+               << ",\"phase_inv\":" << phi
                << ",\"fader_x10\":" << aud.stage_fader_db_x10[ch]
                << ",\"tap\":" << static_cast<unsigned>(aud.tap_mode[ch])
                << ",\"muted\":" << static_cast<unsigned>(aud.stage_muted[ch])
@@ -2896,13 +2959,15 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     }
 
     if (c.method == "POST" && c.path == "/api/v1/audio/preamp") {
-        int64_t ch = 0, pre = 0, pol = 0;
+        int64_t ch = 0, pre = 0, pol = 0, p48 = -1, pad = -1;
         if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH ||
             !json_get_int(body, "preamp_db_x10", pre)) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_PREAMP_PARAMS\"}", keep_alive);
             return;
         }
         json_get_int(body, "polarity", pol);
+        bool has_48v = json_get_int(body, "phantom_48v", p48);
+        bool has_pad = json_get_int(body, "pad_on", pad);
         if (bus_) {
             ChronoCommandSlot cmd{};
             cmd.opcode = CHRONO_CMD_SET_STAGE_PREAMP;
@@ -2912,10 +2977,52 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             cmd.param_u32[1] = static_cast<uint32_t>(pol & 1);
             cmd.param_i32[0] = static_cast<int32_t>(pre);
             chrono_cmd_enqueue(bus_, cmd);
+
+            if (has_48v || has_pad) {
+                ChronoAudioState cur{};
+                (void)chrono_audio_read(bus_, cur, 4U);
+                const uint32_t w = static_cast<uint32_t>(ch) >> 6;
+                const uint64_t b = 1ULL << (static_cast<uint32_t>(ch) & 63U);
+                const uint32_t cur48  = has_48v ? static_cast<uint32_t>(p48 != 0) : ((cur.phantom_48v_mask[w] & b) ? 1U : 0U);
+                const uint32_t curpad = has_pad ? static_cast<uint32_t>(pad != 0) : ((cur.pad_on_mask[w] & b) ? 1U : 0U);
+                ChronoCommandSlot cmd48{};
+                cmd48.opcode         = CHRONO_CMD_SET_CHANNEL_48V_PAD;
+                cmd48.actor_role     = static_cast<uint8_t>(c.claims.role);
+                cmd48.issued_mono_ns = mono_ns();
+                cmd48.param_u32[0]   = static_cast<uint32_t>(ch);
+                cmd48.param_u32[1]   = cur48;
+                cmd48.param_u32[2]   = curpad;
+                cmd48.param_u32[3]   = static_cast<uint32_t>(pol & 1);
+                chrono_cmd_enqueue(bus_, cmd48);
+            }
         }
         queue_http_response(c, 200, "OK", "application/json",
                             "{\"ok\":true,\"ch\":" + std::to_string(ch) + ",\"preamp_db_x10\":" + std::to_string(pre) +
                             ",\"recommended_studio_trim_comp_db_x10\":" + std::to_string(-pre) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/channel_48v_pad") {
+        int64_t ch = 0, p48 = 0, pad = 0, pol = 0;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CHANNEL\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "phantom_48v", p48);
+        json_get_int(body, "pad_on", pad);
+        json_get_int(body, "phase_inv", pol);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_CHANNEL_48V_PAD;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(ch);
+            cmd.param_u32[1]   = static_cast<uint32_t>(p48 != 0);
+            cmd.param_u32[2]   = static_cast<uint32_t>(pad != 0);
+            cmd.param_u32[3]   = static_cast<uint32_t>(pol != 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
         return;
     }
 
@@ -3130,11 +3237,177 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             cmd.opcode = CHRONO_CMD_SET_TEST_SOURCE;
             cmd.actor_role = static_cast<uint8_t>(c.claims.role);
             cmd.issued_mono_ns = mono_ns();
-            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(mode, 0, 2));
+            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(mode, 0, 5));
             cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(act_ch, 1, 256));
             chrono_cmd_enqueue(bus_, cmd);
         }
         queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/r128/reset") {
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_RESET_R128;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/recorder/low_space_limit") {
+        int64_t lim_mib = 512;
+        if (!json_get_int(body, "limit_mib", lim_mib)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_LIMIT_MIB\"}", keep_alive);
+            return;
+        }
+        if (frame_.on_air_locked && lim_mib > 4096) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_REC_LOW_MIB;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(std::clamp<int64_t>(lim_mib, 32, 1048576));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"limit_mib\":" + std::to_string(std::clamp<int64_t>(lim_mib, 32, 1048576)) + "}",
+                            keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/matrix_xp") {
+        int64_t src = 0, dst = 0, en = 1, g_x10 = 0;
+        if (!json_get_int(body, "src", src) || !json_get_int(body, "dst", dst) ||
+            src < 0 || src >= CHRONO_MATRIX_DIM || dst < 0 || dst >= CHRONO_MATRIX_DIM) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_MATRIX_XP\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "enable", en);
+        json_get_int(body, "gain_x10", g_x10);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_MATRIX_XP;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(src);
+            cmd.param_u32[1]   = static_cast<uint32_t>(dst);
+            cmd.param_u32[2]   = static_cast<uint32_t>(en ? 1 : 0);
+            cmd.param_i32[0]   = static_cast<int32_t>(g_x10);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/devices/hotplug_ctl") {
+        int64_t op = 2, card = 1, ch = 16;
+        json_get_int(body, "op", op);
+        json_get_int(body, "card", card);
+        json_get_int(body, "channels", ch);
+        if (frame_.on_air_locked && op == 0) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_ALSA_HOTPLUG_CTL;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(std::clamp<int64_t>(op, 0, 2));
+            cmd.param_u32[1]   = static_cast<uint32_t>(std::clamp<int64_t>(card, 0, 31));
+            cmd.param_u32[2]   = static_cast<uint32_t>(std::clamp<int64_t>(ch, 1, 64));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/aoip_rx_cfg") {
+        int64_t byp = 1, buf_x10 = 40, allow_single = 0;
+        json_get_int(body, "asrc_bypass", byp);
+        json_get_int(body, "buffer_ms_x10", buf_x10);
+        json_get_int(body, "allow_single_nic_2022_7", allow_single);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_AOIP_RX_CFG;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(byp != 0);
+            cmd.param_u32[1]   = static_cast<uint32_t>(std::clamp<int64_t>(buf_x10, 20, 200));
+            cmd.param_u32[2]   = static_cast<uint32_t>(allow_single != 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "GET" && c.path == "/api/v1/security/tandem-key") {
+        std::string tjs = read_text_file("/etc/chrono/tandem.json", 2048);
+        std::string khex;
+        int64_t req_h = 1;
+        json_get_string(tjs, "key_hex", khex);
+        json_get_int(tjs, "hmac_required", req_h);
+        ChronoAudioState aud{};
+        if (bus_) (void)chrono_audio_read(bus_, aud, 4U);
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"hmac_required\":" << (req_h ? "true" : "false")
+           << ",\"key_hex\":\"" << json_escape(khex) << "\""
+           << ",\"auth_rejected_packets\":" << aud.auth_rejected_packets
+           << ",\"cspl2_tx_packets\":" << aud.cspl2_tx_packets
+           << ",\"cspl2_rx_cmds\":" << aud.cspl2_rx_cmds << "}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/security/tandem-key") {
+        if (c.claims.role != Role::ADMIN) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ADMIN_REQUIRED\"}", keep_alive);
+            return;
+        }
+        std::string cur_js = read_text_file("/etc/chrono/tandem.json", 2048);
+        std::string khex;
+        int64_t req_h = 1, rot = 0;
+        json_get_string(cur_js, "key_hex", khex);
+        json_get_int(cur_js, "hmac_required", req_h);
+        json_get_int(body, "hmac_required", req_h);
+        json_get_int(body, "rotate", rot);
+        std::string req_key;
+        if (json_get_string(body, "key_hex", req_key)) {
+            uint8_t tmp[32];
+            if (!chrono::crypto::from_hex(req_key, tmp, 32)) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_KEY_HEX_32B\"}", keep_alive);
+                return;
+            }
+            khex = req_key;
+        } else if (rot != 0 || khex.size() != 64) {
+            uint8_t rnd[32];
+            fill_random(rnd, sizeof(rnd));
+            khex = chrono::crypto::to_hex(rnd, sizeof(rnd));
+        }
+        write_text_file("/etc/chrono/tandem.json.tmp",
+                        "{\"hmac_required\":" + std::string(req_h ? "1" : "0") +
+                        ",\"key_hex\":\"" + khex + "\"}\n", 0600);
+        ::rename("/etc/chrono/tandem.json.tmp", "/etc/chrono/tandem.json");
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_TANDEM_SECURITY;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(req_h ? 1 : 0);
+            cmd.param_u32[1]   = 1U;
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        log_event(CHRONO_EVT_SECURITY, "TANDEM_KEY_UPDATED",
+                  std::string("Updated CSPL2/CIEM2/MIDI2 HMAC-SHA256-64 policy hmac_required=") + (req_h ? "1" : "0"));
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"hmac_required\":" + std::string(req_h ? "true" : "false") +
+                            ",\"key_hex\":\"" + khex + "\"}", keep_alive);
         return;
     }
 
@@ -4191,8 +4464,6 @@ bool ChronoRemoted::init() {
     log_event(CHRONO_EVT_INFO, "REMOTED_READY",
               std::string("chrono_remoted v") + CHRONO_OS_VERSION_STR +
               " listening on :8080 (Cores 0-1 pinned, Ed25519 + SHA-256 self-test PASS)");
-    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
-    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
 }
 

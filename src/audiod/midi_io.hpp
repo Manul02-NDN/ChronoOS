@@ -520,6 +520,23 @@ public:
         sim_loss_pct_.store(sim_loss_pct > 50U ? 50U : sim_loss_pct, std::memory_order_relaxed);
     }
 
+    void set_hmac_security(const uint8_t *key32, bool hmac_required) noexcept {
+        if (key32 != nullptr) {
+            std::memcpy(hmac_key_, key32, 32U);
+            hmac_key_valid_ = true;
+            if (hmac_required) tx_ring_.set_auth_key(hmac_key_);
+            else               tx_ring_.clear_auth_key();
+        } else {
+            hmac_key_valid_ = false;
+            tx_ring_.clear_auth_key();
+        }
+        hmac_required_.store(hmac_required ? 1U : 0U, std::memory_order_release);
+    }
+
+    uint64_t auth_rejected() const noexcept {
+        return auth_rejected_.load(std::memory_order_relaxed);
+    }
+
     bool add_or_remove_static_peer(bool add, uint32_t ipv4_be, uint16_t port,
                                    uint16_t port_mask, uint8_t dir_flags) noexcept {
         if (port == 0U) port = chrono::midi_net::kLanMidiPort;
@@ -730,10 +747,17 @@ private:
             ssize_t r = ::recvfrom(udp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
                                    reinterpret_cast<struct sockaddr *>(&src), &slen);
             if (r <= 0) break;
+            const size_t pkt_len = static_cast<size_t>(r);
+            const bool req_auth  = (hmac_required_.load(std::memory_order_acquire) != 0U);
+            const uint8_t *kptr  = hmac_key_valid_ ? hmac_key_ : nullptr;
 
             /* 1) Check dynamic CMID Subscribe / Unsubscribe */
-            chrono::midi_net::SubPacket sp{};
-            if (chrono::midi_net::parse_sub_packet(buf, static_cast<size_t>(r), sp)) {
+            if (pkt_len >= 4U && std::memcmp(buf, "CMID", 4U) == 0) {
+                chrono::midi_net::SubPacket sp{};
+                if (!chrono::midi_net::parse_sub_packet(buf, pkt_len, sp, kptr, req_auth)) {
+                    auth_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                    continue;
+                }
                 handle_sub_packet(src, sp, now_ns / 1000000ULL);
                 continue;
             }
@@ -741,8 +765,13 @@ private:
             /* 2) Parse LVSP v1 MIDI2 (0x8) or CrossLink (0x5) incoming MIDI frame */
             chrono::midi_net::MidiFrameHeader hdr{};
             chrono::midi_net::MidiEventPacket evs[chrono::midi_net::kMaxEventsPerPacket]{};
-            if (!chrono::midi_net::parse_lvsp_midi_datagram(buf, static_cast<size_t>(r), hdr,
-                                                            evs, chrono::midi_net::kMaxEventsPerPacket)) {
+            if (!chrono::midi_net::parse_lvsp_midi_datagram(buf, pkt_len, hdr,
+                                                            evs, chrono::midi_net::kMaxEventsPerPacket,
+                                                            nullptr, kptr, req_auth)) {
+                if (req_auth && pkt_len >= 4U &&
+                    ((buf[0] == 'L' && buf[1] == 'V') || (buf[0] == 'C' && buf[1] == 'L'))) {
+                    auth_rejected_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 continue;
             }
             lan_rx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -824,7 +853,9 @@ private:
                 ack.client_id = sp.client_id;
                 std::snprintf(ack.name, sizeof(ack.name), "ChronoOS-Hub");
                 uint8_t ack_buf[chrono::midi_net::kSubPacketSize];
-                size_t an = chrono::midi_net::write_sub_packet(ack_buf, sizeof(ack_buf), ack);
+                const uint8_t *kptr = (hmac_key_valid_ && hmac_required_.load(std::memory_order_relaxed))
+                                          ? hmac_key_ : nullptr;
+                size_t an = chrono::midi_net::write_sub_packet(ack_buf, sizeof(ack_buf), ack, kptr);
                 (void)::sendto(udp_fd_, ack_buf, an, MSG_DONTWAIT,
                                reinterpret_cast<const struct sockaddr *>(&src), sizeof(src));
             }
@@ -863,7 +894,11 @@ private:
     std::atomic<uint64_t> lan_tx_events_{0};
     std::atomic<uint64_t> lan_rx_pkts_{0};
     std::atomic<uint64_t> lan_rx_events_{0};
+    std::atomic<uint64_t> auth_rejected_{0};
     std::atomic<uint32_t> unplug_panics_{0};
+    std::atomic<uint8_t>  hmac_required_{0};
+    bool                  hmac_key_valid_ = false;
+    uint8_t               hmac_key_[32]{};
 
     uint64_t last_tx_ms_   = 0;
     uint64_t last_hb_ms_   = 0;

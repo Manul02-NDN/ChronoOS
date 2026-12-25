@@ -19,7 +19,7 @@ namespace chrono::audio {
 
 struct SceneSnapshot {
     uint64_t magic = CHRONO_SHOW_MAGIC;
-    uint32_t version = 1U;
+    uint32_t version = 2U;
     uint32_t scene_id = 0U;
     int16_t  preamp_db_x10[CHRONO_MAX_AUDIO_CH]{};
     int16_t  fader_db_x10[CHRONO_MAX_AUDIO_CH]{};
@@ -43,7 +43,7 @@ inline void compute_snapshot_sha256(SceneSnapshot &snap, uint8_t out[32]) {
 
 inline bool save_snapshot_atomic(const char *path, SceneSnapshot &snap) {
     snap.magic   = CHRONO_SHOW_MAGIC;
-    snap.version = 1U;
+    snap.version = 2U;
     compute_snapshot_sha256(snap, snap.sha256);
 
     char tmp_path[256];
@@ -75,7 +75,7 @@ inline bool load_snapshot_verified(const char *path, SceneSnapshot &snap) {
         rem -= static_cast<size_t>(r);
     }
     ::close(fd);
-    if (snap.magic != CHRONO_SHOW_MAGIC || snap.version != 1U) return false;
+    if (snap.magic != CHRONO_SHOW_MAGIC || snap.version != 2U) return false;
     uint8_t expected[32]{};
     compute_snapshot_sha256(snap, expected);
     return chrono::crypto::ct_memeq(expected, snap.sha256, 32);

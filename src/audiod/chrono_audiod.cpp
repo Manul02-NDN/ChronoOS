@@ -1,20 +1,23 @@
 /*
- * ChronoOS Sovereign Hard-RT Audio Plane Daemon (chrono_audiod, v0.3.0-stagebox-rt)
+ * ChronoOS Sovereign Hard-RT Audio Plane Daemon (chrono_audiod, v1.4.0-unified)
  * Copyright (c) 2026 ChronoOS Project. Clean-Room C++20 (0 GPL/LGPL userspace libraries).
  *
  * Physical 12-Core Xeon E5-2670 v3 Isolation Topology:
- *   - Core 2       (SCHED_FIFO 84) : AoIP 256-ch ULAC-256 Container v3 + RAID-6 (34,32) TX,
- *                                    PTP-Lite clock server & 60 Hz Tandem Split Manifest UDP.
- *   - Core 3       (SCHED_FIFO 82) : Remote PFL 2-ch ULAC-256 (L0..L3) encoder -> SHM PFL ring.
+ *   - Core 2       (SCHED_FIFO 84) : AoIP 256x256 ULAC-256 Container v3 + RAID-6 (34,32) Duplex
+ *                                    (75 us Micro-Burst Pacing, CLNK v2 :50300/:50210 Discovery & Session,
+ *                                    ChronoRxMatrix -> PlayoutBuffer + timeline_lock + PI-PLL + Q24 ASRC,
+ *                                    PTP-Lite, SMPTE 2022-7 Physical-NIC Enforced, 60 Hz CSPL2 256-ch HMAC-64).
+ *   - Core 3       (SCHED_FIFO 82) : Remote PFL 2-ch ULAC-256 encoder -> SHM PFL ring, CIEM2 HMAC-64
+ *                                    0.50 ms (24-sample) 1+1 Twin-Tail ULAC-IEM, RawMIDI + LAN MIDI2 Hub,
+ *                                    and Kernel NETLINK_KOBJECT_UEVENT + 1..64 ch ALSA MMAP Duplex I/O.
  *   - Core 4       (SCHED_FIFO 92) : Hard-RT 1.000 ms (48-sample @ 48 kHz) Master Clock,
- *                                    ALSA Direct MMAP HAL (0 LGPL), Hot-Spare A/B, Digital Split,
- *                                    Stage Main PA / 16x Stereo Aux IEM / Cue summing & 60 Hz SHM.
- *   - Cores 5..8   (SCHED_FIFO 92) : 4 parallel Zero-Latency Stage MixRack DSP workers (64 ch:
- *                                    8-Band float64 ZDF EQ + 10th-Order Brickwall + Feedback Finder,
- *                                    Adaptive 50/60 Hz De-Hum, De-Bleed Gate, VCA/Opto Comp,
- *                                    64-ch Gain-Sharing Automixer; strictly 0 lookahead samples!).
+ *                                    Full 512x512 Sparse RCU Matrix (up to 4096 active routes),
+ *                                    Hot-Spare A/B, Digital Split, Stage PA / 16x Stereo Aux / Discrete Cue,
+ *                                    ITU-R BS.1770-4 / EBU R128 + 4x True-Peak & 60 Hz SeqLock SHM.
+ *   - Cores 5..8   (SCHED_FIFO 92) : 4 parallel Zero-Latency Stage MixRack DSP workers (64 ch, 0 lookahead).
  *   - Core 10      (SCHED_OTHER)   : Async Blackbox 260-ch RF64 Poly-WAV Writer on XFS /var/rec
- *                                    with continuous 30s (15..60s) RAM Pre-Roll in 64 GiB ECC RAM.
+ *                                    (Ch 1..256 Split, Ch 257..258 Stage PA L/R, Ch 259..260 Discrete Cue L/R)
+ *                                    with 30s ECC RAM Pre-Roll, Crash-Safe Journal & ENOSPC Low-Disk Guard.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -24,16 +27,19 @@
 #include "audio_hotplug.hpp"
 #include "chrono/chrono_shm.h"
 #include "chrono/chrono_tandem.h"
+#include "chrono/chrono_version.h"
 #include "chrono/system_profile.hpp"
 #include "midi_io.hpp"
 #include "midi_synth_rack.hpp"
 #include "rf64_salvage.hpp"
 #include "show_scenes.hpp"
 
+#include "test_signals.hpp"
 #include "ulac/ulac.h"
 #include "ulac_asrc.hpp"
 #include "ulac_fec.hpp"
 #include "ulac_packet.hpp"
+#include "ulac_playout.hpp"
 #include "ulac_rx_matrix.hpp"
 #include "ulac_udp_engine.hpp"
 
@@ -41,10 +47,13 @@
 #include "dsp/automix_duck.hpp"
 #include "dsp/broadcast_eq.hpp"
 #include "dsp/dynamics.hpp"
+#include "dsp/loudness_r128.hpp"
 #include "dsp/speech_clean.hpp"
 
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <linux/futex.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sched.h>
@@ -52,7 +61,9 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -106,22 +117,26 @@ __attribute__((noinline)) void operator delete[](void *p, std::size_t) noexcept 
 
 namespace {
 
-constexpr uint32_t kSampleRate     = 48000U;
-constexpr uint32_t kBlockSamples   = 48U;   /* 1.000 ms @ 48 kHz */
-constexpr uint32_t kNumChannels    = 256U;
-constexpr uint32_t kStageDspCh     = 64U;
-constexpr uint32_t kDspWorkers     = 4U;    /* Cores 5, 6, 7, 8 => 16 ch each */
-constexpr uint32_t kRecChannels    = 260U;  /* 256 inputs + Stage PA L/R + Cue L/R */
-constexpr uint32_t kRecFrameBytes  = kRecChannels * 3U; /* 780 bytes/sample @ 24-bit */
-constexpr uint32_t kRecBlockBytes  = kRecFrameBytes * kBlockSamples; /* 37,440 bytes / 1 ms */
-constexpr uint32_t kPreRollMaxSec  = 30U;   /* 30s = 30,000 blocks = 1.123 GiB in 64 GiB ECC RAM */
-constexpr uint32_t kPreRollBlocks  = kPreRollMaxSec * 1000U;
-constexpr uint32_t kAuxBuses       = CHRONO_MAX_AUX_BUSES;
-constexpr uint32_t kAuxQuickStems  = CHRONO_AUX_QUICK_STEMS;
-constexpr uint32_t kSplitRingSlots = 32U;
-constexpr uint32_t kRecRingSlots   = 128U;  /* 128 ms async lock-free queue to Core 10 */
-constexpr uint32_t kPflInSlots     = 32U;
-constexpr uint16_t kDefaultSplitPort = 50210U;
+constexpr uint32_t kSampleRate       = 48000U;
+constexpr uint32_t kBlockSamples     = 48U;   /* 1.000 ms @ 48 kHz */
+constexpr uint32_t kNumChannels      = 256U;
+constexpr uint32_t kStageDspCh       = 64U;
+constexpr uint32_t kDspWorkers       = 4U;    /* Cores 5, 6, 7, 8 => 16 ch each */
+constexpr uint32_t kRecChannels      = 260U;  /* 256 Split + Stage PA L/R (257-258) + Discrete Cue L/R (259-260) */
+constexpr uint32_t kRecFrameBytes    = kRecChannels * 3U; /* 780 bytes/sample @ 24-bit */
+constexpr uint32_t kRecBlockBytes    = kRecFrameBytes * kBlockSamples; /* 37,440 bytes / 1 ms */
+constexpr uint32_t kPreRollMaxSec    = 30U;   /* 30s = 30,000 blocks = 1.123 GiB in 64 GiB ECC RAM */
+constexpr uint32_t kPreRollBlocks    = kPreRollMaxSec * 1000U;
+constexpr uint32_t kAuxBuses         = CHRONO_MAX_AUX_BUSES;
+constexpr uint32_t kAuxQuickStems    = CHRONO_AUX_QUICK_STEMS;
+constexpr uint32_t kSplitRingSlots   = 32U;
+constexpr uint32_t kRecRingSlots     = 128U;  /* 128 ms async lock-free queue to Core 10 */
+constexpr uint32_t kPflInSlots       = 32U;
+constexpr uint16_t kDefaultSplitPort = CHRONO_PORT_SPLIT_TX_A;
+constexpr uint32_t kSplitStreamId    = 0x43485233U; /* "CHR3" */
+constexpr uint32_t kTxMicroBurstUs   = 75U;   /* Hardware 75 us micro-burst pacing for RTL8111H / GbE */
+constexpr uint32_t kRefLoopFrames    = 200U;  /* 9600 samples / 48 = 200 frames StudioHarmonicMix */
+constexpr int64_t  kLinkGapThreshNs  = 25000000LL; /* 25 ms silence -> PlayoutBuffer LINK_GAP */
 
 std::atomic<bool> g_stop{false};
 
@@ -181,6 +196,12 @@ inline int32_t float_to_i24(float x) noexcept {
     return static_cast<int32_t>(std::lrintf(x * 8388607.0f));
 }
 
+inline int32_t clamp_i24_val(int64_t x) noexcept {
+    if (x >  8388607LL) return  8388607;
+    if (x < -8388608LL) return -8388608;
+    return static_cast<int32_t>(x);
+}
+
 inline float i24_to_float(int32_t x) noexcept {
     return static_cast<float>(x) * (1.0f / 8388608.0f);
 }
@@ -190,6 +211,74 @@ inline void pack_i24_le(uint8_t *dst, int32_t s) noexcept {
     dst[0] = static_cast<uint8_t>(u & 0xFFU);
     dst[1] = static_cast<uint8_t>((u >> 8) & 0xFFU);
     dst[2] = static_cast<uint8_t>((u >> 16) & 0xFFU);
+}
+
+inline uint64_t fnv1a_i32(const int32_t *p, size_t n) noexcept {
+    uint64_t x = 1469598103934665603ULL;
+    for (size_t k = 0; k < n; ++k) {
+        x ^= static_cast<uint32_t>(p[k]);
+        x *= 0x100000001B3ULL;
+    }
+    return x;
+}
+
+inline bool hex_to_bytes32(const char *hex, uint8_t out[32]) noexcept {
+    for (int i = 0; i < 32; ++i) {
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        int hi = nib(hex[i * 2]);
+        int lo = nib(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+/* Query physical interface & MAC address for an IPv4 route destination (honest SMPTE 2022-7 check) */
+bool resolve_egress_nic_mac(uint32_t dst_ip_be, char *iface_out, size_t iface_cap, char *mac_out, size_t mac_cap) noexcept {
+    if (iface_cap > 0) iface_out[0] = '\0';
+    if (mac_cap > 0)   mac_out[0]   = '\0';
+    if (dst_ip_be == 0U) return false;
+
+    int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return false;
+    struct sockaddr_in dst{};
+    dst.sin_family      = AF_INET;
+    dst.sin_addr.s_addr = dst_ip_be;
+    dst.sin_port        = htons(CHRONO_PORT_SPLIT_TX_A);
+    struct sockaddr_in local{};
+    socklen_t llen = sizeof(local);
+    bool got_local = (::connect(s, reinterpret_cast<const struct sockaddr *>(&dst), sizeof(dst)) == 0) &&
+                     (::getsockname(s, reinterpret_cast<struct sockaddr *>(&local), &llen) == 0);
+    ::close(s);
+    if (!got_local) return false;
+
+    struct ifaddrs *ifa_head = nullptr;
+    if (::getifaddrs(&ifa_head) != 0) return false;
+    bool matched = false;
+    for (auto *ifa = ifa_head; ifa != nullptr; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        const auto *sin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_addr);
+        if (sin->sin_addr.s_addr == local.sin_addr.s_addr) {
+            std::snprintf(iface_out, iface_cap, "%s", ifa->ifa_name);
+            char mpath[128];
+            std::snprintf(mpath, sizeof(mpath), "/sys/class/net/%s/address", ifa->ifa_name);
+            if (FILE *mf = std::fopen(mpath, "r")) {
+                if (std::fgets(mac_out, static_cast<int>(mac_cap), mf)) {
+                    mac_out[strcspn(mac_out, "\r\n")] = '\0';
+                }
+                std::fclose(mf);
+            }
+            matched = true;
+            break;
+        }
+    }
+    ::freeifaddrs(ifa_head);
+    return matched;
 }
 
 /* Simple 2nd-order float64 ZDF HPF for TAP_POST_CLEAN (0 latency) */
@@ -204,7 +293,7 @@ struct CleanHpf {
         }
         cur_hz = hz;
         const double g = std::tan(3.14159265358979323846 * static_cast<double>(hz) / fs);
-        const double k = 1.4142135623730950488; /* Butterworth Q = 0.7071 */
+        const double k = 1.4142135623730950488;
         svf.a1 = 1.0 / (1.0 + g * (g + k));
         svf.a2 = g * svf.a1;
         svf.a3 = g * svf.a2;
@@ -222,43 +311,53 @@ struct CleanHpf {
 
 /* Per-channel Stage MixRack State (Zero Algorithmic Lookahead!) */
 struct StageChannel {
-    /* Shared Input & Digital Split */
-    int16_t preamp_db_x10      = 0;
-    int16_t ref_preamp_db_x10  = 0;
-    uint8_t polarity           = 0;
-    uint8_t tap_mode           = CHRONO_TAP_PRE_DSP;
-    uint8_t hot_spare_target_b = 0;
-    uint32_t hot_spare_xfade   = 0; /* 0..240 samples (5 ms cosine crossfade) */
+    int16_t  preamp_db_x10      = 0;
+    int16_t  ref_preamp_db_x10  = 0;
+    uint8_t  polarity           = 0;
+    uint8_t  phantom_48v        = 0;
+    uint8_t  pad_on             = 0;
+    uint8_t  tap_mode           = CHRONO_TAP_PRE_DSP;
+    uint8_t  hot_spare_target_b = 0;
+    uint32_t hot_spare_xfade    = 0;
 
-    /* Post-Clean 0-latency HPF + Adaptive De-Hum (shared with TAP_POST_CLEAN!) */
-    bool    dehum_on           = false;
-    bool    dehum_60hz         = false;
-    float   hpf_hz             = 0.0f;
+    bool                  dehum_on   = false;
+    bool                  dehum_60hz = false;
+    float                 hpf_hz     = 0.0f;
     CleanHpf              clean_hpf;
     daw::dsp::AdaptiveDeHum dehum;
 
-    /* Stage-only Zero-Latency DSP (NEVER touches TAP_PRE_DSP or TAP_POST_CLEAN!) */
     daw::dsp::BroadcastEqParams eq_params;
     daw::dsp::BroadcastEq       eq;
-    bool    gate_on            = false;
-    float   gate_thresh_db     = -45.0f;
+    bool                        gate_on        = false;
+    float                       gate_thresh_db = -45.0f;
     daw::dsp::DeBleedGate       gate;
     daw::dsp::CompParams        comp_params;
     daw::dsp::VcaOptoCompressor comp;
 
-    /* Stage Fader, Mute, Pan */
-    int16_t fader_db_x10       = 0;
-    uint8_t muted              = 0;
-    float   pan_l              = 0.70710678f;
-    float   pan_r              = 0.70710678f;
-    uint8_t automix_group      = 0; /* 0 = off, 1..4 = AMX A..D */
-    float   automix_weight_db  = 0.0f;
+    int16_t fader_db_x10      = 0;
+    uint8_t muted             = 0;
+    float   pan_l             = 0.70710678f;
+    float   pan_r             = 0.70710678f;
+    uint8_t automix_group     = 0;
+    float   automix_weight_db = 0.0f;
 
-    /* Metering */
-    float   peak_in            = 0.0f;
-    float   rms_in             = 0.0f;
-    float   peak_split         = 0.0f;
-    uint8_t clip_latched       = 0;
+    float   peak_in           = 0.0f;
+    float   rms_in            = 0.0f;
+    float   peak_split        = 0.0f;
+    uint8_t clip_latched      = 0;
+};
+
+/* Pre-allocated Sparse 512x512 RCU Matrix Route Entry & Plane (up to 4096 active routes, 0 RT alloc!) */
+struct SparseMatrixEntry {
+    uint16_t dst      = 0;   /* 0..63 Stage DSP, 64..255 Upper Out & Split, 256..511 Explicit Split TX 0..255 */
+    uint16_t src      = 0;   /* 0..255 Local Stage/ALSA/Synth, 256..511 AoIP Return RX 0..255 */
+    int16_t  gain_x10 = 0;   /* 0 = 0.0 dB bit-exact unity */
+    float    gain_lin = 1.0f;
+};
+
+struct SparseMatrixPlane {
+    uint32_t          count = 0;
+    SparseMatrixEntry entries[CHRONO_MAX_SPARSE_ROUTES]{};
 };
 
 /* Lock-free SPSC Transfer Slots */
@@ -279,19 +378,14 @@ struct PflInBlock {
     int32_t  aux_r[kAuxBuses][kBlockSamples];
 };
 
-struct AoipRxBlock {
-    uint64_t sample_seq;
-    int32_t  pcm_planar[kNumChannels * kBlockSamples];
-};
-
 struct IemSubSlot {
-    bool               active = false;
-    uint8_t            frame_samples = 24U; /* 24 (0.50 ms) or 48 (1.00 ms) */
-    uint8_t            profile = 2U;
+    bool               active        = false;
+    uint8_t            frame_samples = 24U;
+    uint8_t            profile       = 2U;
     struct sockaddr_in dst{};
-    uint64_t           last_seen_ns = 0;
-    uint32_t           seq = 0;
-    uint16_t           prev_len = 0;
+    uint64_t           last_seen_ns  = 0;
+    uint32_t           seq           = 0;
+    uint16_t           prev_len      = 0;
     uint8_t            prev_payload[512]{};
 };
 
@@ -300,10 +394,32 @@ struct RecBlock {
     uint8_t  packed_i24[kRecBlockBytes];
 };
 
+struct ClnkDiscoveredPeer {
+    bool     valid    = false;
+    uint32_t ip_be    = 0;
+    uint16_t rx_port  = CHRONO_PORT_SPLIT_TX_A;
+    uint64_t seen_ns  = 0;
+    char     name[32]{};
+};
+
 class ChronoAudiod {
 public:
     bool init() {
         if (!attach_shm()) return false;
+
+        /* Warm up static 4x True-Peak Kaiser-Sinc table & prepare EBU R128 meters BEFORE mlockall! */
+        (void)daw::dsp::true_peak_4x_table();
+        r128_pa_.prepare(kSampleRate);
+        r128_cue_.prepare(kSampleRate);
+
+        /* Pre-compute canonical 200-frame StudioHarmonicMix reference table (256 ch x 48 samples) for CLNK v2 verify_ok=1 */
+        ref_loop_.resize(kRefLoopFrames);
+        ref_hash_.resize(kRefLoopFrames);
+        for (uint32_t f = 0; f < kRefLoopFrames; ++f) {
+            ref_loop_[f] = ulac::test::generate_signal(ulac::test::SignalType::StudioHarmonicMix,
+                                                       kNumChannels, kBlockSamples, 24U, f);
+            ref_hash_[f] = fnv1a_i32(ref_loop_[f].data(), ref_loop_[f].size());
+        }
 
         /* Pre-allocate ALL DSP & transport buffers BEFORE mlockall() so rt_alloc_count == 0 */
         channels_ = std::make_unique<StageChannel[]>(kNumChannels);
@@ -332,47 +448,55 @@ public:
         automixer_.prepare(kSampleRate);
         for (auto &g : automix_groups_) g.reset();
 
-        /* Pre-allocate lock-free transfer rings & 30s RAM Pre-Roll (1.123 GiB in 64 GiB ECC RAM) */
+        /* Pre-allocate lock-free transfer rings, planar matrices & 30s RAM Pre-Roll */
         split_ring_.resize(kSplitRingSlots);
-        rx_return_ring_.resize(kSplitRingSlots);
         pfl_in_ring_.resize(kPflInSlots);
         rec_ring_.resize(kRecRingSlots);
         preroll_ring_.resize(static_cast<size_t>(kPreRollBlocks) * kRecBlockBytes);
         std::memset(preroll_ring_.data(), 0, preroll_ring_.size());
+        local_in_planar_.assign(kNumChannels * kBlockSamples, 0);
+        upper_out_planar_.assign(kNumChannels * kBlockSamples, 0);
+        rx_pop_scratch_.assign(kNumChannels * kBlockSamples, 0);
+        rx_dac_out_[0].assign(kNumChannels * kBlockSamples, 0);
+        rx_dac_out_[1].assign(kNumChannels * kBlockSamples, 0);
 
-        /* Initialize 512x512 Non-Blocking RCU Matrix (0..255 = Stage Physical, 256..511 = AoIP Return RX) */
+        /* Initialize 512x512 Non-Blocking Sparse RCU Matrix (0..255 Local -> 0..255 Out & 256..511 Split TX) */
         for (uint32_t d = 0; d < CHRONO_MATRIX_DIM; ++d) {
-            matrix_src_[d]      = static_cast<uint16_t>(d);
-            matrix_prev_src_[d] = static_cast<uint16_t>(d);
+            const uint16_t def_src = static_cast<uint16_t>(d < kNumChannels ? d : (d - kNumChannels));
+            matrix_src_[d]      = def_src;
+            matrix_prev_src_[d] = def_src;
             matrix_gain_x10_[d] = 0;
             matrix_xfade_[d]    = 0;
         }
+        extra_xp_count_ = 0;
+        rebuild_sparse_matrix_rcu();
+
         ::mkdir("/etc/chrono/scenes", 0755);
-        /* Crash-Safe RF64 Auto-Salvage on startup (truncates fallocate tail & patches ds64) */
+
+        /* Load / bootstrap Tandem HMAC-SHA256-64 shared session key (/etc/chrono/tandem.json) */
+        load_or_init_tandem_security();
+
+        /* Crash-Safe RF64 Auto-Salvage on startup */
         {
             auto salv = chrono::audio::salvage_unclosed_rf64("/var/rec");
             if (salv.salvaged_files > 0U && bus_) {
-                uint64_t seq = bus_->evt_write_seq.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-                ChronoEventEntry &e = bus_->evt_ring[(seq - 1ULL) & (CHRONO_EVT_RING_CAPACITY - 1U)];
-                e.timestamp_unix_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
-                e.level             = CHRONO_EVT_WARN;
-                std::snprintf(e.tag, sizeof(e.tag), "RF64_CRASH_SALVAGED");
-                std::snprintf(e.message, sizeof(e.message), "Salvaged %u unclosed RF64 file(s): %s (%llu frames)",
-                              salv.salvaged_files, salv.last_file,
-                              static_cast<unsigned long long>(salv.salvaged_frames));
-                e.seq.store(seq, std::memory_order_release);
+                push_audit_event(CHRONO_EVT_WARN, "RF64_CRASH_SALVAGED",
+                                 "Salvaged %u unclosed RF64 file(s): %s (%llu frames)",
+                                 salv.salvaged_files, salv.last_file,
+                                 static_cast<unsigned long long>(salv.salvaged_frames));
             }
         }
+
         /* Restore persistent non-volatile show if present & SHA-256 verified */
         chrono::audio::SceneSnapshot boot_show{};
         if (chrono::audio::load_snapshot_verified("/etc/chrono/active_show.chrshow", boot_show)) {
             apply_snapshot_immediate(boot_show, false);
             audio_state_.show_restored_on_boot = 1;
         }
-        /* Restore persistent Studio Split destination so cold reboots auto-resume 256-ch tandem! */
+        /* Restore persistent Studio Split destination */
         if (FILE *sf = std::fopen("/etc/chrono/split_dest.conf", "r")) {
             char ipbuf[64]{};
-            unsigned pt = 50210U, en = 0U, tm = 0U;
+            unsigned pt = kDefaultSplitPort, en = 0U, tm = 0U;
             if (std::fscanf(sf, "%63s %u %u %u", ipbuf, &pt, &en, &tm) >= 3 && en != 0U) {
                 struct in_addr ina{};
                 if (::inet_pton(AF_INET, ipbuf, &ina) == 1) {
@@ -380,7 +504,8 @@ public:
                     split_dest_port_.store(static_cast<uint16_t>(pt), std::memory_order_relaxed);
                     split_tx_enabled_.store(true, std::memory_order_release);
                     test_source_mode_.store(tm, std::memory_order_relaxed);
-                    std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip), "%s", ipbuf);
+                    std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip),
+                                  "%.*s", static_cast<int>(sizeof(audio_state_.split_dest_ip) - 1U), ipbuf);
                     audio_state_.split_dest_port  = static_cast<uint16_t>(pt);
                     audio_state_.split_tx_enabled = 1;
                     audio_state_.hub_state        = CHRONO_HUB_LOCKED_STREAMING;
@@ -388,11 +513,23 @@ public:
             }
             std::fclose(sf);
         }
-        audio_state_.scenes_saved_mask = chrono::audio::scan_saved_scenes_mask();
-        audio_state_.matrix_active_routes = CHRONO_MATRIX_DIM;
-        audio_state_.iem_frame_samples = 24U;
-        audio_state_.iem_twin_tail_enabled = 1;
-        audio_state_.smpte_path_b_port = CHRONO_PORT_SPLIT_TX_B;
+
+        struct utsname uts{};
+        if (::uname(&uts) == 0 && uts.nodename[0] != '\0') {
+            std::snprintf(hostname_, sizeof(hostname_), "%.*s",
+                          static_cast<int>(sizeof(hostname_) - 1U), uts.nodename);
+        } else {
+            std::snprintf(hostname_, sizeof(hostname_), "chrono-os");
+        }
+
+        audio_state_.scenes_saved_mask      = chrono::audio::scan_saved_scenes_mask();
+        audio_state_.matrix_active_routes   = CHRONO_MATRIX_DIM;
+        audio_state_.iem_frame_samples      = 24U;
+        audio_state_.iem_twin_tail_enabled  = 1;
+        audio_state_.smpte_path_b_port      = CHRONO_PORT_SPLIT_TX_B;
+        audio_state_.aoip_tx_pacing_us      = kTxMicroBurstUs;
+        audio_state_.cspl2_enabled          = 1U;
+        audio_state_.rf64_low_space_limit_mib = rf64_low_space_mib_.load(std::memory_order_relaxed);
 
         /* Pre-compute phase increments for test/pilot oscillators (0 std::sin in RT!) */
         for (uint32_t c = 0; c < kNumChannels; ++c) {
@@ -410,8 +547,10 @@ public:
         tone1k_cos_ = std::cos(w1k);
         tone1k_sin_ = std::sin(w1k);
 
-        /* Open Direct ALSA Kernel MMAP HAL (0 LGPL) */
-        if (alsa_.open_auto(kSampleRate, kBlockSamples)) {
+        /* Open Primary Direct ALSA Kernel MMAP HAL (0 LGPL) */
+        int master_card = 0;
+        if (alsa_.open_auto(kSampleRate, kBlockSamples, 64U)) {
+            master_card = alsa_.info().card_index;
             audio_state_.alsa_clock_mode = 1;
             std::snprintf(audio_state_.alsa_card_name, sizeof(audio_state_.alsa_card_name),
                           "%s (%s)", alsa_.info().card_name.c_str(), alsa_.info().dev_path.c_str());
@@ -419,7 +558,8 @@ public:
             audio_state_.alsa_clock_mode = 0;
             std::snprintf(audio_state_.alsa_card_name, sizeof(audio_state_.alsa_card_name), "CLOCK_MONOTONIC");
         }
-        hotplug_.init_pool(audio_state_.alsa_card_name, "PCI:card0:ALC897", alsa_.is_open() ? alsa_.info().channels : 2U);
+        hotplug_.init_pool(audio_state_.alsa_card_name, "PCI:card0:ALC897",
+                           alsa_.is_open() ? alsa_.info().channels : 2U, master_card);
         audio_state_.rawmidi_ready  = chrono::audio::AudioHotplugManager::check_rawmidi_ready() ? 1 : 0;
         audio_state_.usb_irq_pinned = (::access("/run/chrono_usb_irq_pinned", F_OK) == 0) ? 1 : 0;
         hotplug_.publish_to_state(audio_state_);
@@ -434,14 +574,14 @@ public:
         ucfg.profile       = ULAC_PROFILE_L0;
         ucfg.noise_shaping = ULAC_NS_NONE;
         ucfg.num_threads   = 1U;
-        split_pktz_.configure(ucfg, 0x43485233U /* "CHR3" */,
+        split_pktz_.configure(ucfg, kSplitStreamId,
                               ulac::transport::fec_media_bytes_for(ulac::transport::kChronoStdUdpBytes));
         split_fec_.reset();
 
         ulac::net::UdpEngineConfig ncfg{};
         ncfg.local_port       = kDefaultSplitPort;
-        ncfg.dscp             = 46U; /* DSCP EF */
-        ncfg.socket_buf_bytes = 4 * 1024 * 1024;
+        ncfg.dscp             = 46U;
+        ncfg.socket_buf_bytes = 8 * 1024 * 1024;
         ncfg.enable_dual_path = false;
         udp_tx_.open(ncfg);
 
@@ -454,7 +594,7 @@ public:
         ulac::net::UdpEngineConfig rxcfg_a{};
         rxcfg_a.local_port       = CHRONO_PORT_RETURN_RX_A;
         rxcfg_a.dscp             = 46U;
-        rxcfg_a.socket_buf_bytes = 4 * 1024 * 1024;
+        rxcfg_a.socket_buf_bytes = 8 * 1024 * 1024;
         udp_rx_a_.open(rxcfg_a);
 
         ulac::net::UdpEngineConfig rxcfg_b{};
@@ -463,35 +603,27 @@ public:
         rxcfg_b.socket_buf_bytes = 4 * 1024 * 1024;
         udp_rx_b_.open(rxcfg_b);
 
-        rx_matrix_.configure(kNumChannels, kBlockSamples, 24U, true, false, false, 16U, 512U);
+        /* Pre-allocate canonical libulac256 v1.9.0-unified AoIP Return RX chain (0 RT alloc!) */
+        rx_matrix_.configure(kNumChannels, kBlockSamples, 24U, true, false, true, 16U, 512U,
+                             ulac::transport::kFecStdSymStride, kSampleRate);
+        const uint32_t target_delay = 4U * kBlockSamples; /* 4.0 ms LOCKED GbE target */
+        rx_playout_.configure(kNumChannels, kBlockSamples, 24U, ULAC_BUFFER_LOCKED,
+                              target_delay, 2U * kBlockSamples, 20U * kBlockSamples,
+                              /*clock_sync_disabled=*/true, 2048U, kSampleRate);
+        audio_state_.aoip_rx_asrc_bypass = 1U;
         rx_dedup_.reset();
 
-        iem_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (iem_fd_ >= 0) {
-            int one = 1;
-            ::setsockopt(iem_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            int tos = 46 << 2;
-            ::setsockopt(iem_fd_, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
-            struct sockaddr_in ib{};
-            ib.sin_family      = AF_INET;
-            ib.sin_addr.s_addr = htonl(INADDR_ANY);
-            ib.sin_port        = htons(CHRONO_PORT_ULAC_IEM);
-            (void)::bind(iem_fd_, reinterpret_cast<const struct sockaddr *>(&ib), sizeof(ib));
-        }
+        /* Open CLNK v2 Discovery UDP :50300 + LVSP Discovery :5028 sockets */
+        clnk_disc_fd_ = open_nonblock_udp(CHRONO_PORT_CLNK_DISC, true);
+        lvsp_disc_fd_ = open_nonblock_udp(CHRONO_PORT_LVSP_DISC, true);
+        iem_fd_       = open_nonblock_udp(CHRONO_PORT_ULAC_IEM, false, true);
+        manifest_fd_  = open_nonblock_udp(CHRONO_PORT_MANIFEST, false, false);
 
-        manifest_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-        if (manifest_fd_ >= 0) {
-            int one = 1;
-            ::setsockopt(manifest_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            struct sockaddr_in mb{};
-            mb.sin_family      = AF_INET;
-            mb.sin_addr.s_addr = htonl(INADDR_ANY);
-            mb.sin_port        = htons(kDefaultSplitPort + 1U);
-            (void)::bind(manifest_fd_, reinterpret_cast<const struct sockaddr *>(&mb), sizeof(mb));
-        }
+        tx_session_id_ = static_cast<uint32_t>((mono_ns() ^ 0x5A17C3E9ULL) & 0x7FFFFFFFULL);
+        if (tx_session_id_ == 0U) tx_session_id_ = 1U;
 
         audio_state_.audiod_online           = 1;
-        audio_state_.hub_state               = CHRONO_HUB_STANDBY;
+        audio_state_.hub_state               = split_tx_enabled_.load() ? CHRONO_HUB_LOCKED_STREAMING : CHRONO_HUB_STANDBY;
         audio_state_.rec_state               = CHRONO_REC_PREROLL_ARMED;
         audio_state_.active_audio_ch         = kNumChannels;
         audio_state_.dsp_active_ch           = kStageDspCh;
@@ -499,7 +631,7 @@ public:
         audio_state_.block_samples           = kBlockSamples;
         audio_state_.stage_lookahead_samples = 0;
         audio_state_.rt_alloc_count          = 0;
-        audio_state_.split_dest_port         = kDefaultSplitPort;
+        audio_state_.split_dest_port         = split_dest_port_.load();
         sys_profile_                         = chrono::profile::load_system_profile("/etc/chrono/system_profile.json");
         rec_preroll_req_sec_.store(sys_profile_.rf64_preroll_sec, std::memory_order_relaxed);
         hotplug_.set_policy(static_cast<ChronoHotplugPolicy>(sys_profile_.default_auto_air_policy));
@@ -509,15 +641,17 @@ public:
         audio_state_.pfl_profile             = ULAC_PROFILE_L2;
         audio_state_.pfl_src_idx             = 0;
         std::snprintf(audio_state_.tie_line_msg, sizeof(audio_state_.tie_line_msg),
-                      "Stage MixRack, LAN MIDI Hub & 256-Voice ECC Synth Ready (0 ms lookahead)");
+                      "ChronoOS v" CHRONO_VERSION_FULL " Unified AoIP 512x512 Hub Ready (0 ms lookahead)");
 
-        /* Phase-6B: Initialize 256-Voice ECC RAM Multi-Sampler/Synth & RawMIDI + LAN MIDI Hub BEFORE mlockall/RT! */
+        /* Initialize 256-Voice ECC RAM Multi-Sampler/Synth & RawMIDI + LAN MIDI2 Hub BEFORE mlockall! */
         midi_synth_.init_preallocated();
         (void)midi_io_.init(static_cast<uint32_t>((mono_ns() ^ 0x43484D31ULL) & 0xFFFFFFFFULL));
+        midi_io_.set_hmac_security(tandem_key_, hmac_required_.load(std::memory_order_relaxed));
         audio_state_.rawmidi_ready = 1U;
         midi_io_.export_telemetry(audio_state_);
         midi_synth_.export_telemetry(audio_state_);
 
+        refresh_rec_free_space();
         chrono_audio_write(bus_, audio_state_);
 
         /* Lock current & future RAM pages into 64 GiB ECC DRAM */
@@ -526,7 +660,6 @@ public:
     }
 
     void run() {
-        /* Launch specialized physical-core worker threads */
         for (uint32_t w = 0; w < kDspWorkers; ++w) {
             dsp_threads_[w] = std::thread(&ChronoAudiod::dsp_worker_loop, this, w);
         }
@@ -538,7 +671,6 @@ public:
         /* Run Master 1.000 ms Audio Clock Loop on Core 4 (SCHED_FIFO 92) */
         master_rt_loop();
 
-        /* Clean shutdown */
         g_stop.store(true, std::memory_order_release);
         dsp_epoch_.fetch_add(1U, std::memory_order_release);
         futex_wake_all(dsp_epoch_);
@@ -557,12 +689,15 @@ public:
         if (rec_th.joinable())  rec_th.join();
         if (midi_th.joinable()) midi_th.join();
         midi_io_.close_all();
+        hotplug_.close_all();
 
         audio_state_.audiod_online = 0;
         audio_state_.hub_state     = CHRONO_HUB_OFFLINE;
         chrono_audio_write(bus_, audio_state_);
-        if (manifest_fd_ >= 0) ::close(manifest_fd_);
-        if (iem_fd_ >= 0)      ::close(iem_fd_);
+        if (manifest_fd_ >= 0)  ::close(manifest_fd_);
+        if (iem_fd_ >= 0)       ::close(iem_fd_);
+        if (clnk_disc_fd_ >= 0) ::close(clnk_disc_fd_);
+        if (lvsp_disc_fd_ >= 0) ::close(lvsp_disc_fd_);
         alsa_.close();
         udp_tx_.close();
         udp_tx_b_.close();
@@ -571,8 +706,86 @@ public:
     }
 
 private:
+    static int open_nonblock_udp(uint16_t port, bool allow_bcast, bool dscp_ef = false) noexcept {
+        int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) return -1;
+        int one = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (allow_bcast) {
+            (void)::setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+        }
+        if (dscp_ef) {
+            int tos = 46 << 2;
+            (void)::setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
+        }
+        struct sockaddr_in b{};
+        b.sin_family      = AF_INET;
+        b.sin_addr.s_addr = htonl(INADDR_ANY);
+        b.sin_port        = htons(port);
+        if (::bind(fd, reinterpret_cast<const struct sockaddr *>(&b), sizeof(b)) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    }
+
+    void push_audit_event(uint8_t level, const char *tag, const char *fmt, ...) noexcept
+        __attribute__((format(printf, 4, 5))) {
+        if (!bus_) return;
+        uint64_t seq = bus_->evt_write_seq.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        ChronoEventEntry &e = bus_->evt_ring[(seq - 1ULL) & (CHRONO_EVT_RING_CAPACITY - 1U)];
+        e.timestamp_unix_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
+        e.level             = level;
+        std::snprintf(e.tag, sizeof(e.tag), "%s", tag);
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(e.message, sizeof(e.message), fmt, ap);
+        va_end(ap);
+        e.seq.store(seq, std::memory_order_release);
+    }
+
+    void load_or_init_tandem_security() noexcept {
+        bool got_key = false;
+        bool req_hmac = true;
+        if (FILE *tf = std::fopen("/etc/chrono/tandem.json", "r")) {
+            char buf[512]{};
+            size_t nr = std::fread(buf, 1, sizeof(buf) - 1U, tf);
+            std::fclose(tf);
+            if (nr > 0) {
+                if (const char *hp = std::strstr(buf, "\"hmac_required\":")) {
+                    hp += 16;
+                    while (*hp == ' ') ++hp;
+                    req_hmac = (*hp == '1' || *hp == 't');
+                }
+                if (const char *kp = std::strstr(buf, "\"key_hex\":\"")) {
+                    kp += 11;
+                    if (std::strlen(kp) >= 64U && hex_to_bytes32(kp, tandem_key_)) {
+                        got_key = true;
+                    }
+                }
+            }
+        }
+        if (!got_key) {
+            /* Derive deterministic bootstrap key from /etc/chrono/rbac_hmac.key (or fallback seed) */
+            char rbuf[128]{"CHRONO_TANDEM_DEFAULT_BOOTSTRAP_SEED_V140"};
+            if (FILE *rf = std::fopen("/etc/chrono/rbac_hmac.key", "r")) {
+                (void)std::fgets(rbuf, sizeof(rbuf), rf);
+                std::fclose(rf);
+            }
+            chrono::tandem::detail::Sha256Mini h;
+            const char *dom = "CHRONO_TANDEM_CSPL2_KEY|";
+            h.update(reinterpret_cast<const uint8_t *>(dom), std::strlen(dom));
+            h.update(reinterpret_cast<const uint8_t *>(rbuf), std::strlen(rbuf));
+            h.finish(tandem_key_);
+        }
+        hmac_required_.store(req_hmac, std::memory_order_release);
+        audio_state_.auth_hmac_required = req_hmac ? 1U : 0U;
+        cspl2_replay_.reset();
+        ciem2_replay_.reset();
+        midi_io_.set_hmac_security(tandem_key_, req_hmac);
+    }
+
     bool attach_shm() {
-        /* Wait briefly if chrono_remoted is still initializing /dev/shm/chrono_bus_v1 */
         for (int attempt = 0; attempt < 50; ++attempt) {
             int fd = ::shm_open(CHRONO_SHM_PATH, O_RDWR, 0660);
             if (fd >= 0) {
@@ -595,7 +808,6 @@ private:
             struct timespec ts{0, 50000000L};
             ::nanosleep(&ts, nullptr);
         }
-        /* Standalone fallback: create bus if launched before chrono_remoted */
         int fd = ::shm_open(CHRONO_SHM_PATH, O_CREAT | O_RDWR, 0660);
         if (fd < 0) return false;
         if (::ftruncate(fd, static_cast<off_t>(sizeof(ChronoSharedBus))) != 0) { ::close(fd); return false; }
@@ -615,6 +827,51 @@ private:
         return true;
     }
 
+    /* Rebuild pre-allocated Sparse Active Route Table (up to 4096 active crosspoints, RCU swap, 0 heap alloc!) */
+    void rebuild_sparse_matrix_rcu() noexcept {
+        const uint32_t next_idx = 1U - active_matrix_plane_.load(std::memory_order_relaxed);
+        SparseMatrixPlane &pl   = sparse_planes_[next_idx];
+        uint32_t cnt = 0;
+
+        /* 1. Include non-identity primary routes across all 512 destinations (0..511) */
+        for (uint32_t dst = 0; dst < CHRONO_MATRIX_DIM && cnt < CHRONO_MAX_SPARSE_ROUTES; ++dst) {
+            const uint16_t src   = matrix_src_[dst];
+            const int16_t  g_x10 = matrix_gain_x10_[dst];
+            const bool is_identity = (dst < kNumChannels && src == dst && g_x10 == 0) ||
+                                     (dst >= kNumChannels && src == (dst - kNumChannels) && g_x10 == 0);
+            if (!is_identity) {
+                auto &e    = pl.entries[cnt++];
+                e.dst      = static_cast<uint16_t>(dst);
+                e.src      = src;
+                e.gain_x10 = g_x10;
+                e.gain_lin = (g_x10 == 0) ? 1.0f : db_to_lin(static_cast<float>(g_x10) * 0.1f);
+            }
+        }
+        /* 2. Include additional multi-crosspoint summing routes (CHRONO_CMD_SET_MATRIX_XP) */
+        for (uint32_t k = 0; k < extra_xp_count_ && cnt < CHRONO_MAX_SPARSE_ROUTES; ++k) {
+            pl.entries[cnt++] = extra_xps_[k];
+        }
+        pl.count = cnt;
+        active_matrix_plane_.store(next_idx, std::memory_order_release);
+        audio_state_.matrix_active_routes = CHRONO_MATRIX_DIM + extra_xp_count_;
+        audio_state_.matrix_rcu_gen++;
+    }
+
+    void set_channel_48v_pad_phase(uint32_t ch, bool p48, bool pad, bool ph) noexcept {
+        if (ch >= kNumChannels) return;
+        channels_[ch].phantom_48v = p48 ? 1U : 0U;
+        channels_[ch].pad_on      = pad ? 1U : 0U;
+        channels_[ch].polarity    = ph  ? 1U : 0U;
+        const uint32_t w = ch >> 6;
+        const uint64_t b = 1ULL << (ch & 63U);
+        if (p48) audio_state_.phantom_48v_mask[w] |= b; else audio_state_.phantom_48v_mask[w] &= ~b;
+        if (pad) audio_state_.pad_on_mask[w]      |= b; else audio_state_.pad_on_mask[w]      &= ~b;
+        if (ph)  audio_state_.phase_inv_mask[w]   |= b; else audio_state_.phase_inv_mask[w]   &= ~b;
+        audio_state_.manifest_revision++;
+        manifest_dirty_.store(true, std::memory_order_release);
+        mark_show_dirty();
+    }
+
     void process_commands() {
         ChronoCommandSlot cmd{};
         while (chrono_cmd_dequeue(bus_, cmd)) {
@@ -624,13 +881,24 @@ private:
                     if (ch < kNumChannels) {
                         int16_t p = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -120, 600));
                         channels_[ch].preamp_db_x10 = p;
-                        channels_[ch].polarity      = static_cast<uint8_t>(cmd.param_u32[1] & 1U);
+                        bool ph = (cmd.param_u32[1] & 1U) != 0U;
+                        channels_[ch].polarity = ph ? 1U : 0U;
+                        const uint32_t w = ch >> 6;
+                        const uint64_t b = 1ULL << (ch & 63U);
+                        if (ph) audio_state_.phase_inv_mask[w] |= b; else audio_state_.phase_inv_mask[w] &= ~b;
                         audio_state_.stage_preamp_db_x10[ch]     = p;
                         audio_state_.studio_trim_comp_db_x10[ch] = static_cast<int16_t>(-(p - channels_[ch].ref_preamp_db_x10));
                         audio_state_.manifest_revision++;
                         manifest_dirty_.store(true, std::memory_order_release);
                         mark_show_dirty();
                     }
+                    break;
+                }
+                case CHRONO_CMD_SET_CHANNEL_48V_PAD: {
+                    set_channel_48v_pad_phase(cmd.param_u32[0],
+                                              cmd.param_u32[1] != 0U,
+                                              cmd.param_u32[2] != 0U,
+                                              cmd.param_u32[3] != 0U);
                     break;
                 }
                 case CHRONO_CMD_SET_SPLIT_TAP: {
@@ -699,7 +967,6 @@ private:
                 case CHRONO_CMD_KILL_FEEDBACK: {
                     uint32_t ch = cmd.param_u32[0];
                     if (ch < kStageDspCh) {
-                        /* Place surgical Q=18 -24 dB notch at requested or detected frequency */
                         float hz = (cmd.param_u32[1] >= 80U && cmd.param_u32[1] <= 16000U)
                                        ? static_cast<float>(cmd.param_u32[1]) : 1000.0f;
                         for (uint32_t s = 0; s < daw::dsp::kFbNotches; ++s) {
@@ -760,20 +1027,22 @@ private:
                     break;
                 }
                 case CHRONO_CMD_SET_SPLIT_DEST: {
+                    const bool en = (cmd.param_u32[2] != 0U);
+                    split_manual_pin_.store(en, std::memory_order_relaxed);
                     split_dest_ip_be_.store(cmd.param_u32[0], std::memory_order_relaxed);
                     uint16_t port = (cmd.param_u32[1] > 0U && cmd.param_u32[1] <= 65535U)
                                         ? static_cast<uint16_t>(cmd.param_u32[1]) : kDefaultSplitPort;
                     split_dest_port_.store(port, std::memory_order_relaxed);
-                    split_tx_enabled_.store(cmd.param_u32[2] != 0U, std::memory_order_release);
+                    split_tx_enabled_.store(en, std::memory_order_release);
                     struct in_addr ina{};
                     ina.s_addr = cmd.param_u32[0];
                     char ipbuf[INET_ADDRSTRLEN]{};
                     ::inet_ntop(AF_INET, &ina, ipbuf, sizeof(ipbuf));
-                    std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip), "%s", ipbuf);
+                    std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip),
+                                  "%.*s", static_cast<int>(sizeof(audio_state_.split_dest_ip) - 1U), ipbuf);
                     audio_state_.split_dest_port  = port;
-                    audio_state_.split_tx_enabled = (cmd.param_u32[2] != 0U) ? 1 : 0;
-                    audio_state_.hub_state        = (cmd.param_u32[2] != 0U)
-                                                        ? CHRONO_HUB_LOCKED_STREAMING : CHRONO_HUB_STANDBY;
+                    audio_state_.split_tx_enabled = en ? 1U : 0U;
+                    audio_state_.hub_state        = en ? CHRONO_HUB_LOCKED_STREAMING : CHRONO_HUB_STANDBY;
                     split_dest_dirty_.store(true, std::memory_order_release);
                     rec_notify_.fetch_add(1U, std::memory_order_release);
                     futex_wake_all(rec_notify_);
@@ -789,6 +1058,14 @@ private:
                     futex_wake_all(rec_notify_);
                     break;
                 }
+                case CHRONO_CMD_SET_REC_LOW_MIB: {
+                    uint32_t lim = std::clamp<uint32_t>(cmd.param_u32[0], 32U, 1048576U);
+                    rf64_low_space_mib_.store(lim, std::memory_order_release);
+                    audio_state_.rf64_low_space_limit_mib = lim;
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                    break;
+                }
                 case CHRONO_CMD_SET_TEST_SOURCE: {
                     test_source_mode_.store(cmd.param_u32[0], std::memory_order_relaxed);
                     uint32_t act = (cmd.param_u32[1] >= 1U && cmd.param_u32[1] <= kNumChannels)
@@ -796,6 +1073,12 @@ private:
                     test_active_ch_.store(act, std::memory_order_relaxed);
                     audio_state_.test_source_mode = cmd.param_u32[0];
                     audio_state_.active_audio_ch  = static_cast<uint16_t>(act);
+                    /* Bump CLNK session_id so CrossLink peer re-syncs verify_ok cleanly */
+                    tx_session_id_.fetch_add(1U, std::memory_order_relaxed);
+                    break;
+                }
+                case CHRONO_CMD_RESET_R128: {
+                    r128_reset_gen_.fetch_add(1U, std::memory_order_relaxed);
                     break;
                 }
                 case CHRONO_CMD_SET_TIE_LINE: {
@@ -806,7 +1089,7 @@ private:
                     else { audio_state_.tie_line_studio_ptt = 0; audio_state_.tie_line_stage_ptt = 0; }
                     bool dim = (audio_state_.tie_line_studio_ptt || audio_state_.tie_line_stage_ptt);
                     audio_state_.cue_dim_active = dim ? 1 : 0;
-                    audio_state_.cue_dim_db_x10 = dim ? -200 : 0; /* Automatic -20.0 dB Cue Dim */
+                    audio_state_.cue_dim_db_x10 = dim ? -200 : 0;
                     audio_state_.manifest_revision++;
                     manifest_dirty_.store(true, std::memory_order_release);
                     break;
@@ -815,27 +1098,74 @@ private:
                     uint32_t dst = cmd.param_u32[0];
                     uint32_t src = cmd.param_u32[1];
                     if (dst < CHRONO_MATRIX_DIM && src < CHRONO_MATRIX_DIM) {
-                        if (matrix_src_[dst] != static_cast<uint16_t>(src)) {
+                        int16_t gx10 = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -900, 120));
+                        if (matrix_src_[dst] != static_cast<uint16_t>(src) || matrix_gain_x10_[dst] != gx10) {
                             matrix_prev_src_[dst] = matrix_src_[dst];
                             matrix_src_[dst]      = static_cast<uint16_t>(src);
-                            matrix_xfade_[dst]    = 240U; /* 5 ms cosine RCU crossfade */
-                            audio_state_.matrix_rcu_gen++;
+                            matrix_gain_x10_[dst] = gx10;
+                            matrix_xfade_[dst]    = (dst < kStageDspCh) ? 240U : 0U; /* 5 ms on FOH DSP, immediate bit-exact on digital split/upper */
+                            rebuild_sparse_matrix_rcu();
+                            mark_show_dirty();
                         }
-                        matrix_gain_x10_[dst] = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -900, 120));
-                        mark_show_dirty();
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SET_MATRIX_XP: {
+                    uint32_t src = cmd.param_u32[0];
+                    uint32_t dst = cmd.param_u32[1];
+                    bool     en  = (cmd.param_u32[2] != 0U);
+                    int16_t  gx10= static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -900, 120));
+                    if (src < CHRONO_MATRIX_DIM && dst < CHRONO_MATRIX_DIM) {
+                        /* Remove existing extra entry for (src, dst) if present */
+                        for (uint32_t i = 0; i < extra_xp_count_; ++i) {
+                            if (extra_xps_[i].src == src && extra_xps_[i].dst == dst) {
+                                extra_xps_[i] = extra_xps_[--extra_xp_count_];
+                                break;
+                            }
+                        }
+                        if (en && extra_xp_count_ < 2048U) {
+                            auto &e    = extra_xps_[extra_xp_count_++];
+                            e.dst      = static_cast<uint16_t>(dst);
+                            e.src      = static_cast<uint16_t>(src);
+                            e.gain_x10 = gx10;
+                            e.gain_lin = (gx10 == 0) ? 1.0f : db_to_lin(static_cast<float>(gx10) * 0.1f);
+                        }
+                        rebuild_sparse_matrix_rcu();
                     }
                     break;
                 }
                 case CHRONO_CMD_SET_DUAL_PATH: {
-                    smpte_dual_path_.store(cmd.param_u32[0] != 0U, std::memory_order_release);
-                    smpte_path_b_ip_be_.store(cmd.param_u32[1], std::memory_order_relaxed);
+                    /* Offload getifaddrs/socket physical NIC verification to Core 10 via pending atomic */
+                    pending_dp_enable_.store(cmd.param_u32[0] != 0U ? 1U : 0U, std::memory_order_relaxed);
+                    pending_dp_ip_be_.store(cmd.param_u32[1], std::memory_order_relaxed);
                     uint16_t pb = (cmd.param_u32[2] >= 1024U && cmd.param_u32[2] <= 65535U)
                                       ? static_cast<uint16_t>(cmd.param_u32[2]) : CHRONO_PORT_SPLIT_TX_B;
-                    smpte_path_b_port_.store(pb, std::memory_order_relaxed);
+                    pending_dp_port_.store(pb, std::memory_order_relaxed);
                     smpte_drop_mask_.store(static_cast<uint8_t>(cmd.param_u32[3] & 3U), std::memory_order_release);
-                    audio_state_.smpte_dual_path_enabled = (cmd.param_u32[0] != 0U) ? 1 : 0;
-                    audio_state_.smpte_path_b_port       = pb;
-                    audio_state_.smpte_drop_mask         = static_cast<uint8_t>(cmd.param_u32[3] & 3U);
+                    audio_state_.smpte_drop_mask = static_cast<uint8_t>(cmd.param_u32[3] & 3U);
+                    pending_dp_check_.store(true, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                    break;
+                }
+                case CHRONO_CMD_SET_TANDEM_SECURITY: {
+                    pending_security_reload_.store(true, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                    break;
+                }
+                case CHRONO_CMD_ALSA_HOTPLUG_CTL: {
+                    pending_alsa_op_.store(static_cast<int32_t>(cmd.param_u32[0]), std::memory_order_relaxed);
+                    pending_alsa_card_.store(static_cast<int32_t>(cmd.param_u32[1]), std::memory_order_relaxed);
+                    pending_alsa_ch_.store(std::clamp<uint32_t>(cmd.param_u32[2] ? cmd.param_u32[2] : 16U, 1U, 64U), std::memory_order_relaxed);
+                    pending_alsa_req_.store(true, std::memory_order_release);
+                    break;
+                }
+                case CHRONO_CMD_SET_AOIP_RX_CFG: {
+                    const bool byp = (cmd.param_u32[0] != 0U);
+                    aoip_rx_asrc_bypass_req_.store(byp, std::memory_order_release);
+                    allow_single_nic_2022_7_.store(cmd.param_u32[2] != 0U, std::memory_order_release);
+                    audio_state_.aoip_rx_asrc_bypass = byp ? 1U : 0U;
                     break;
                 }
                 case CHRONO_CMD_SET_RECALL_SAFE: {
@@ -896,7 +1226,7 @@ private:
                 }
                 case CHRONO_CMD_SIM_HOTPLUG_DEV: {
                     uint32_t plug = cmd.param_u32[0];
-                    uint32_t ch   = std::clamp<uint32_t>(cmd.param_u32[1], 2U, 32U);
+                    uint32_t ch   = std::clamp<uint32_t>(cmd.param_u32[1], 1U, 64U);
                     uint32_t seed = cmd.param_u32[2];
                     double   ppm  = static_cast<double>(cmd.param_i32[0]) * 0.1;
                     char uid[40], nm[40];
@@ -905,18 +1235,8 @@ private:
                     if (plug) {
                         (void)hotplug_.plug_device(uid, nm, static_cast<uint8_t>(ch), true, true, ppm);
                     } else {
-                        /* Unplug matching virtual slot or slot 1 */
                         uint32_t tslot = (seed >= 1U && seed < CHRONO_MAX_HW_AUDIO_DEVS) ? seed : 1U;
                         (void)hotplug_.unplug_device(tslot);
-                        if (bus_) {
-                            uint64_t seq = bus_->evt_write_seq.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-                            ChronoEventEntry &e = bus_->evt_ring[(seq - 1ULL) & (CHRONO_EVT_RING_CAPACITY - 1U)];
-                            e.timestamp_unix_ms = static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
-                            e.level = CHRONO_EVT_WARN;
-                            std::snprintf(e.tag, sizeof(e.tag), "AUDIO_DEV_UNPLUGGED");
-                            std::snprintf(e.message, sizeof(e.message), "Safely unplugged secondary USB slot %u (0 XRUN on 256-ch AoIP)", tslot);
-                            e.seq.store(seq, std::memory_order_release);
-                        }
                     }
                     hotplug_.publish_to_state(audio_state_);
                     rec_notify_.fetch_add(1U, std::memory_order_release);
@@ -995,7 +1315,7 @@ private:
                     iev.data1      = static_cast<uint8_t>((cmd.param_u32[1] >> 8) & 0xFFU);
                     iev.data2      = static_cast<uint8_t>((cmd.param_u32[1] >> 16) & 0xFFU);
                     iev.reserved   = static_cast<uint16_t>((cmd.param_u32[1] >> 24) & 0xFFU);
-                    iev.is_panic   = 3U; /* Raw byte injection through Midi1ByteParser + LAN Hub! */
+                    iev.is_panic   = 3U;
                     (void)midi_io_.push_from_rt(iev);
                     break;
                 }
@@ -1003,7 +1323,7 @@ private:
                     chrono::audio::RtMidiEvent uev{};
                     uev.mono_ns    = mono_ns();
                     uev.port_index = static_cast<uint8_t>(cmd.param_u32[0] & 0x0FU);
-                    uev.is_panic   = 2U; /* Simulated USB-MIDI cable unplug */
+                    uev.is_panic   = 2U;
                     (void)midi_io_.push_from_rt(uev);
                     break;
                 }
@@ -1044,21 +1364,14 @@ private:
                 auto &ch = channels_[c];
                 float *buf = stage_work_[c];
 
-                /* If channel was NOT already cleaned in TAP_POST_CLEAN, run 0-latency HPF + De-Hum here */
                 if (ch.tap_mode == CHRONO_TAP_PRE_DSP) {
                     if (ch.hpf_hz > 10.0f) ch.clean_hpf.process(buf, kBlockSamples);
                     if (ch.dehum_on)       ch.dehum.process(buf, kBlockSamples, ch.dehum_60hz, 6U);
                 }
-
-                /* Zero-Latency 8-Band float64 ZDF EQ + 10th-Order Elliptic Brickwall + 4x Feedback Notches */
                 ch.eq.process(ch.eq_params, buf, kBlockSamples);
-
-                /* Zero-Latency De-Bleed Gate */
                 if (ch.gate_on) {
                     ch.gate.process(buf, kBlockSamples, ch.gate_thresh_db, -24.0f, 4.0f, 40.0f, 100.0f, 8000.0f);
                 }
-
-                /* Zero-Latency Fast VCA / Smooth Opto Compressor */
                 if (ch.comp_params.on.load(std::memory_order_relaxed)) {
                     ch.comp.process_mono(
                         buf, kBlockSamples,
@@ -1090,25 +1403,30 @@ private:
         struct timespec next{};
         ::clock_gettime(CLOCK_MONOTONIC, &next);
 
-        uint64_t sample_seq = 0;
-        uint64_t block_cnt  = 0;
+        uint64_t sample_seq  = 0;
+        uint64_t block_cnt   = 0;
         uint64_t proc_sum_ns = 0;
         uint32_t proc_cnt    = 0;
         uint32_t proc_max_us = 0;
+
+        /* Calibrated -23.0 dBFS 1000 Hz stereo peak amplitude (EBU Tech 3341 Table 1):
+         * Per ITU-R BS.1770-4 Section 2.2, a 997/1000 Hz stereo sine at -23.00 dBFS peak
+         * (10^(-23.0 / 20) = 0.07079458f) yields exact -23.00 LUFS! */
+        constexpr float kR128CalAmp23 = 0.07079458f;
 
         float *amx_ptrs[kStageDspCh];
         uint8_t amx_grp[kStageDspCh];
         float amx_wt[kStageDspCh];
 
         while (!g_stop.load(std::memory_order_acquire)) {
-            add_ns(next, 1000000ULL); /* Exact 1.000 ms (48 samples @ 48 kHz) */
+            add_ns(next, 1000000ULL);
             while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {}
             if (g_stop.load(std::memory_order_acquire)) break;
 
             const uint64_t t_start = mono_ns();
             g_in_rt_cycle = true;
 
-            /* 1. Drain Lock-Free Commands from Control Plane & Advance Smooth Scene Morph (0 RT alloc!) */
+            /* 1. Drain Lock-Free Commands & Advance Smooth Scene Morph (0 RT alloc!) */
             process_commands();
             if (loaded_scene_ready_.exchange(false, std::memory_order_acq_rel)) {
                 uint32_t m_ms = loaded_scene_morph_ms_.load(std::memory_order_relaxed);
@@ -1136,35 +1454,28 @@ private:
                 }
             }
 
-            /* 1b. Consume latest 256-ch AoIP Return RX block from Core 2 (Studio PGM + Tie-Line Talkback) */
-            bool has_rx_ret = false;
-            {
-                uint32_t rxr = rx_ret_r_.load(std::memory_order_relaxed);
-                uint32_t rxw = rx_ret_w_.load(std::memory_order_acquire);
-                if (rxr != rxw) {
-                    if ((rxw - rxr) > 4U) rxr = rxw - 1U;
-                    std::memcpy(last_rx_ret_pcm_, rx_return_ring_[rxr & (kSplitRingSlots - 1U)].pcm_planar, sizeof(last_rx_ret_pcm_));
-                    rx_ret_r_.store(rxr + 1U, std::memory_order_release);
-                    has_rx_ret = true;
-                }
-            }
+            /* 1b. Read latest de-jittered 256-ch AoIP Return RX buffer published by Core 2 PlayoutBuffer */
+            const uint32_t rx_plane = rx_dac_active_.load(std::memory_order_acquire);
+            const int32_t *aoip_rx_pcm = rx_dac_out_[rx_plane].data();
+            const bool has_rx_ret = (aoip_rx_frames_.load(std::memory_order_relaxed) > 0ULL);
 
             const uint32_t src_mode = test_source_mode_.load(std::memory_order_relaxed);
             const uint32_t act_ch   = test_active_ch_.load(std::memory_order_relaxed);
+            const uint64_t frame_idx= sample_seq / kBlockSamples;
+            const int32_t *ref_frame_ptr = (src_mode == 3U) ? ref_loop_[frame_idx % kRefLoopFrames].data() : nullptr;
 
-            /* 2. Generate / Ingest 256 Channels + Shared Preamp + Hot-Spare A/B + Digital Split Tap */
+            /* 2. Generate / Ingest 256 Local Channels + Shared Preamp +Pad + Hot-Spare A/B + Digital Split Tap */
             uint32_t sw = split_w_.load(std::memory_order_relaxed);
             SplitTxBlock &stx = split_ring_[sw & (kSplitRingSlots - 1U)];
             stx.sample_seq     = sample_seq;
             stx.capture_pts_ns = t_start;
 
-            /* Advance shared 50 Hz hum & 1 kHz vocal test oscillators once per block */
-            float hum_blk[kBlockSamples];
-            float tone1k_blk[kBlockSamples];
-            if (src_mode == 2U) {
+            float hum_blk[kBlockSamples]{};
+            float tone1k_blk[kBlockSamples]{};
+            if (src_mode == 2U || src_mode == 4U) {
                 for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                    hum_blk[i]    = static_cast<float>(hum_re_) * 0.25f;     /* -12 dBFS 50 Hz mains hum */
-                    tone1k_blk[i] = static_cast<float>(tone1k_re_) * 0.25f;  /* -12 dBFS 1 kHz vocal */
+                    hum_blk[i]    = static_cast<float>(hum_re_) * 0.25f;
+                    tone1k_blk[i] = static_cast<float>(tone1k_re_);
                     double nr = hum_re_ * hum_cos_ - hum_sin_ * hum_im_;
                     double ni = hum_re_ * hum_sin_ + hum_cos_ * hum_im_;
                     hum_re_ = nr; hum_im_ = ni;
@@ -1176,31 +1487,39 @@ private:
 
             for (uint32_t c = 0; c < kNumChannels; ++c) {
                 auto &ch = channels_[c];
-                int32_t *split_dst = &stx.pcm_planar[c * kBlockSamples];
+                int32_t *loc_dst = &local_in_planar_[c * kBlockSamples];
                 float p_in = 0.0f, sq_in = 0.0f, p_sp = 0.0f;
 
                 if (c >= act_ch) {
-                    std::memset(split_dst, 0, sizeof(int32_t) * kBlockSamples);
+                    std::memset(loc_dst, 0, sizeof(int32_t) * kBlockSamples);
                     if (c < kStageDspCh) std::memset(stage_work_[c], 0, sizeof(float) * kBlockSamples);
                     ch.peak_in = 0.0f; ch.rms_in = 0.0f; ch.peak_split = 0.0f;
                     continue;
                 }
 
-                const bool unity_preamp = (ch.preamp_db_x10 == 0 && ch.polarity == 0 && ch.hot_spare_target_b == 0 && ch.hot_spare_xfade == 0);
-                const float pre_lin = (ch.polarity ? -1.0f : 1.0f) * db_to_lin(static_cast<float>(ch.preamp_db_x10) * 0.1f);
+                const int16_t eff_gain_x10 = static_cast<int16_t>(ch.preamp_db_x10 - (ch.pad_on ? 200 : 0));
+                const bool unity_preamp = (eff_gain_x10 == 0 && ch.polarity == 0 && ch.hot_spare_target_b == 0 && ch.hot_spare_xfade == 0);
+                const float pre_lin = (ch.polarity ? -1.0f : 1.0f) * db_to_lin(static_cast<float>(eff_gain_x10) * 0.1f);
 
                 for (uint32_t i = 0; i < kBlockSamples; ++i) {
                     int32_t raw_a = 0;
                     if (src_mode == 1U) {
-                        /* Deterministic 24-bit integer pattern across all 256 channels for bit-exact verification */
                         uint64_t idx = sample_seq + i;
                         int32_t tri = static_cast<int32_t>(((idx * (3U + (c & 31U)) + c * 97U) & 0xFFFFU) - 32768);
-                        raw_a = tri * 64; /* ~-12 dBFS deterministic waveform */
+                        raw_a = tri * 64;
                     } else if (src_mode == 2U) {
-                        float v = (c < 8U) ? (tone1k_blk[i] + hum_blk[i]) : 0.0f;
+                        float v = (c < 8U) ? ((tone1k_blk[i] * 0.25f) + hum_blk[i]) : 0.0f;
                         raw_a = float_to_i24(v);
+                    } else if (src_mode == 3U) {
+                        raw_a = ref_frame_ptr[c * kBlockSamples + i];
+                    } else if (src_mode == 4U) {
+                        /* EBU R128 Calibration: 1000 Hz stereo sine @ -23.00 LUFS on Ch 0/1 */
+                        raw_a = (c < 2U) ? float_to_i24(tone1k_blk[i] * kR128CalAmp23) : 0;
+                    } else if (src_mode == 5U) {
+                        /* 12 kHz (fs/4) @ 45-deg phase 0.0 dBFS digital samples => +3.01 dBTP inter-sample True-Peak! */
+                        const uint32_t ph4 = (sample_seq + i) & 3U;
+                        raw_a = (c < 2U) ? ((ph4 < 2U) ? 8388607 : -8388607) : 0;
                     } else {
-                        /* Live studio/stage pilot oscillator on first 16 channels, silence (Silent-Skip) on rest */
                         if (c < 16U) {
                             double nr = osc_re_[c] * osc_cos_[c] - osc_im_[c] * osc_sin_[c];
                             double ni = osc_re_[c] * osc_sin_[c] + osc_im_[c] * osc_cos_[c];
@@ -1211,9 +1530,8 @@ private:
 
                     int32_t post_pre = raw_a;
                     if (!unity_preamp) {
-                        /* Hot-Spare A/B 5 ms (240-sample) cosine crossfade */
                         float x_a = i24_to_float(raw_a);
-                        float x_b = x_a; /* Backup capsule B coherent feed */
+                        float x_b = x_a;
                         if (ch.hot_spare_target_b && ch.hot_spare_xfade < 240U) ch.hot_spare_xfade++;
                         else if (!ch.hot_spare_target_b && ch.hot_spare_xfade > 0U) ch.hot_spare_xfade--;
                         float alpha = static_cast<float>(ch.hot_spare_xfade) * (1.0f / 240.0f);
@@ -1229,19 +1547,17 @@ private:
                     if (av > p_in) p_in = av;
                     sq_in += fv * fv;
 
-                    /* TAP_PRE_DSP: 100% bit-exact copy straight into Studio Split before Stage DSP! */
-                    split_dst[i] = post_pre;
+                    loc_dst[i] = post_pre;
                     if (c < kStageDspCh) stage_work_[c][i] = fv;
                 }
 
-                /* TAP_POST_CLEAN: apply 0-latency HPF + Adaptive De-Hum to Studio Split & Stage input */
                 if (ch.tap_mode == CHRONO_TAP_POST_CLEAN) {
                     float clean_tmp[kBlockSamples];
-                    for (uint32_t i = 0; i < kBlockSamples; ++i) clean_tmp[i] = i24_to_float(split_dst[i]);
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) clean_tmp[i] = i24_to_float(loc_dst[i]);
                     if (ch.hpf_hz > 10.0f) ch.clean_hpf.process(clean_tmp, kBlockSamples);
                     if (ch.dehum_on)       ch.dehum.process(clean_tmp, kBlockSamples, ch.dehum_60hz, 6U);
                     for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                        split_dst[i] = float_to_i24(clean_tmp[i]);
+                        loc_dst[i] = float_to_i24(clean_tmp[i]);
                         if (c < kStageDspCh) stage_work_[c][i] = clean_tmp[i];
                         float av = std::fabs(clean_tmp[i]);
                         if (av > p_sp) p_sp = av;
@@ -1255,32 +1571,8 @@ private:
                 ch.peak_split = p_sp;
             }
 
-            /* 2b. Non-Blocking 512x512 RCU Matrix Crosspoint Override (5 ms cosine crossfade on changed routes) */
-            for (uint32_t c = 0; c < kStageDspCh; ++c) {
-                uint16_t src = matrix_src_[c];
-                if (src != c || matrix_xfade_[c] > 0U || matrix_gain_x10_[c] != 0) {
-                    const float mg = db_to_lin(static_cast<float>(matrix_gain_x10_[c]) * 0.1f);
-                    auto read_src = [&](uint16_t s, uint32_t i) noexcept -> float {
-                        if (s < kNumChannels) return i24_to_float(stx.pcm_planar[static_cast<uint32_t>(s) * kBlockSamples + i]);
-                        return i24_to_float(last_rx_ret_pcm_[static_cast<uint32_t>(s - kNumChannels) * kBlockSamples + i]);
-                    };
-                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                        float cur_v = read_src(src, i) * mg;
-                        if (matrix_xfade_[c] > 0U) {
-                            float prev_v = read_src(matrix_prev_src_[c], i) * mg;
-                            float alpha  = 0.5f * (1.0f - std::cos(3.14159265f * (1.0f - static_cast<float>(matrix_xfade_[c]) / 240.0f)));
-                            stage_work_[c][i] = prev_v * (1.0f - alpha) + cur_v * alpha;
-                            matrix_xfade_[c]--;
-                        } else {
-                            stage_work_[c][i] = cur_v;
-                        }
-                    }
-                }
-            }
-
-            /* 2c. Multi-Card Hot-Plug Q24 SIMD ASRC & Auto-Air Injection (0 RT alloc!) */
-            hotplug_.process_rt_block(stx.pcm_planar, stage_work_, [&](uint16_t start_ch, uint32_t ch_cnt) {
-                /* FULL_AUTO_AIR automatic protection: HPF 80 Hz + Automixer Group 1 + Fast VCA Limiter -3 dBFS */
+            /* 2b. Multi-Card Hot-Plug / ALSA MMAP Duplex Capture Injection into Local Matrix Inputs (0 RT alloc!) */
+            hotplug_.process_rt_block(local_in_planar_.data(), stage_work_, [&](uint16_t start_ch, uint32_t ch_cnt) {
                 for (uint32_t k = 0; k < ch_cnt && (start_ch + k) < kStageDspCh; ++k) {
                     auto &c = channels_[start_ch + k];
                     c.hpf_hz = 80.0f;
@@ -1293,6 +1585,144 @@ private:
                     audio_state_.stage_muted[start_ch + k] = 0;
                 }
             });
+
+            /* 2c. Drain RawMIDI + LAN MIDI2 events & render 256-voice ECC Synth/Sampler BEFORE 512x512 Matrix! */
+            {
+                chrono::audio::RtMidiEvent mev{};
+                while (midi_io_.pop_for_rt(mev)) {
+                    midi_synth_.handle_rt_midi_event(
+                        mev, t_start,
+                        [&](uint8_t target_type, uint16_t target_idx, uint8_t cc_val) {
+                            if (target_type == 1U && target_idx < kNumChannels) {
+                                int16_t fdb = static_cast<int16_t>(-600 + (static_cast<int32_t>(cc_val) * 720) / 127);
+                                channels_[target_idx].fader_db_x10 = fdb;
+                                audio_state_.stage_fader_db_x10[target_idx] = fdb;
+                            } else if (target_type == 2U && target_idx < kNumChannels) {
+                                uint8_t m = (cc_val >= 64U) ? 1U : 0U;
+                                channels_[target_idx].muted = m;
+                                audio_state_.stage_muted[target_idx] = m;
+                            } else if (target_type == 3U && target_idx < kAuxBuses) {
+                                int16_t adb = static_cast<int16_t>(-600 + (static_cast<int32_t>(cc_val) * 720) / 127);
+                                aux_master_x10_[target_idx] = adb;
+                                audio_state_.aux_master_gain_x10[target_idx] = adb;
+                            }
+                        },
+                        [&](uint8_t scene_slot) {
+                            if (scene_slot < CHRONO_MAX_SCENES) {
+                                pending_scene_recall_ms_.store(0U, std::memory_order_relaxed);
+                                pending_scene_recall_slot_.store(static_cast<int32_t>(scene_slot), std::memory_order_release);
+                                rec_notify_.fetch_add(1U, std::memory_order_release);
+                                futex_wake_all(rec_notify_);
+                            }
+                        });
+                }
+                midi_synth_.render_block(midi_stems_);
+                /* Only map MidiStem 0..31 into Local Ch 224..255 when live mode (src_mode==0) or non-silent stem! */
+                for (uint32_t ms = 0; ms < CHRONO_MAX_MIDI_STEMS; ++ms) {
+                    bool stem_active = (src_mode == 0U);
+                    if (!stem_active) {
+                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                            if (midi_stems_[ms][i] != 0.0f) { stem_active = true; break; }
+                        }
+                    }
+                    if (stem_active) {
+                        const uint32_t split_ch = 224U + ms;
+                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                            local_in_planar_[split_ch * kBlockSamples + i] = float_to_i24(midi_stems_[ms][i]);
+                        }
+                    }
+                }
+            }
+
+            /* 2d. Full 512x512 Sparse RCU Matrix Evaluation (< 40 us, up to 4096 active routes, bit-exact unity!)
+             *     Default identity copy: Local 0..255 -> Split TX 0..255 & Upper Out 0..255. */
+            std::memcpy(stx.pcm_planar, local_in_planar_.data(), sizeof(int32_t) * kNumChannels * kBlockSamples);
+            std::memcpy(upper_out_planar_.data(), local_in_planar_.data(), sizeof(int32_t) * kNumChannels * kBlockSamples);
+
+            const SparseMatrixPlane &mpl = sparse_planes_[active_matrix_plane_.load(std::memory_order_acquire)];
+            if (mpl.count > 0U) {
+                uint8_t dst_cleared[CHRONO_MATRIX_DIM]{};
+                auto src_ptr = [&](uint16_t s) noexcept -> const int32_t * {
+                    if (s < kNumChannels) return &local_in_planar_[static_cast<uint32_t>(s) * kBlockSamples];
+                    return &aoip_rx_pcm[static_cast<uint32_t>(s - kNumChannels) * kBlockSamples];
+                };
+
+                for (uint32_t idx = 0; idx < mpl.count; ++idx) {
+                    const auto &e = mpl.entries[idx];
+                    const uint16_t dst = e.dst;
+                    if (dst >= CHRONO_MATRIX_DIM) continue;
+                    const int32_t *sp = src_ptr(e.src);
+                    const bool first_for_dst = (dst_cleared[dst] == 0U);
+                    dst_cleared[dst] = 1U;
+
+                    if (dst < kStageDspCh) {
+                        /* Stage MixRack DSP Input 0..63 (with 5 ms cosine crossfade on route switch) */
+                        if (first_for_dst && matrix_xfade_[dst] > 0U) {
+                            const int32_t *prev_p = src_ptr(matrix_prev_src_[dst]);
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                const float cur_v  = i24_to_float(sp[i]) * e.gain_lin;
+                                const float prev_v = i24_to_float(prev_p[i]) * e.gain_lin;
+                                const float alpha  = (matrix_xfade_[dst] > 0U)
+                                    ? (0.5f * (1.0f - std::cos(3.14159265f * (1.0f - static_cast<float>(matrix_xfade_[dst]) / 240.0f))))
+                                    : 1.0f;
+                                stage_work_[dst][i] = prev_v * (1.0f - alpha) + cur_v * alpha;
+                                if (matrix_xfade_[dst] > 0U) matrix_xfade_[dst]--;
+                            }
+                        } else if (first_for_dst) {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                stage_work_[dst][i] = i24_to_float(sp[i]) * e.gain_lin;
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                stage_work_[dst][i] += i24_to_float(sp[i]) * e.gain_lin;
+                            }
+                        }
+                    } else if (dst < kNumChannels) {
+                        /* Upper Output Bus 64..255 (also feeds AoIP Split TX 64..255 unless 256+dst is explicitly patched) */
+                        int32_t *up_dst = &upper_out_planar_[static_cast<uint32_t>(dst) * kBlockSamples];
+                        if (first_for_dst && e.gain_x10 == 0) {
+                            std::memcpy(up_dst, sp, sizeof(int32_t) * kBlockSamples);
+                        } else if (first_for_dst) {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                up_dst[i] = float_to_i24(i24_to_float(sp[i]) * e.gain_lin);
+                            }
+                        } else if (e.gain_x10 == 0) {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                up_dst[i] = clamp_i24_val(static_cast<int64_t>(up_dst[i]) + static_cast<int64_t>(sp[i]));
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                up_dst[i] = clamp_i24_val(static_cast<int64_t>(up_dst[i]) +
+                                                          static_cast<int64_t>(float_to_i24(i24_to_float(sp[i]) * e.gain_lin)));
+                            }
+                        }
+                        if (dst_cleared[kNumChannels + dst] == 0U) {
+                            std::memcpy(&stx.pcm_planar[static_cast<uint32_t>(dst) * kBlockSamples],
+                                        up_dst, sizeof(int32_t) * kBlockSamples);
+                        }
+                    } else {
+                        /* Explicit AoIP Split TX Output 0..255 (dst = 256..511) */
+                        const uint32_t tx_ch = static_cast<uint32_t>(dst - kNumChannels);
+                        int32_t *tx_dst = &stx.pcm_planar[tx_ch * kBlockSamples];
+                        if (first_for_dst && e.gain_x10 == 0) {
+                            std::memcpy(tx_dst, sp, sizeof(int32_t) * kBlockSamples);
+                        } else if (first_for_dst) {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                tx_dst[i] = float_to_i24(i24_to_float(sp[i]) * e.gain_lin);
+                            }
+                        } else if (e.gain_x10 == 0) {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                tx_dst[i] = clamp_i24_val(static_cast<int64_t>(tx_dst[i]) + static_cast<int64_t>(sp[i]));
+                            }
+                        } else {
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                tx_dst[i] = clamp_i24_val(static_cast<int64_t>(tx_dst[i]) +
+                                                          static_cast<int64_t>(float_to_i24(i24_to_float(sp[i]) * e.gain_lin)));
+                            }
+                        }
+                    }
+                }
+            }
 
             /* Publish 256-ch Split block to Core 2 AoIP TX thread (lock-free SPSC) */
             if (split_tx_enabled_.load(std::memory_order_acquire)) {
@@ -1327,30 +1757,38 @@ private:
                 automixer_.process(automix_groups_, amx_ptrs, amx_grp, amx_wt, kStageDspCh, kBlockSamples);
             }
 
-            /* 5. Sum Stage Main PA (L/R), 16 x Stereo Musician Aux/IEM, and Cue/PFL (0 lookahead!) */
+            /* 5. Sum Stage Main PA (L/R), 16 x Stereo Musician Aux/IEM, and Discrete Engineer Cue/PFL */
             float pa_l[kBlockSamples]{}, pa_r[kBlockSamples]{};
             float aux_l[kAuxBuses][kBlockSamples]{}, aux_r[kAuxBuses][kBlockSamples]{};
-            constexpr float kNorm = 0.25f;
 
-            for (uint32_t c = 0; c < kStageDspCh; ++c) {
-                const auto &ch = channels_[c];
-                if (ch.muted) continue;
-                const float fg = db_to_lin(static_cast<float>(ch.fader_db_x10) * 0.1f) * kNorm;
-                const float gl = fg * ch.pan_l;
-                const float gr = fg * ch.pan_r;
-                const float *x = stage_work_[c];
+            if (src_mode == 4U || src_mode == 5U) {
+                /* Direct calibrated stereo test routing to Stage PA L/R for EBU R128 / 4x True-Peak certification */
                 for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                    pa_l[i] += x[i] * gl;
-                    pa_r[i] += x[i] * gr;
+                    pa_l[i] = i24_to_float(local_in_planar_[0U * kBlockSamples + i]);
+                    pa_r[i] = i24_to_float(local_in_planar_[1U * kBlockSamples + i]);
                 }
-                if (c < kAuxQuickStems) {
-                    for (uint32_t b = 0; b < kAuxBuses; ++b) {
-                        int16_t sx10 = aux_send_x10_[b][c];
-                        if (sx10 <= -890) continue;
-                        float sg = db_to_lin(static_cast<float>(sx10) * 0.1f) * kNorm;
-                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                            aux_l[b][i] += x[i] * sg;
-                            aux_r[b][i] += x[i] * sg;
+            } else {
+                constexpr float kNorm = 0.25f;
+                for (uint32_t c = 0; c < kStageDspCh; ++c) {
+                    const auto &ch = channels_[c];
+                    if (ch.muted) continue;
+                    const float fg = db_to_lin(static_cast<float>(ch.fader_db_x10) * 0.1f) * kNorm;
+                    const float gl = fg * ch.pan_l;
+                    const float gr = fg * ch.pan_r;
+                    const float *x = stage_work_[c];
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        pa_l[i] += x[i] * gl;
+                        pa_r[i] += x[i] * gr;
+                    }
+                    if (c < kAuxQuickStems) {
+                        for (uint32_t b = 0; b < kAuxBuses; ++b) {
+                            int16_t sx10 = aux_send_x10_[b][c];
+                            if (sx10 <= -890) continue;
+                            float sg = db_to_lin(static_cast<float>(sx10) * 0.1f) * kNorm;
+                            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                                aux_l[b][i] += x[i] * sg;
+                                aux_r[b][i] += x[i] * sg;
+                            }
                         }
                     }
                 }
@@ -1363,83 +1801,107 @@ private:
                 }
             }
 
-            /* Phase-6B: Drain RawMIDI + LAN MIDI Hub events, render 256-voice ECC Synth/Sampler (0 RT alloc!) */
+            /* Build Discrete Engineer Cue / Solo PFL Stereo Bus (recorded into RF64 Ch 259-260 & streamed to /ws/pfl!) */
+            float   cue_f_l[kBlockSamples]{}, cue_f_r[kBlockSamples]{};
+            int32_t cue_i24_l[kBlockSamples]{}, cue_i24_r[kBlockSamples]{};
+            const uint8_t  cur_pfl_type = pfl_src_type_.load(std::memory_order_relaxed);
+            const uint16_t cur_pfl_idx  = pfl_src_idx_.load(std::memory_order_relaxed);
             {
-                chrono::audio::RtMidiEvent mev{};
-                while (midi_io_.pop_for_rt(mev)) {
-                    midi_synth_.handle_rt_midi_event(
-                        mev, t_start,
-                        [&](uint8_t target_type, uint16_t target_idx, uint8_t cc_val) {
-                            if (target_type == 1U && target_idx < kNumChannels) {
-                                int16_t fdb = static_cast<int16_t>(-600 + (static_cast<int32_t>(cc_val) * 720) / 127);
-                                channels_[target_idx].fader_db_x10 = fdb;
-                                audio_state_.stage_fader_db_x10[target_idx] = fdb;
-                            } else if (target_type == 2U && target_idx < kNumChannels) {
-                                uint8_t m = (cc_val >= 64U) ? 1U : 0U;
-                                channels_[target_idx].muted = m;
-                                audio_state_.stage_muted[target_idx] = m;
-                            } else if (target_type == 3U && target_idx < kAuxBuses) {
-                                int16_t adb = static_cast<int16_t>(-600 + (static_cast<int32_t>(cc_val) * 720) / 127);
-                                aux_master_x10_[target_idx] = adb;
-                                audio_state_.aux_master_gain_x10[target_idx] = adb;
-                            }
-                        },
-                        [&](uint8_t scene_slot) {
-                            if (scene_slot < CHRONO_MAX_SCENES) {
-                                pending_scene_recall_ms_.store(0U, std::memory_order_relaxed);
-                                pending_scene_recall_slot_.store(static_cast<int32_t>(scene_slot), std::memory_order_release);
-                                rec_notify_.fetch_add(1U, std::memory_order_release);
-                                futex_wake_all(rec_notify_);
-                            }
-                        });
-                }
-                midi_synth_.render_block(midi_stems_);
-                /* Map MidiStem 0..31 into 256-ch Studio Split channels 224..255 (bit-exact, 0 crosstalk!) */
-                for (uint32_t ms = 0; ms < CHRONO_MAX_MIDI_STEMS; ++ms) {
-                    const uint32_t split_ch = 224U + ms;
+                float cue_pk_l = 0.0f, cue_pk_r = 0.0f;
+                if (cur_pfl_type == CHRONO_PFL_SRC_CHANNEL) {
+                    const uint32_t idx = cur_pfl_idx % kNumChannels;
+                    const int32_t *src = &upper_out_planar_[idx * kBlockSamples];
                     for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                        stx.pcm_planar[split_ch * kBlockSamples + i] = float_to_i24(midi_stems_[ms][i]);
+                        cue_i24_l[i] = src[i];
+                        cue_i24_r[i] = src[i];
+                        cue_f_l[i]   = i24_to_float(src[i]);
+                        cue_f_r[i]   = cue_f_l[i];
+                        const float a = std::fabs(cue_f_l[i]);
+                        if (a > cue_pk_l) cue_pk_l = a;
+                    }
+                    cue_pk_r = cue_pk_l;
+                } else if (cur_pfl_type == CHRONO_PFL_SRC_AUX_IEM) {
+                    const uint32_t b = (cur_pfl_idx >= 1U && cur_pfl_idx <= kAuxBuses) ? (cur_pfl_idx - 1U) : 0U;
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        cue_f_l[i]   = aux_l[b][i];
+                        cue_f_r[i]   = aux_r[b][i];
+                        cue_i24_l[i] = float_to_i24(cue_f_l[i]);
+                        cue_i24_r[i] = float_to_i24(cue_f_r[i]);
+                        if (std::fabs(cue_f_l[i]) > cue_pk_l) cue_pk_l = std::fabs(cue_f_l[i]);
+                        if (std::fabs(cue_f_r[i]) > cue_pk_r) cue_pk_r = std::fabs(cue_f_r[i]);
+                    }
+                } else {
+                    const bool tl_active = (audio_state_.tie_line_studio_ptt != 0U);
+                    const float dim_lin  = tl_active ? 0.1f : 1.0f;
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        float cl = pa_l[i] * dim_lin;
+                        float cr = pa_r[i] * dim_lin;
+                        if (tl_active && has_rx_ret) {
+                            cl += i24_to_float(aoip_rx_pcm[2U * kBlockSamples + i]);
+                            cr += i24_to_float(aoip_rx_pcm[3U * kBlockSamples + i]);
+                        }
+                        cue_f_l[i]   = cl;
+                        cue_f_r[i]   = cr;
+                        cue_i24_l[i] = float_to_i24(cl);
+                        cue_i24_r[i] = float_to_i24(cr);
+                        if (std::fabs(cl) > cue_pk_l) cue_pk_l = std::fabs(cl);
+                        if (std::fabs(cr) > cue_pk_r) cue_pk_r = std::fabs(cr);
                     }
                 }
+                audio_state_.cue_bus_peak_x10[0] = lin_to_dbfs_x10(cue_pk_l);
+                audio_state_.cue_bus_peak_x10[1] = lin_to_dbfs_x10(cue_pk_r);
             }
 
-            /* Build Discrete Multi-Channel USB Out (2..64 ch) + Auto Stereo Foldback for 2-ch cards */
-            const uint8_t usb_ch_cnt = midi_synth_.usb_out_active_ch();
+            /* Build Discrete Multi-Channel USB/ALSA Out (2..64 ch) + Auto Stereo Foldback */
+            const uint8_t usb_ch_cnt = std::max<uint8_t>(midi_synth_.usb_out_active_ch(), hotplug_.max_playback_channels());
             for (uint32_t u = 0; u < CHRONO_MAX_USB_OUT_CH; ++u) {
                 const auto &patch = midi_synth_.usb_out_patch(static_cast<uint8_t>(u));
                 float pk = 0.0f;
                 for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                    float v = 0.0f;
+                    int32_t vi24 = 0;
+                    float   vf   = 0.0f;
                     switch (patch.src_type) {
-                        case CHRONO_USBOUT_STAGE_PA_L: v = pa_l[i]; break;
-                        case CHRONO_USBOUT_STAGE_PA_R: v = pa_r[i]; break;
+                        case CHRONO_USBOUT_STAGE_PA_L: vf = pa_l[i]; vi24 = float_to_i24(vf); break;
+                        case CHRONO_USBOUT_STAGE_PA_R: vf = pa_r[i]; vi24 = float_to_i24(vf); break;
                         case CHRONO_USBOUT_MIDI_STEM:
-                            if (patch.src_idx < CHRONO_MAX_MIDI_STEMS) v = midi_stems_[patch.src_idx][i];
+                            if (patch.src_idx < CHRONO_MAX_MIDI_STEMS) {
+                                vf   = midi_stems_[patch.src_idx][i];
+                                vi24 = float_to_i24(vf);
+                            }
                             break;
                         case CHRONO_USBOUT_AUX_IEM_L:
-                            if (patch.src_idx < kAuxBuses) v = aux_l[patch.src_idx][i];
+                            if (patch.src_idx < kAuxBuses) { vf = aux_l[patch.src_idx][i]; vi24 = float_to_i24(vf); }
                             break;
                         case CHRONO_USBOUT_AUX_IEM_R:
-                            if (patch.src_idx < kAuxBuses) v = aux_r[patch.src_idx][i];
+                            if (patch.src_idx < kAuxBuses) { vf = aux_r[patch.src_idx][i]; vi24 = float_to_i24(vf); }
                             break;
                         case CHRONO_USBOUT_INPUT_CH:
-                            if (patch.src_idx < kStageDspCh) v = stage_work_[patch.src_idx][i];
+                            if (patch.src_idx < kNumChannels) {
+                                vi24 = upper_out_planar_[patch.src_idx * kBlockSamples + i];
+                                vf   = i24_to_float(vi24);
+                            }
                             break;
+                        case CHRONO_USBOUT_CUE_L: vi24 = cue_i24_l[i]; vf = cue_f_l[i]; break;
+                        case CHRONO_USBOUT_CUE_R: vi24 = cue_i24_r[i]; vf = cue_f_r[i]; break;
                         default: break;
                     }
-                    usb_out_i24_[u][i] = float_to_i24(v);
-                    float a = std::fabs(v);
+                    usb_out_i24_[u][i] = vi24;
+                    float a = std::fabs(vf);
                     if (a > pk) pk = a;
-                    /* If 2-ch Auto Stereo Foldback is active, sum non-excluded MidiStems into PA L/R */
                     if (usb_ch_cnt <= 2U && patch.src_type == CHRONO_USBOUT_MIDI_STEM && !patch.foldback_exclude) {
-                        pa_l[i] += v * 0.5f;
-                        pa_r[i] += v * 0.5f;
+                        pa_l[i] += vf * 0.5f;
+                        pa_r[i] += vf * 0.5f;
                     }
                 }
                 usb_out_peak_x10_[u] = lin_to_dbfs_x10(pk);
             }
 
-            /* Convert Stage PA L/R to 24-bit & feed hardware ALSA Direct MMAP HAL */
+            /* Feed ITU-R BS.1770-4 / EBU R128 + 4x Oversampled True-Peak Meters (0 heap alloc!) */
+            const uint32_t r128_gen = r128_reset_gen_.load(std::memory_order_relaxed);
+            r128_pa_.process_stereo(pa_l, pa_r, kBlockSamples, r128_gen);
+            r128_cue_.process_stereo(cue_f_l, cue_f_r, kBlockSamples, r128_gen);
+
+            /* Convert Stage PA L/R to 24-bit & feed primary + secondary ALSA Direct MMAP HALs */
             int32_t pa_i24_l[kBlockSamples], pa_i24_r[kBlockSamples];
             float pa_pk_l = 0.0f, pa_pk_r = 0.0f, pa_sq_l = 0.0f, pa_sq_r = 0.0f;
             for (uint32_t i = 0; i < kBlockSamples; ++i) {
@@ -1455,54 +1917,25 @@ private:
                 if (alsa_.info().channels > 2U) {
                     const int32_t *ptrs[CHRONO_MAX_USB_OUT_CH]{};
                     for (uint32_t u = 0; u < CHRONO_MAX_USB_OUT_CH; ++u) ptrs[u] = usb_out_i24_[u];
-                    (void)alsa_.write_multichannel_i24(ptrs, usb_ch_cnt, kBlockSamples);
+                    (void)alsa_.write_multichannel_i24(ptrs, alsa_.info().channels, kBlockSamples);
                 } else {
                     (void)alsa_.write_stereo_i24(pa_i24_l, pa_i24_r, kBlockSamples);
                 }
             }
+            hotplug_.push_rt_playback_block(usb_out_i24_);
 
-            /* 6. Push Remote PFL Stereo Tap to Core 3 ULAC-256 Encoder */
+            /* 6. Push Remote PFL Stereo Tap & 16x Stereo Aux IEM to Core 3 ULAC-256 Encoder */
             {
                 uint32_t pw = pfl_in_w_.load(std::memory_order_relaxed);
                 uint32_t pr = pfl_in_r_.load(std::memory_order_acquire);
                 if ((pw - pr) < kPflInSlots) {
                     PflInBlock &pb = pfl_in_ring_[pw & (kPflInSlots - 1U)];
                     pb.sample_seq = sample_seq;
-                    pb.src_type   = pfl_src_type_.load(std::memory_order_relaxed);
+                    pb.src_type   = cur_pfl_type;
                     pb.profile    = pfl_profile_.load(std::memory_order_relaxed);
-                    pb.src_idx    = pfl_src_idx_.load(std::memory_order_relaxed);
-                    if (pb.src_type == CHRONO_PFL_SRC_CHANNEL) {
-                        uint32_t idx = pb.src_idx % kNumChannels;
-                        const int32_t *src = &stx.pcm_planar[idx * kBlockSamples];
-                        std::memcpy(pb.l, src, sizeof(int32_t) * kBlockSamples);
-                        std::memcpy(pb.r, src, sizeof(int32_t) * kBlockSamples);
-                    } else if (pb.src_type == CHRONO_PFL_SRC_AUX_IEM) {
-                        uint32_t b = (pb.src_idx >= 1U && pb.src_idx <= kAuxBuses) ? (pb.src_idx - 1U) : 0U;
-                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                            pb.l[i] = float_to_i24(aux_l[b][i]);
-                            pb.r[i] = float_to_i24(aux_r[b][i]);
-                        }
-                    } else {
-                        /* Cue / PFL Bus with Automatic -20.0 dB Dim + Studio Tie-Line Talkback Injection (NEVER in Stage PA!) */
-                        const bool tl_active = (audio_state_.tie_line_studio_ptt != 0U);
-                        const float dim_lin  = tl_active ? 0.1f : 1.0f; /* -20.0 dB Cue Dim */
-                        float cue_pk_l = 0.0f, cue_pk_r = 0.0f;
-                        for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                            float cl = pa_l[i] * dim_lin;
-                            float cr = pa_r[i] * dim_lin;
-                            if (tl_active && has_rx_ret) {
-                                /* Studio Tie-Line Talkback arrives on Return RX ch 2/3 */
-                                cl += i24_to_float(last_rx_ret_pcm_[2U * kBlockSamples + i]);
-                                cr += i24_to_float(last_rx_ret_pcm_[3U * kBlockSamples + i]);
-                            }
-                            if (std::fabs(cl) > cue_pk_l) cue_pk_l = std::fabs(cl);
-                            if (std::fabs(cr) > cue_pk_r) cue_pk_r = std::fabs(cr);
-                            pb.l[i] = float_to_i24(cl);
-                            pb.r[i] = float_to_i24(cr);
-                        }
-                        audio_state_.cue_bus_peak_x10[0] = lin_to_dbfs_x10(cue_pk_l);
-                        audio_state_.cue_bus_peak_x10[1] = lin_to_dbfs_x10(cue_pk_r);
-                    }
+                    pb.src_idx    = cur_pfl_idx;
+                    std::memcpy(pb.l, cue_i24_l, sizeof(int32_t) * kBlockSamples);
+                    std::memcpy(pb.r, cue_i24_r, sizeof(int32_t) * kBlockSamples);
                     for (uint32_t b = 0; b < kAuxBuses; ++b) {
                         for (uint32_t i = 0; i < kBlockSamples; ++i) {
                             pb.aux_l[b][i] = float_to_i24(aux_l[b][i]);
@@ -1510,13 +1943,15 @@ private:
                         }
                     }
                     pfl_in_w_.store(pw + 1U, std::memory_order_release);
-                    /* Wake Core 3 every 1 ms for sub-millisecond 0.50 ms ULAC-IEM + 2.0 ms Remote PFL */
                     pfl_notify_.fetch_add(1U, std::memory_order_release);
                     futex_wake_all(pfl_notify_);
                 }
             }
 
-            /* 7. Pack 260-ch Interleaved 24-bit Block into Lock-Free Async RF64 Ring (Core 10) */
+            /* 7. Pack 260-ch Interleaved 24-bit Block into Lock-Free Async RF64 Ring (Core 10):
+             *    Ch 1..256   = Studio Split TX (stx.pcm_planar[0..255])
+             *    Ch 257..258 = Stage Main PA L/R (pa_i24_l, pa_i24_r)
+             *    Ch 259..260 = Discrete Engineer Cue / Solo PFL L/R (cue_i24_l, cue_i24_r)! */
             {
                 uint32_t rw = rec_w_.load(std::memory_order_relaxed);
                 uint32_t rr = rec_r_.load(std::memory_order_acquire);
@@ -1529,13 +1964,13 @@ private:
                             pack_i24_le(dst, stx.pcm_planar[c * kBlockSamples + i]);
                             dst += 3;
                         }
-                        pack_i24_le(dst, pa_i24_l[i]); dst += 3;
-                        pack_i24_le(dst, pa_i24_r[i]); dst += 3;
-                        pack_i24_le(dst, pa_i24_l[i]); dst += 3;
-                        pack_i24_le(dst, pa_i24_r[i]); dst += 3;
+                        pack_i24_le(dst, pa_i24_l[i]);  dst += 3;
+                        pack_i24_le(dst, pa_i24_r[i]);  dst += 3;
+                        pack_i24_le(dst, cue_i24_l[i]); dst += 3;
+                        pack_i24_le(dst, cue_i24_r[i]); dst += 3;
                     }
                     rec_w_.store(rw + 1U, std::memory_order_release);
-                    if ((rw & 7U) == 7U) { /* Wake Core 10 every 8 ms */
+                    if ((rw & 7U) == 7U) {
                         rec_notify_.fetch_add(1U, std::memory_order_release);
                         futex_wake_all(rec_notify_);
                     }
@@ -1554,8 +1989,15 @@ private:
             sample_seq += kBlockSamples;
             block_cnt++;
 
-            /* 8. Publish 60 Hz SeqLock Telemetry & Tandem Split Manifest (~every 16 ms) */
+            /* 8. Publish 60 Hz SeqLock Telemetry (~every 16 ms) */
             if ((block_cnt & 15ULL) == 0ULL) {
+                const auto pa_snap  = r128_pa_.snapshot();
+                const auto cue_snap = r128_cue_.snapshot();
+                auto to_x10 = [](float v) noexcept -> int16_t {
+                    if (v <= -119.0f) return -1200;
+                    return static_cast<int16_t>(std::lrintf(std::clamp(v, -120.0f, 30.0f) * 10.0f));
+                };
+
                 audio_state_.dsp_proc_us_avg = proc_cnt ? static_cast<uint32_t>((proc_sum_ns / proc_cnt) / 1000ULL) : 0U;
                 audio_state_.dsp_proc_us_max = proc_max_us;
                 audio_state_.rt_alloc_count  = g_rt_alloc_count.load(std::memory_order_relaxed);
@@ -1564,10 +2006,30 @@ private:
                 audio_state_.stage_pa_peak_x10[1] = lin_to_dbfs_x10(pa_pk_r);
                 audio_state_.stage_pa_rms_x10[0]  = lin_to_dbfs_x10(std::sqrt(pa_sq_l / static_cast<float>(kBlockSamples)));
                 audio_state_.stage_pa_rms_x10[1]  = lin_to_dbfs_x10(std::sqrt(pa_sq_r / static_cast<float>(kBlockSamples)));
-                audio_state_.lufs_m_x10           = static_cast<int16_t>((audio_state_.stage_pa_rms_x10[0] + audio_state_.stage_pa_rms_x10[1]) / 2);
-                audio_state_.lufs_s_x10           = audio_state_.lufs_m_x10;
-                audio_state_.lufs_i_x10           = audio_state_.lufs_m_x10;
-                audio_state_.true_peak_dbtp_x10   = std::max(audio_state_.stage_pa_peak_x10[0], audio_state_.stage_pa_peak_x10[1]);
+
+                /* ITU-R BS.1770-4 / EBU R128 + 4x Oversampled True-Peak */
+                audio_state_.lufs_m_x10              = to_x10(pa_snap.momentary_lufs);
+                audio_state_.lufs_s_x10              = to_x10(pa_snap.short_term_lufs);
+                audio_state_.lufs_i_x10              = to_x10(pa_snap.integrated_lufs);
+                audio_state_.lra_lu_x10              = to_x10(pa_snap.lra_lu);
+                audio_state_.true_peak_dbtp_x10      = to_x10(pa_snap.true_peak_dbtp);
+                audio_state_.max_true_peak_dbtp_x10  = to_x10(pa_snap.max_true_peak_dbtp);
+                audio_state_.cue_lufs_m_x10          = to_x10(cue_snap.momentary_lufs);
+                audio_state_.cue_lufs_s_x10          = to_x10(cue_snap.short_term_lufs);
+                audio_state_.cue_lufs_i_x10          = to_x10(cue_snap.integrated_lufs);
+                audio_state_.cue_true_peak_dbtp_x10  = to_x10(cue_snap.true_peak_dbtp);
+
+                /* Upper matrix channel 240 & AoIP RX channel 250 live diagnostic probes */
+                {
+                    float pk240 = 0.0f;
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        float a = std::fabs(i24_to_float(upper_out_planar_[240U * kBlockSamples + i]));
+                        if (a > pk240) pk240 = a;
+                    }
+                    audio_state_.upper_out_peak_240_x10 = static_cast<uint16_t>(std::max<int16_t>(0, static_cast<int16_t>(900 + lin_to_dbfs_x10(pk240))));
+                    audio_state_.upper_out_sample0_240  = upper_out_planar_[240U * kBlockSamples];
+                    audio_state_.aoip_rx_sample0_250    = aoip_rx_pcm[250U * kBlockSamples];
+                }
 
                 uint32_t clips = 0;
                 for (uint32_t c = 0; c < kNumChannels; ++c) {
@@ -1577,30 +2039,55 @@ private:
                     audio_state_.adc_clip_alert[c]      = channels_[c].clip_latched;
                     if (channels_[c].clip_latched) clips++;
                 }
-                audio_state_.clip_alert_count     = clips;
-                audio_state_.split_tx_packets     = split_tx_packets_.load(std::memory_order_relaxed);
-                audio_state_.split_tx_bytes       = split_tx_bytes_.load(std::memory_order_relaxed);
-                audio_state_.split_tx_frames      = split_tx_frames_.load(std::memory_order_relaxed);
-                audio_state_.split_active_channels = test_active_ch_.load(std::memory_order_relaxed);
-                audio_state_.pfl_src_type         = pfl_src_type_.load(std::memory_order_relaxed);
-                audio_state_.pfl_src_idx          = pfl_src_idx_.load(std::memory_order_relaxed);
-                audio_state_.pfl_profile          = pfl_profile_.load(std::memory_order_relaxed);
-                audio_state_.pfl_kbps             = pfl_kbps_.load(std::memory_order_relaxed);
-                audio_state_.rec_state            = static_cast<uint8_t>(rec_live_state_.load(std::memory_order_relaxed));
-                audio_state_.rf64_preroll_sec     = rec_preroll_req_sec_.load(std::memory_order_relaxed);
-                audio_state_.rf64_written_frames  = rec_written_frames_.load(std::memory_order_relaxed);
-                audio_state_.rf64_written_bytes   = rec_written_bytes_.load(std::memory_order_relaxed);
-                audio_state_.rf64_chunk_max_us    = rec_chunk_max_us_.load(std::memory_order_relaxed);
-                audio_state_.rf64_overruns        = rec_overruns_.load(std::memory_order_relaxed);
-                audio_state_.aoip_rx_packets      = aoip_rx_pkts_.load(std::memory_order_relaxed);
-                audio_state_.aoip_rx_frames       = aoip_rx_frames_.load(std::memory_order_relaxed);
-                audio_state_.aoip_rx_fec_recovered = aoip_rx_fec_rec_.load(std::memory_order_relaxed);
-                audio_state_.smpte_path_a_pkts    = smpte_path_a_pkts_.load(std::memory_order_relaxed);
-                audio_state_.smpte_path_b_pkts    = smpte_path_b_pkts_.load(std::memory_order_relaxed);
-                audio_state_.smpte_dedup_merged   = smpte_dedup_merged_.load(std::memory_order_relaxed);
-                audio_state_.iem_active_mask      = iem_active_mask_.load(std::memory_order_relaxed);
-                audio_state_.scenes_saved_mask    = scenes_saved_mask_.load(std::memory_order_relaxed);
-                audio_state_.show_save_count      = show_save_count_.load(std::memory_order_relaxed);
+                audio_state_.clip_alert_count       = clips;
+                audio_state_.split_tx_packets       = split_tx_packets_.load(std::memory_order_relaxed);
+                audio_state_.split_tx_bytes         = split_tx_bytes_.load(std::memory_order_relaxed);
+                audio_state_.split_tx_frames        = split_tx_frames_.load(std::memory_order_relaxed);
+                audio_state_.split_active_channels  = act_ch;
+                audio_state_.pfl_src_type           = cur_pfl_type;
+                audio_state_.pfl_src_idx            = cur_pfl_idx;
+                audio_state_.pfl_profile            = pfl_profile_.load(std::memory_order_relaxed);
+                audio_state_.pfl_kbps               = pfl_kbps_.load(std::memory_order_relaxed);
+                audio_state_.rec_state              = static_cast<uint8_t>(rec_live_state_.load(std::memory_order_relaxed));
+                audio_state_.rf64_preroll_sec       = rec_preroll_req_sec_.load(std::memory_order_relaxed);
+                audio_state_.rf64_written_frames    = rec_written_frames_.load(std::memory_order_relaxed);
+                audio_state_.rf64_written_bytes     = rec_written_bytes_.load(std::memory_order_relaxed);
+                audio_state_.rf64_chunk_max_us      = rec_chunk_max_us_.load(std::memory_order_relaxed);
+                audio_state_.rf64_overruns          = rec_overruns_.load(std::memory_order_relaxed);
+                audio_state_.rf64_low_space_limit_mib = rf64_low_space_mib_.load(std::memory_order_relaxed);
+                audio_state_.rf64_free_mib          = rf64_free_mib_.load(std::memory_order_relaxed);
+                audio_state_.rf64_safe_stop_count   = rf64_safe_stops_.load(std::memory_order_relaxed);
+
+                audio_state_.aoip_rx_packets        = aoip_rx_pkts_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_frames         = aoip_rx_frames_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_fec_recovered  = aoip_rx_fec_rec_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_gaps           = aoip_rx_gaps_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_fill_samples   = aoip_rx_fill_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_pll_ppm        = aoip_rx_ppm_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_tl_relocks     = aoip_rx_tl_relocks_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_tl_last_delta  = aoip_rx_tl_delta_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_underruns      = aoip_rx_underruns_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_exact_frames   = aoip_rx_exact_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_max_err        = aoip_rx_max_err_.load(std::memory_order_relaxed);
+                audio_state_.aoip_rx_in_gap         = aoip_rx_in_gap_.load(std::memory_order_relaxed);
+
+                audio_state_.clnk_session_active    = clnk_session_active_.load(std::memory_order_relaxed);
+                audio_state_.clnk_beacons_tx        = clnk_beacons_tx_.load(std::memory_order_relaxed);
+                audio_state_.clnk_peer_rx_port      = split_dest_port_.load(std::memory_order_relaxed);
+                audio_state_.auth_hmac_required     = hmac_required_.load(std::memory_order_relaxed) ? 1U : 0U;
+                audio_state_.auth_rejected_packets  = auth_rejected_pkts_.load(std::memory_order_relaxed) + midi_io_.auth_rejected();
+                audio_state_.cspl2_tx_packets       = cspl2_tx_pkts_.load(std::memory_order_relaxed);
+                audio_state_.cspl2_rx_cmds          = cspl2_rx_cmds_.load(std::memory_order_relaxed);
+
+                audio_state_.smpte_dual_path_enabled  = smpte_dual_path_.load(std::memory_order_relaxed) ? 1U : 0U;
+                audio_state_.smpte_single_nic_blocked = smpte_single_nic_blocked_.load(std::memory_order_relaxed);
+                audio_state_.smpte_path_a_pkts        = smpte_path_a_pkts_.load(std::memory_order_relaxed);
+                audio_state_.smpte_path_b_pkts        = smpte_path_b_pkts_.load(std::memory_order_relaxed);
+                audio_state_.smpte_dedup_merged       = smpte_dedup_merged_.load(std::memory_order_relaxed);
+                audio_state_.iem_active_mask          = iem_active_mask_.load(std::memory_order_relaxed);
+                audio_state_.scenes_saved_mask        = scenes_saved_mask_.load(std::memory_order_relaxed);
+                audio_state_.show_save_count          = show_save_count_.load(std::memory_order_relaxed);
+
                 midi_io_.export_telemetry(audio_state_);
                 midi_synth_.export_telemetry(audio_state_);
                 for (uint32_t u = 0; u < CHRONO_MAX_USB_OUT_CH; ++u) {
@@ -1610,7 +2097,7 @@ private:
                 for (uint32_t b = 0; b < kAuxBuses; ++b) {
                     audio_state_.iem_tx_packets[b] = iem_tx_pkts_[b].load(std::memory_order_relaxed);
                 }
-                /* Debounced non-volatile show auto-save (~1.5s after last change, written on Core 10) */
+
                 if (show_dirty_ && (mono_ns() - show_dirty_since_ns_) >= 1500000000ULL) {
                     show_dirty_ = false;
                     capture_snapshot(pending_show_save_, 0xFFU);
@@ -1619,7 +2106,6 @@ private:
                     futex_wake_all(rec_notify_);
                 }
                 {
-                    /* Copy current RF64 filename lock-free (published on open) */
                     uint32_t fn_gen = rec_fn_gen_.load(std::memory_order_acquire);
                     if (fn_gen != last_fn_gen_) {
                         std::memcpy(audio_state_.rf64_filename, rec_filename_buf_, sizeof(audio_state_.rf64_filename));
@@ -1635,82 +2121,344 @@ private:
         }
     }
 
-    /* Core 2: AoIP 256-ch ULAC-256 Container v3 + RAID-6 (34,32) TX + PTP-Lite + 60 Hz Tandem Split Manifest */
+    /* Core 2: Unified CLNK v2 Duplex (:50300/:50210) + 75 us Micro-Burst Paced 256-ch ULAC-256 TX
+     *         + Full AoIP Return RX (ChronoRxMatrix -> PlayoutBuffer + timeline_lock) + 60 Hz CSPL2 HMAC-64 */
     void aoip_tx_loop() {
         pin_thread(2, SCHED_FIFO, 84);
         uint32_t pkt_seq = 0;
         ulac::transport::SfTxSeg segs[64];
         ulac::net::TxIov iovs[80];
         ulac::transport::FecRepairIov repairs[16];
-        uint8_t rx_buf[2048];
-        ulac::net::RxDatagram rx_dgs[8];
-        std::vector<uint8_t> ret_rx_buf(64U * 1536U);
-        ulac::net::RxDatagram ret_dgs[64];
+        std::vector<uint8_t> rx_batch_buf(64U * 1536U);
+        ulac::net::RxDatagram rx_dgs[64];
+
         uint64_t last_manifest_ns = 0;
-        uint64_t next_rx_pop_seq  = UINT64_MAX;
+        uint64_t last_clnk_sess_ns= 0;
+        uint64_t last_beacon_ns   = 0;
+        uint8_t  name_cycle_base  = 0;
+        uint64_t cspl2_tx_nonce   = (mono_ns() / 1000ULL) | 1ULL;
 
-        while (!g_stop.load(std::memory_order_acquire)) {
-            /* 0. Service incoming 256-ch Studio Return AoIP RX on Path A (:50214) & Path B (:50218) w/ SMPTE 2022-7 Dedup */
-            auto ingest_return_path = [&](ulac::net::UdpEngine &eng, bool is_path_b) {
-                uint32_t nr = eng.recv_batch(ret_dgs, 64U, ret_rx_buf.data(), 1536U);
-                for (uint32_t i = 0; i < nr; ++i) {
-                    ulac::transport::ChronoHeader hdr{};
-                    if (!ulac::transport::parse_chrono_header(ret_dgs[i].data, ret_dgs[i].len, hdr)) continue;
-                    aoip_rx_pkts_.fetch_add(1U, std::memory_order_relaxed);
-                    bool is_fec = (hdr.version_flags & ulac::transport::kFlagIsFec) != 0U;
-                    if (!is_fec) {
-                        if (!rx_dedup_.accept(hdr.sample_seq_64, hdr.tile_id, is_path_b)) continue;
-                        smpte_dedup_merged_.store(rx_dedup_.duplicates_dropped(), std::memory_order_relaxed);
-                    }
-                    rx_matrix_.ingest_packet(ret_dgs[i].data, ret_dgs[i].len);
-                    if (!is_fec) {
-                        if (next_rx_pop_seq == UINT64_MAX || hdr.sample_seq_64 > next_rx_pop_seq + 8ULL * kBlockSamples) {
-                            next_rx_pop_seq = hdr.sample_seq_64;
-                        }
-                        if (rx_matrix_.frame_complete(hdr.sample_seq_64)) {
-                            uint32_t rw = rx_ret_w_.load(std::memory_order_relaxed);
-                            uint32_t rr = rx_ret_r_.load(std::memory_order_acquire);
-                            if ((rw - rr) < kSplitRingSlots) {
-                                AoipRxBlock &rb = rx_return_ring_[rw & (kSplitRingSlots - 1U)];
-                                rb.sample_seq = hdr.sample_seq_64;
-                                rx_matrix_.pop_frame(hdr.sample_seq_64, rb.pcm_planar);
-                                rx_ret_w_.store(rw + 1U, std::memory_order_release);
-                                aoip_rx_frames_.fetch_add(1U, std::memory_order_relaxed);
-                                aoip_rx_fec_rec_.store(rx_matrix_.stats().packets_fec_recovered, std::memory_order_relaxed);
-                            }
-                        }
-                    }
-                }
-            };
-            ingest_return_path(udp_rx_a_, false);
-            ingest_return_path(udp_rx_b_, true);
+        /* AoIP Return RX PlayoutBuffer & Timeline-Lock State (0 heap alloc!) */
+        bool     rx_started        = false;
+        bool     rx_dac_on         = false;
+        bool     rx_in_gap         = false;
+        bool     rx_prev_incomp    = false;
+        bool     rx_verify         = false;
+        bool     rx_tl_valid       = false;
+        uint32_t rx_stream_id      = 0;
+        uint32_t rx_session_id     = 0;
+        uint64_t rx_seq_base       = 0;
+        uint64_t rx_first_f        = 0;
+        uint64_t rx_next_pop       = 0;
+        uint64_t rx_max_f          = 0;
+        uint64_t rx_pulls          = 0;
+        uint64_t rx_tl_end         = 0;
+        int64_t  rx_tl_off         = 0;
+        int64_t  rx_last_pkt_ns    = 0;
+        int64_t  rx_next_pull_ns   = 0;
+        bool     cur_asrc_bypass   = true;
+        constexpr uint32_t kRxReorder = 4U;
+        constexpr uint32_t kRxWarm    = 2U;
 
-            /* 1. Service any incoming PTP-Lite clock sync requests on port 50210 */
-            uint32_t nrx = udp_tx_.recv_batch(rx_dgs, 8U, rx_buf, 256U);
-            for (uint32_t i = 0; i < nrx; ++i) {
-                ulac::net::PtpLitePacket ptp{};
-                if (ulac::net::parse_ptp_packet(rx_dgs[i].data, rx_dgs[i].len, ptp) && ptp.type == 1U) {
-                    ptp.type  = 2U;
-                    ptp.t2_ns = rx_dgs[i].rx_ns;
-                    ptp.t3_ns = ulac::net::monotonic_time_ns();
-                    uint8_t out_ptp[ulac::net::kPtpBytes];
-                    ulac::net::serialize_ptp_packet(ptp, out_ptp);
-                    ulac::net::UdpEndpoint ep{ulac::net::UdpEngine::ip_string(rx_dgs[i].src_ip), ntohs(rx_dgs[i].src_port)};
-                    udp_tx_.send_to(ep, out_ptp, sizeof(out_ptp));
+        auto reset_rx_stream = [&](uint32_t stream_id, uint32_t sess_id, uint64_t seq_base, bool verify_shm) noexcept {
+            rx_matrix_.reset();
+            rx_playout_.reset();
+            rx_dedup_.reset();
+            rx_started     = false;
+            rx_dac_on      = false;
+            rx_in_gap      = false;
+            rx_prev_incomp = false;
+            rx_tl_valid    = false;
+            rx_verify      = verify_shm;
+            rx_stream_id   = stream_id;
+            rx_session_id  = sess_id;
+            rx_seq_base    = seq_base;
+            rx_pulls       = 0;
+            rx_tl_end      = 0;
+            rx_tl_off      = 0;
+            aoip_rx_in_gap_.store(0U, std::memory_order_relaxed);
+            aoip_rx_exact_.store(0ULL, std::memory_order_relaxed);
+            aoip_rx_max_err_.store(0, std::memory_order_relaxed);
+            aoip_rx_underruns_.store(0ULL, std::memory_order_relaxed);
+        };
+
+        auto rx_pop_one = [&]() noexcept {
+            const uint64_t seq_smp = rx_next_pop * kBlockSamples;
+            const bool full = rx_matrix_.frame_complete(seq_smp);
+            rx_matrix_.pop_frame(seq_smp, rx_pop_scratch_.data());
+            aoip_rx_frames_.fetch_add(1ULL, std::memory_order_relaxed);
+            aoip_rx_fec_rec_.store(rx_matrix_.stats().packets_fec_recovered, std::memory_order_relaxed);
+
+            if (full && rx_verify && rx_next_pop >= (rx_seq_base / kBlockSamples)) {
+                const size_t ri = static_cast<size_t>((rx_next_pop - (rx_seq_base / kBlockSamples)) % kRefLoopFrames);
+                if (fnv1a_i32(rx_pop_scratch_.data(), rx_pop_scratch_.size()) == ref_hash_[ri]) {
+                    aoip_rx_exact_.fetch_add(1ULL, std::memory_order_relaxed);
+                } else if (!rx_prev_incomp) {
+                    const int32_t *refp = ref_loop_[ri].data();
+                    int32_t mx = aoip_rx_max_err_.load(std::memory_order_relaxed);
+                    for (size_t k = 0; k < rx_pop_scratch_.size(); ++k) {
+                        int32_t d = std::abs(refp[k] - rx_pop_scratch_[k]);
+                        if (d > mx) mx = d;
+                    }
+                    aoip_rx_max_err_.store(mx, std::memory_order_relaxed);
                 }
             }
+            rx_prev_incomp = !full;
 
+            if (rx_next_pop >= rx_first_f + kRxWarm) {
+                rx_playout_.push_frame(rx_pop_scratch_.data(), 0U, 0);
+                rx_tl_end = (rx_next_pop + 1ULL) * kBlockSamples;
+                if (rx_playout_.in_link_gap() && full) {
+                    bool locked_tl = false;
+                    if (rx_tl_valid && rx_dac_on) {
+                        const int64_t want = static_cast<int64_t>(rx_tl_end) -
+                                             (static_cast<int64_t>(rx_pulls) * static_cast<int64_t>(kBlockSamples) + rx_tl_off);
+                        if (want >= static_cast<int64_t>(kBlockSamples) + 4 && want <= 2000) {
+                            const int64_t tgt    = static_cast<int64_t>(rx_playout_.target_delay_samples());
+                            const int64_t ph_smp = tgt + static_cast<int64_t>(kBlockSamples) - want;
+                            /* Exact phase shift delta vs locked sample_seq_64 timeline (0 samples!) */
+                            rx_playout_.recenter_after_gap(static_cast<int32_t>(ph_smp * 256), 0U);
+                            const int64_t actual_after = static_cast<int64_t>(rx_tl_end) -
+                                                         static_cast<int64_t>(rx_playout_.fill_samples()) -
+                                                         (static_cast<int64_t>(rx_pulls) * static_cast<int64_t>(kBlockSamples) + rx_tl_off);
+                            aoip_rx_tl_delta_.store(static_cast<int32_t>(actual_after), std::memory_order_relaxed);
+                            aoip_rx_tl_relocks_.fetch_add(1U, std::memory_order_relaxed);
+                            locked_tl = true;
+                        }
+                    }
+                    if (!locked_tl) {
+                        rx_playout_.recenter_after_gap(0, ulac::sync::locked_start_margin_samples(kBlockSamples));
+                    }
+                    rx_in_gap = false;
+                    aoip_rx_in_gap_.store(0U, std::memory_order_relaxed);
+                }
+                if (!rx_dac_on && rx_playout_.fill_samples() >= rx_playout_.target_delay_samples() + kBlockSamples / 2U) {
+                    rx_playout_.set_start_margin(ulac::sync::locked_start_margin_samples(kBlockSamples));
+                    rx_dac_on = true;
+                    rx_next_pull_ns = static_cast<int64_t>(mono_ns());
+                }
+            }
+            ++rx_next_pop;
+        };
+
+        auto pump_rx_playout = [&](int64_t now_ns) noexcept {
+            if (!rx_started || !rx_dac_on) return;
+            while (now_ns >= rx_next_pull_ns) {
+                while (rx_playout_.fill_samples() < kBlockSamples + 8U && rx_next_pop < rx_max_f) {
+                    rx_pop_one();
+                }
+                if (rx_last_pkt_ns > 0 && (rx_next_pull_ns - rx_last_pkt_ns) > kLinkGapThreshNs && !rx_in_gap) {
+                    rx_in_gap = true;
+                    aoip_rx_in_gap_.store(1U, std::memory_order_relaxed);
+                    aoip_rx_gaps_.fetch_add(1U, std::memory_order_relaxed);
+                    rx_playout_.enter_link_gap();
+                }
+                if (!rx_in_gap && !rx_playout_.in_link_gap() && !rx_prev_incomp &&
+                    rx_playout_.fill_samples() >= kBlockSamples + 4U) {
+                    rx_tl_off   = static_cast<int64_t>(rx_tl_end) -
+                                  static_cast<int64_t>(rx_playout_.fill_samples()) -
+                                  static_cast<int64_t>(rx_pulls) * static_cast<int64_t>(kBlockSamples);
+                    rx_tl_valid = true;
+                }
+                const uint32_t next_buf = 1U - rx_dac_active_.load(std::memory_order_relaxed);
+                rx_playout_.pull_frame(rx_dac_out_[next_buf].data());
+                rx_dac_active_.store(next_buf, std::memory_order_release);
+                ++rx_pulls;
+                rx_next_pull_ns += 1000000LL; /* 1.000 ms @ 48 kHz */
+            }
+            aoip_rx_fill_.store(rx_playout_.fill_samples(), std::memory_order_relaxed);
+            aoip_rx_ppm_.store(rx_playout_.stats().current_ppm, std::memory_order_relaxed);
+            aoip_rx_underruns_.store(rx_playout_.stats().underruns, std::memory_order_relaxed);
+        };
+
+        auto lookup_peer_rx_port = [&](uint32_t ip_be) noexcept -> uint16_t {
+            for (const auto &p : clnk_peers_) {
+                if (p.valid && p.ip_be == ip_be && p.rx_port > 0U) return p.rx_port;
+            }
+            return CHRONO_PORT_SPLIT_TX_A;
+        };
+
+        auto ingest_udp_engine = [&](ulac::net::UdpEngine &eng, bool is_path_b, bool is_primary_50210) noexcept {
+            for (;;) {
+                const uint32_t nr = eng.recv_batch(rx_dgs, 64U, rx_batch_buf.data(), 1536U);
+                for (uint32_t i = 0; i < nr; ++i) {
+                    const uint8_t *d   = rx_dgs[i].data;
+                    const uint16_t len = rx_dgs[i].len;
+                    const int64_t  tns = rx_dgs[i].rx_ns;
+                    pump_rx_playout(tns);
+
+                    /* 1) PTP-Lite Clock Sync Request/Response on :50210 */
+                    if (is_primary_50210) {
+                        ulac::net::PtpLitePacket ptp{};
+                        if (ulac::net::parse_ptp_packet(d, len, ptp)) {
+                            if (ptp.type == 1U) {
+                                ptp.type  = 2U;
+                                ptp.t2_ns = tns;
+                                ptp.t3_ns = ulac::net::monotonic_time_ns();
+                                uint8_t rep[ulac::net::kPtpBytes];
+                                ulac::net::serialize_ptp_packet(ptp, rep);
+                                ulac::net::TxIov piov{rep, static_cast<uint16_t>(sizeof(rep)), nullptr, 0U};
+                                (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, rx_dgs[i].src_port, true}, &piov, 1U);
+                            }
+                            continue;
+                        }
+
+                        /* 2) CLNK v2 SESSION / BYE / PING / PONG on :50210 */
+                        if (chrono::tandem::clnk::is_clnk(d, len)) {
+                            chrono::tandem::clnk::Session cs{};
+                            uint32_t bye_sid = 0;
+                            chrono::tandem::clnk::Type pt{};
+                            uint64_t t0_ns = 0;
+                            if (chrono::tandem::clnk::read_session(d, len, cs)) {
+                                clnk_session_active_.store(1U, std::memory_order_relaxed);
+                                const bool want_verify = (cs.verify_ok != 0U && cs.test_signal == 2U &&
+                                                          cs.channels == kNumChannels && cs.frame_size == kBlockSamples);
+                                if (!rx_started || rx_session_id != cs.session_id || rx_stream_id != cs.stream_id) {
+                                    reset_rx_stream(cs.stream_id, cs.session_id, cs.seq_base, want_verify);
+                                }
+                                /* Auto-lock symmetric Split TX back to CrossLink client if not manually pinned elsewhere! */
+                                if (!split_manual_pin_.load(std::memory_order_relaxed) ||
+                                    !split_tx_enabled_.load(std::memory_order_relaxed)) {
+                                    const uint16_t peer_rx_pt = lookup_peer_rx_port(rx_dgs[i].src_ip);
+                                    const bool was_off = !split_tx_enabled_.load(std::memory_order_relaxed);
+                                    split_dest_ip_be_.store(rx_dgs[i].src_ip, std::memory_order_relaxed);
+                                    split_dest_port_.store(peer_rx_pt, std::memory_order_relaxed);
+                                    if (was_off) {
+                                        /* Drop stale ring backlog & emit immediate CLNK v2 SESSION before Frame 0 media! */
+                                        split_r_.store(split_w_.load(std::memory_order_acquire), std::memory_order_release);
+                                        const uint32_t sm = test_source_mode_.load(std::memory_order_relaxed);
+                                        chrono::tandem::clnk::Session rep_s{};
+                                        rep_s.channels    = static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
+                                        rep_s.frame_size  = kBlockSamples;
+                                        rep_s.sample_rate = kSampleRate;
+                                        rep_s.profile     = ULAC_PROFILE_L0;
+                                        rep_s.fec         = 1U;
+                                        rep_s.transport   = 0U;
+                                        rep_s.test_signal = (sm == 3U) ? 2U : 0U;
+                                        rep_s.verify_ok   = (sm == 3U) ? 1U : 0U;
+                                        rep_s.bit_depth   = 24U;
+                                        rep_s.stream_id   = kSplitStreamId;
+                                        rep_s.session_id  = tx_session_id_.load(std::memory_order_relaxed);
+                                        rep_s.seq_base    = 0ULL;
+                                        uint8_t sbuf[36];
+                                        chrono::tandem::clnk::write_session(rep_s, sbuf);
+                                        ulac::net::TxIov siov{sbuf, 36U, nullptr, 0U};
+                                        (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, htons(peer_rx_pt), true}, &siov, 1U);
+                                        last_clnk_sess_ns = static_cast<uint64_t>(tns);
+                                    }
+                                    split_tx_enabled_.store(true, std::memory_order_release);
+                                    struct in_addr ina{};
+                                    ina.s_addr = rx_dgs[i].src_ip;
+                                    ::inet_ntop(AF_INET, &ina, audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip));
+                                    audio_state_.split_dest_port  = peer_rx_pt;
+                                    audio_state_.split_tx_enabled = 1U;
+                                    audio_state_.hub_state        = CHRONO_HUB_LOCKED_STREAMING;
+                                }
+                            } else if (chrono::tandem::clnk::read_bye(d, len, bye_sid)) {
+                                if (rx_session_id == bye_sid) {
+                                    clnk_session_active_.store(0U, std::memory_order_relaxed);
+                                    rx_started = false;
+                                    rx_dac_on  = false;
+                                    rx_in_gap  = false;
+                                    aoip_rx_in_gap_.store(0U, std::memory_order_relaxed);
+                                    if (!split_manual_pin_.load(std::memory_order_relaxed)) {
+                                        split_tx_enabled_.store(false, std::memory_order_release);
+                                        audio_state_.split_tx_enabled = 0U;
+                                        audio_state_.hub_state        = CHRONO_HUB_STANDBY;
+                                    }
+                                }
+                            } else if (chrono::tandem::clnk::read_ping_pong(d, len, pt, t0_ns) &&
+                                       pt == chrono::tandem::clnk::kPing) {
+                                uint8_t pong[14];
+                                chrono::tandem::clnk::write_ping_pong(chrono::tandem::clnk::kPong, t0_ns, pong);
+                                ulac::net::TxIov piov{pong, 14U, nullptr, 0U};
+                                (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, rx_dgs[i].src_port, true}, &piov, 1U);
+                            }
+                            continue;
+                        }
+                    }
+
+                    /* 3) ULAC-256 Container v3 / RAID-6 Media & FEC Superframe Segments */
+                    ulac::transport::ChronoHeader hdr{};
+                    if (!ulac::transport::parse_chrono_header(d, len, hdr)) continue;
+                    const bool is_fec = (hdr.version_flags & ulac::transport::kFlagIsFec) != 0U;
+
+                    if (!rx_started) {
+                        if (is_fec) continue;
+                        rx_stream_id = hdr.stream_id;
+                        rx_started   = true;
+                        rx_first_f = rx_next_pop = rx_max_f = hdr.sample_seq_64 / kBlockSamples;
+                    } else if (hdr.stream_id != rx_stream_id && !is_fec) {
+                        reset_rx_stream(hdr.stream_id, hdr.stream_id, hdr.sample_seq_64, false);
+                        rx_started = true;
+                        rx_first_f = rx_next_pop = rx_max_f = hdr.sample_seq_64 / kBlockSamples;
+                    } else if (hdr.stream_id != rx_stream_id) {
+                        continue;
+                    }
+
+                    aoip_rx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+                    rx_last_pkt_ns = tns;
+
+                    if (!is_fec) {
+                        if (!rx_dedup_.accept(hdr.sample_seq_64, hdr.tile_id, is_path_b, hdr.frame_samples)) {
+                            smpte_dedup_merged_.store(rx_dedup_.duplicates_dropped(), std::memory_order_relaxed);
+                            continue;
+                        }
+                        smpte_dedup_merged_.store(rx_dedup_.duplicates_dropped(), std::memory_order_relaxed);
+                        const uint64_t f = hdr.sample_seq_64 / kBlockSamples;
+                        if (rx_in_gap && f > rx_max_f && f > rx_next_pop) {
+                            rx_next_pop = f;
+                            rx_max_f    = f;
+                        }
+                        if (f > rx_max_f) rx_max_f = f;
+                    }
+
+                    while (rx_max_f >= rx_next_pop + kRxReorder) rx_pop_one();
+                    rx_matrix_.ingest_packet(d, len);
+                    while (rx_next_pop <= rx_max_f && rx_matrix_.frame_complete(rx_next_pop * kBlockSamples)) {
+                        rx_pop_one();
+                    }
+                }
+                if (nr < 64U) break;
+            }
+        };
+
+        while (!g_stop.load(std::memory_order_acquire)) {
+            /* Dynamic ASRC bypass toggle check */
+            const bool want_byp = aoip_rx_asrc_bypass_req_.load(std::memory_order_acquire);
+            if (want_byp != cur_asrc_bypass) {
+                cur_asrc_bypass = want_byp;
+                rx_playout_.configure(kNumChannels, kBlockSamples, 24U, ULAC_BUFFER_LOCKED,
+                                      4U * kBlockSamples, 2U * kBlockSamples, 20U * kBlockSamples,
+                                      /*clock_sync_disabled=*/cur_asrc_bypass, 2048U, kSampleRate);
+                rx_started = false;
+                rx_dac_on  = false;
+            }
+
+            /* 0. Service incoming packets on :50210 (unified duplex), :50214 (Path A return), :50218 (Path B return) */
+            ingest_udp_engine(udp_tx_,   false, true);
+            ingest_udp_engine(udp_rx_a_, false, false);
+            ingest_udp_engine(udp_rx_b_, true,  false);
+            pump_rx_playout(static_cast<int64_t>(mono_ns()));
+
+            /* 0b. Service CLNK v2 Discovery (:50300), LVSP (:5028), and Signed CSPL2 Control (:50211) */
+            const uint64_t now_ns = mono_ns();
+            service_discovery_and_cspl2_rx(now_ns, last_beacon_ns);
+
+            /* 1. Pop next 1 ms 256-ch Split block from Core 4 (with short 500 us wait so RX stays sub-ms responsive!) */
             uint32_t r = split_r_.load(std::memory_order_relaxed);
             uint32_t w = split_w_.load(std::memory_order_acquire);
             if (r == w) {
                 uint32_t nv = split_notify_.load(std::memory_order_acquire);
                 if (split_r_.load(std::memory_order_relaxed) == split_w_.load(std::memory_order_acquire)) {
-                    futex_wait(split_notify_, nv);
+                    struct timespec fts{0, 400000L}; /* 400 us max sleep -> keeps AoIP RX & PTP-Lite ultra-responsive */
+                    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t *>(&split_notify_),
+                                    FUTEX_WAIT_PRIVATE, nv, &fts, nullptr, 0);
                 }
                 continue;
             }
 
-            if ((w - r) > 8U) r = w - 2U; /* Drop stale if consumer lagged */
+            if ((w - r) > 8U) r = w - 2U;
             const SplitTxBlock &blk = split_ring_[r & (kSplitRingSlots - 1U)];
             split_r_.store(r + 1U, std::memory_order_release);
 
@@ -1724,6 +2472,30 @@ private:
             dest.port_be = htons(dst_pt);
             dest.valid   = true;
 
+            /* 2. Periodically emit CLNK v2 SESSION + PTP-Lite probe every 250 ms on :50210 */
+            if ((now_ns - last_clnk_sess_ns) >= 250000000ULL) {
+                last_clnk_sess_ns = now_ns;
+                const uint32_t sm = test_source_mode_.load(std::memory_order_relaxed);
+                chrono::tandem::clnk::Session sess{};
+                sess.channels    = static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
+                sess.frame_size  = kBlockSamples;
+                sess.sample_rate = kSampleRate;
+                sess.profile     = ULAC_PROFILE_L0;
+                sess.fec         = 1U; /* RAID-6 */
+                sess.transport   = 0U; /* Eth1472 */
+                sess.test_signal = (sm == 3U) ? 2U : 0U;
+                sess.verify_ok   = (sm == 3U) ? 1U : 0U;
+                sess.bit_depth   = 24U;
+                sess.stream_id   = kSplitStreamId;
+                sess.session_id  = tx_session_id_.load(std::memory_order_relaxed);
+                sess.seq_base    = 0ULL;
+                uint8_t sbuf[36];
+                chrono::tandem::clnk::write_session(sess, sbuf);
+                ulac::net::TxIov siov{sbuf, 36U, nullptr, 0U};
+                (void)udp_tx_.send_batch_iov(dest, &siov, 1U);
+            }
+
+            /* 3. Packetize 256-ch ULAC-256 Container v3 + 4-Lane RAID-6 (34,32) */
             uint32_t nseg = split_pktz_.packetize_superframe_iov(
                 blk.pcm_planar, blk.sample_seq, blk.capture_pts_ns, segs, 64U
             );
@@ -1734,7 +2506,6 @@ private:
             uint64_t tx_bytes_add = 0;
 
             for (uint32_t s = 0; s < nseg && niov < 72U; ++s) {
-                /* Stamp monotonic pkt_seq at ChronoHeader offset 12..15 (LE); 16..23 is sample_seq_64! */
                 uint32_t seq = pkt_seq++;
                 segs[s].hdr[12] = static_cast<uint8_t>(seq & 0xFFU);
                 segs[s].hdr[13] = static_cast<uint8_t>((seq >> 8) & 0xFFU);
@@ -1748,7 +2519,7 @@ private:
                 if (split_fec_.push_media_iov(seq, segs[s].hdr, static_cast<uint16_t>(ulac::transport::kSfTxHdrBytes),
                                               segs[s].data, segs[s].len)) {
                     while (nrep < 16U && niov < 80U &&
-                           split_fec_.pop_repair_iov(0x43485233U, blk.sample_seq, blk.capture_pts_ns,
+                           split_fec_.pop_repair_iov(kSplitStreamId, blk.sample_seq, blk.capture_pts_ns,
                                                      kBlockSamples, repairs[nrep], false)) {
                         iovs[niov++] = ulac::net::TxIov{
                             repairs[nrep].hdr,
@@ -1762,65 +2533,283 @@ private:
                 }
             }
 
-            const uint8_t dmask = smpte_drop_mask_.load(std::memory_order_acquire);
+            /* 4. Hardware 75 us Micro-Burst Pacing (prevents RTL8111H TX FIFO overflow!) */
+            const uint8_t  dmask    = smpte_drop_mask_.load(std::memory_order_acquire);
+            const bool     dual_on  = smpte_dual_path_.load(std::memory_order_acquire);
+            const uint32_t burst_sz = (niov <= 32U) ? 8U : 14U;
             uint32_t sent = 0;
-            if ((dmask & 1U) == 0U) {
-                sent = udp_tx_.send_batch_iov(dest, iovs, niov);
-                smpte_path_a_pkts_.fetch_add(sent, std::memory_order_relaxed);
-            }
-            if (smpte_dual_path_.load(std::memory_order_acquire) && (dmask & 2U) == 0U) {
+
+            ulac::net::UdpDest dest_b{};
+            if (dual_on) {
                 uint32_t ip_b = smpte_path_b_ip_be_.load(std::memory_order_relaxed);
-                if (ip_b == 0U) ip_b = dst_ip;
-                ulac::net::UdpDest dest_b{};
-                dest_b.ip_be   = ip_b;
+                dest_b.ip_be   = (ip_b != 0U) ? ip_b : dst_ip;
                 dest_b.port_be = htons(smpte_path_b_port_.load(std::memory_order_relaxed));
                 dest_b.valid   = true;
-                uint32_t sb = udp_tx_b_.send_batch_iov(dest_b, iovs, niov);
-                smpte_path_b_pkts_.fetch_add(sb, std::memory_order_relaxed);
-                sent += sb;
             }
+
+            struct timespec pace_ts{};
+            ::clock_gettime(CLOCK_MONOTONIC, &pace_ts);
+
+            for (uint32_t off = 0; off < niov; off += burst_sz) {
+                const uint32_t cnt = std::min<uint32_t>(burst_sz, niov - off);
+                if ((dmask & 1U) == 0U) {
+                    uint32_t sa = udp_tx_.send_batch_iov(dest, iovs + off, cnt);
+                    smpte_path_a_pkts_.fetch_add(sa, std::memory_order_relaxed);
+                    sent += sa;
+                }
+                if (dual_on && (dmask & 2U) == 0U) {
+                    uint32_t sb = udp_tx_b_.send_batch_iov(dest_b, iovs + off, cnt);
+                    smpte_path_b_pkts_.fetch_add(sb, std::memory_order_relaxed);
+                    sent += sb;
+                }
+                if (off + cnt < niov) {
+                    /* Drain incoming RX packets during micro-burst pacing window & sleep exact 75 us */
+                    ingest_udp_engine(udp_tx_,   false, true);
+                    ingest_udp_engine(udp_rx_a_, false, false);
+                    add_ns(pace_ts, static_cast<uint64_t>(kTxMicroBurstUs) * 1000ULL);
+                    while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &pace_ts, nullptr) == EINTR) {}
+                }
+            }
+
             split_tx_packets_.fetch_add(sent, std::memory_order_relaxed);
             split_tx_bytes_.fetch_add(tx_bytes_add, std::memory_order_relaxed);
             split_tx_frames_.fetch_add(1U, std::memory_order_relaxed);
 
-            /* Emit 60 Hz Tandem Split Manifest UDP control packet on (dst_port + 1 = 50211) */
-            uint64_t now = mono_ns();
-            if (manifest_fd_ >= 0 && (now - last_manifest_ns >= 16666667ULL || manifest_dirty_.exchange(false, std::memory_order_acq_rel))) {
-                last_manifest_ns = now;
-                ChronoAudioState snap{};
-                if (chrono_audio_read(bus_, snap, 8U)) {
-                    char mbuf[1024];
-                    int n = std::snprintf(
-                        mbuf, sizeof(mbuf),
-                        "CSPL1|{\"rev\":%u,\"ch0_preamp_x10\":%d,\"ch0_comp_x10\":%d,\"ch0_tap\":%u,"
-                        "\"ch0_muted\":%u,\"ch0_hs_b\":%u,\"ch0_fb0\":%u,\"clips\":%u,"
-                        "\"studio_ptt\":%u,\"cue_dim_x10\":%d,\"scene\":%u}",
-                        snap.manifest_revision,
-                        static_cast<int>(snap.stage_preamp_db_x10[0]),
-                        static_cast<int>(snap.studio_trim_comp_db_x10[0]),
-                        static_cast<unsigned>(snap.tap_mode[0]),
-                        static_cast<unsigned>(snap.stage_muted[0]),
-                        static_cast<unsigned>(snap.hot_spare_active_b[0]),
-                        static_cast<unsigned>(snap.feedback_notch_hz[0][0]),
-                        snap.clip_alert_count,
-                        static_cast<unsigned>(snap.tie_line_studio_ptt),
-                        static_cast<int>(snap.cue_dim_db_x10),
-                        static_cast<unsigned>(snap.active_scene_id)
-                    );
-                    if (n > 0) {
-                        struct sockaddr_in msa{};
-                        msa.sin_family      = AF_INET;
-                        msa.sin_addr.s_addr = dst_ip;
-                        msa.sin_port        = htons(static_cast<uint16_t>(dst_pt + 1U));
-                        (void)::sendto(manifest_fd_, mbuf, static_cast<size_t>(n), MSG_DONTWAIT,
-                                       reinterpret_cast<const struct sockaddr *>(&msa), sizeof(msa));
+            /* 5. Emit 60 Hz 256-Channel HMAC-SHA256-64 Signed CSPL2 Tandem Split Manifest on :50211 */
+            uint64_t t_after = mono_ns();
+            if (manifest_fd_ >= 0 &&
+                (t_after - last_manifest_ns >= 16666667ULL || manifest_dirty_.exchange(false, std::memory_order_acq_rel))) {
+                last_manifest_ns = t_after;
+                emit_cspl2_manifest(dst_ip, static_cast<uint16_t>(CHRONO_PORT_MANIFEST), cspl2_tx_nonce, name_cycle_base);
+            }
+        }
+    }
+
+    void service_discovery_and_cspl2_rx(uint64_t now_ns, uint64_t &last_beacon_ns) noexcept {
+        /* 1. Broadcast CLNK v2 Beacon on :50300 every 500 ms + respond to incoming CLNK probes */
+        if (clnk_disc_fd_ >= 0) {
+            uint8_t dbuf[256];
+            struct sockaddr_in src{};
+            socklen_t slen = sizeof(src);
+            for (int k = 0; k < 16; ++k) {
+                ssize_t nr = ::recvfrom(clnk_disc_fd_, dbuf, sizeof(dbuf), MSG_DONTWAIT,
+                                        reinterpret_cast<struct sockaddr *>(&src), &slen);
+                if (nr <= 0) break;
+                chrono::tandem::clnk::Beacon rb{};
+                if (chrono::tandem::clnk::read_beacon(dbuf, static_cast<size_t>(nr), rb)) {
+                    /* Ignore our own broadcast reflection */
+                    if (std::strcmp(rb.name, hostname_) == 0 && rb.port == CHRONO_PORT_SPLIT_TX_A) continue;
+                    /* Cache discovered CrossLink client's RX port */
+                    size_t slot = 0;
+                    uint64_t oldest = UINT64_MAX;
+                    for (size_t i = 0; i < clnk_peers_.size(); ++i) {
+                        if (clnk_peers_[i].valid && clnk_peers_[i].ip_be == src.sin_addr.s_addr) {
+                            slot = i;
+                            break;
+                        }
+                        if (!clnk_peers_[i].valid) { slot = i; break; }
+                        if (clnk_peers_[i].seen_ns < oldest) { oldest = clnk_peers_[i].seen_ns; slot = i; }
                     }
+                    clnk_peers_[slot].valid   = true;
+                    clnk_peers_[slot].ip_be   = src.sin_addr.s_addr;
+                    clnk_peers_[slot].rx_port = rb.port ? rb.port : CHRONO_PORT_SPLIT_TX_A;
+                    clnk_peers_[slot].seen_ns = now_ns;
+                    std::snprintf(clnk_peers_[slot].name, sizeof(clnk_peers_[slot].name),
+                                  "%.*s", static_cast<int>(sizeof(clnk_peers_[slot].name) - 1U), rb.name);
+                    std::snprintf(audio_state_.clnk_peer_name, sizeof(audio_state_.clnk_peer_name),
+                                  "%.*s", static_cast<int>(sizeof(audio_state_.clnk_peer_name) - 1U), rb.name);
+
+                    /* Immediate unicast CLNK v2 Beacon reply so `--discover` finds Xeon in < 5 ms! */
+                    send_clnk_beacon(&src);
+                }
+            }
+            if ((now_ns - last_beacon_ns) >= 500000000ULL) {
+                last_beacon_ns = now_ns;
+                send_clnk_beacon(nullptr);
+            }
+        }
+
+        /* 2. Respond to LVSP discovery probes on :5028 */
+        if (lvsp_disc_fd_ >= 0) {
+            char lbuf[256];
+            struct sockaddr_in src{};
+            socklen_t slen = sizeof(src);
+            while (::recvfrom(lvsp_disc_fd_, lbuf, sizeof(lbuf), MSG_DONTWAIT,
+                              reinterpret_cast<struct sockaddr *>(&src), &slen) > 0) {
+                char rep[128];
+                int n = std::snprintf(rep, sizeof(rep),
+                                      "CHRONO_STAGEBOX|%s|%s|50210|256|48000",
+                                      hostname_, CHRONO_VERSION_FULL);
+                if (n > 0) {
+                    (void)::sendto(lvsp_disc_fd_, rep, static_cast<size_t>(n), MSG_DONTWAIT,
+                                   reinterpret_cast<const struct sockaddr *>(&src), sizeof(src));
+                }
+            }
+        }
+
+        /* 3. Verify incoming CSPL2 remote preamp / tie-line control datagrams on :50211 (HMAC-SHA256-64 + Anti-Replay) */
+        if (manifest_fd_ >= 0) {
+            uint8_t cbuf[512];
+            struct sockaddr_in src{};
+            socklen_t slen = sizeof(src);
+            for (int k = 0; k < 16; ++k) {
+                ssize_t nr = ::recvfrom(manifest_fd_, cbuf, sizeof(cbuf), MSG_DONTWAIT,
+                                        reinterpret_cast<struct sockaddr *>(&src), &slen);
+                if (nr <= 0) break;
+                const bool req_hmac = hmac_required_.load(std::memory_order_acquire);
+                chrono::tandem::Cspl2ControlPacket ctl{};
+                if (!chrono::tandem::verify_cspl2_control(cbuf, static_cast<size_t>(nr),
+                                                          tandem_key_, req_hmac, &cspl2_replay_, ctl)) {
+                    auth_rejected_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+                    continue;
+                }
+                cspl2_rx_cmds_.fetch_add(1ULL, std::memory_order_relaxed);
+                if (ctl.cmd_op == CHRONO_CSPL2_CMD_SET_PREAMP && ctl.channel < kNumChannels && bus_) {
+                    ChronoCommandSlot cmd{};
+                    cmd.opcode         = CHRONO_CMD_SET_STAGE_PREAMP;
+                    cmd.actor_role     = 2U; /* Engineer */
+                    cmd.issued_mono_ns = now_ns;
+                    cmd.param_u32[0]   = ctl.channel;
+                    cmd.param_u32[1]   = (ctl.param_u32 >> 2) & 1U;
+                    cmd.param_i32[0]   = ctl.param_i16;
+                    (void)chrono_cmd_enqueue(bus_, cmd);
+
+                    if ((ctl.param_u32 & 0x08U) != 0U) {
+                        ChronoCommandSlot cmd48{};
+                        cmd48.opcode         = CHRONO_CMD_SET_CHANNEL_48V_PAD;
+                        cmd48.actor_role     = 2U;
+                        cmd48.issued_mono_ns = now_ns;
+                        cmd48.param_u32[0]   = ctl.channel;
+                        cmd48.param_u32[1]   = (ctl.param_u32 & 0x01U) ? 1U : 0U;
+                        cmd48.param_u32[2]   = (ctl.param_u32 & 0x02U) ? 1U : 0U;
+                        cmd48.param_u32[3]   = (ctl.param_u32 & 0x04U) ? 1U : 0U;
+                        (void)chrono_cmd_enqueue(bus_, cmd48);
+                    }
+                } else if (ctl.cmd_op == CHRONO_CSPL2_CMD_SET_TIELINE && bus_) {
+                    ChronoCommandSlot cmd{};
+                    cmd.opcode         = CHRONO_CMD_SET_TIE_LINE;
+                    cmd.actor_role     = 2U;
+                    cmd.issued_mono_ns = now_ns;
+                    cmd.param_u32[0]   = ctl.channel & 3U;
+                    cmd.param_u32[1]   = (ctl.param_u32 != 0U) ? 1U : 0U;
+                    (void)chrono_cmd_enqueue(bus_, cmd);
+                } else if (ctl.cmd_op == CHRONO_CSPL2_CMD_PING_SUB) {
+                    /* Authenticated studio manifest subscriber */
+                    cspl2_sub_addr_  = src;
+                    cspl2_sub_valid_ = true;
+                    manifest_dirty_.store(true, std::memory_order_release);
                 }
             }
         }
     }
 
-    /* Core 3: Remote PFL 2-ch ULAC-256 (96-sample = 2.0 ms) Encoder -> Lock-Free SHM PFL Ring */
+    void send_clnk_beacon(const struct sockaddr_in *unicast_to) noexcept {
+        if (clnk_disc_fd_ < 0) return;
+        chrono::tandem::clnk::Beacon b{};
+        std::snprintf(b.name, sizeof(b.name), "%s", hostname_);
+        b.port     = CHRONO_PORT_SPLIT_TX_A;
+        b.mode     = 2U; /* Duplex Stagebox Server */
+        b.channels = kNumChannels;
+        uint32_t nid = 2166136261U;
+        for (const char *p = hostname_; *p; ++p) { nid ^= static_cast<uint8_t>(*p); nid *= 16777619U; }
+        b.node_id = nid;
+
+        uint8_t pkt[47];
+        chrono::tandem::clnk::write_beacon(b, pkt);
+
+        if (unicast_to != nullptr) {
+            (void)::sendto(clnk_disc_fd_, pkt, sizeof(pkt), MSG_DONTWAIT,
+                           reinterpret_cast<const struct sockaddr *>(unicast_to), sizeof(*unicast_to));
+            clnk_beacons_tx_.fetch_add(1U, std::memory_order_relaxed);
+            return;
+        }
+
+        /* Broadcast on all active IPv4 subnet broadcast addresses + 255.255.255.255 */
+        struct ifaddrs *ifa_head = nullptr;
+        if (::getifaddrs(&ifa_head) == 0) {
+            for (auto *ifa = ifa_head; ifa != nullptr; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+                if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+                if ((ifa->ifa_flags & IFF_BROADCAST) != 0 && ifa->ifa_broadaddr != nullptr) {
+                    struct sockaddr_in dst = *reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_broadaddr);
+                    dst.sin_port = htons(CHRONO_PORT_CLNK_DISC);
+                    (void)::sendto(clnk_disc_fd_, pkt, sizeof(pkt), MSG_DONTWAIT,
+                                   reinterpret_cast<const struct sockaddr *>(&dst), sizeof(dst));
+                }
+            }
+            ::freeifaddrs(ifa_head);
+        }
+        struct sockaddr_in all{};
+        all.sin_family      = AF_INET;
+        all.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        all.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
+        (void)::sendto(clnk_disc_fd_, pkt, sizeof(pkt), MSG_DONTWAIT,
+                       reinterpret_cast<const struct sockaddr *>(&all), sizeof(all));
+        clnk_beacons_tx_.fetch_add(1U, std::memory_order_relaxed);
+    }
+
+    void emit_cspl2_manifest(uint32_t dst_ip_be, uint16_t dst_port, uint64_t &nonce_counter, uint8_t &name_base) noexcept {
+        ChronoAudioState snap{};
+        if (!chrono_audio_read(bus_, snap, 8U)) return;
+
+        chrono::tandem::Cspl2ManifestPacket pkt{};
+        pkt.flags = CHRONO_CSPL2_FLAG_HMAC64;
+        if (snap.tie_line_studio_ptt) pkt.flags |= CHRONO_CSPL2_FLAG_STUDIO_PTT;
+        if (snap.tie_line_stage_ptt)  pkt.flags |= CHRONO_CSPL2_FLAG_STAGE_PTT;
+        if (snap.cue_dim_active)      pkt.flags |= CHRONO_CSPL2_FLAG_CUE_DIM;
+        if (bus_ && bus_->telemetry.on_air_locked) pkt.flags |= CHRONO_CSPL2_FLAG_ON_AIR;
+
+        pkt.active_scene_id = snap.active_scene_id;
+        pkt.seq_nonce       = ++nonce_counter;
+        pkt.split_rev_64    = snap.manifest_revision;
+        pkt.cue_dim_db_x10  = snap.cue_dim_db_x10;
+        pkt.active_channels = snap.active_audio_ch;
+        pkt.sample_rate     = snap.sample_rate;
+
+        std::memcpy(pkt.phantom_48v, snap.phantom_48v_mask, sizeof(pkt.phantom_48v));
+        std::memcpy(pkt.pad_on,      snap.pad_on_mask,      sizeof(pkt.pad_on));
+        std::memcpy(pkt.phase_inv,   snap.phase_inv_mask,   sizeof(pkt.phase_inv));
+
+        for (uint32_t c = 0; c < kNumChannels; ++c) {
+            const uint32_t w = c >> 6;
+            const uint64_t b = 1ULL << (c & 63U);
+            if (snap.tap_mode[c] == CHRONO_TAP_POST_CLEAN) pkt.tap_post_clean[w] |= b;
+            if (snap.stage_muted[c])                       pkt.stage_muted[w]    |= b;
+            if (snap.hot_spare_active_b[c])                pkt.hot_spare_b[w]    |= b;
+            if (snap.adc_clip_alert[c])                    pkt.clip_alert[w]     |= b;
+            if (snap.recall_safe[c])                       pkt.recall_safe[w]    |= b;
+            pkt.analog_gain_db_x10[c]      = snap.stage_preamp_db_x10[c];
+            pkt.studio_trim_comp_db_x10[c] = snap.studio_trim_comp_db_x10[c];
+        }
+
+        pkt.name_chunk_base  = name_base;
+        pkt.name_chunk_count = 2U;
+        pkt.clip_alert_count = static_cast<uint16_t>(std::min<uint32_t>(snap.clip_alert_count, 65535U));
+        pkt.ch0_fb_notch_hz  = snap.feedback_notch_hz[0][0];
+        for (uint32_t k = 0; k < 2U; ++k) {
+            const uint32_t ch_idx = (static_cast<uint32_t>(name_base) + k) & 255U;
+            std::snprintf(pkt.ch_names[k], sizeof(pkt.ch_names[k]),
+                          "%.*s", static_cast<int>(sizeof(pkt.ch_names[k]) - 1U), snap.channel_name[ch_idx]);
+        }
+        name_base = static_cast<uint8_t>((static_cast<uint32_t>(name_base) + 2U) & 255U);
+
+        chrono::tandem::sign_cspl2_manifest(pkt, tandem_key_);
+
+        struct sockaddr_in msa{};
+        msa.sin_family      = AF_INET;
+        msa.sin_addr.s_addr = dst_ip_be;
+        msa.sin_port        = htons(dst_port);
+        (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
+                       reinterpret_cast<const struct sockaddr *>(&msa), sizeof(msa));
+        if (cspl2_sub_valid_ &&
+            (cspl2_sub_addr_.sin_addr.s_addr != msa.sin_addr.s_addr || cspl2_sub_addr_.sin_port != msa.sin_port)) {
+            (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
+                           reinterpret_cast<const struct sockaddr *>(&cspl2_sub_addr_), sizeof(cspl2_sub_addr_));
+        }
+        cspl2_tx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+
+    /* Core 3: Remote PFL 2-ch ULAC-256 Encoder + CIEM2 HMAC-64 0.50 ms ULAC-IEM */
     void pfl_encode_loop() {
         pin_thread(3, SCHED_FIFO, 82);
         int32_t stereo_planar[2 * 96]{};
@@ -1851,18 +2840,46 @@ private:
             cur_st   = b.src_type;
             cur_idx  = b.src_idx;
 
-            /* Poll CIEM1 mobile IEM subscriptions on UDP :50212 & stream 0.50 ms / 1.00 ms 1+1 Twin-Tail ONLY for active buses */
+            /* Poll CIEM2 HMAC-SHA256-64 mobile IEM subscriptions on UDP :50212 */
             if (iem_fd_ >= 0) {
-                char cbuf[256];
+                uint8_t cbuf[256];
                 struct sockaddr_in src{};
                 socklen_t slen = sizeof(src);
                 while (true) {
                     ssize_t nr = ::recvfrom(iem_fd_, cbuf, sizeof(cbuf) - 1, MSG_DONTWAIT,
                                             reinterpret_cast<struct sockaddr *>(&src), &slen);
                     if (nr <= 0) break;
+                    const bool req_hmac = hmac_required_.load(std::memory_order_acquire);
+
+                    chrono::tandem::Ciem2SubPacket sub2{};
+                    if (static_cast<size_t>(nr) == sizeof(chrono::tandem::Ciem2SubPacket) &&
+                        cbuf[0] == 'C' && cbuf[1] == 'I' && cbuf[2] == 'E' && cbuf[3] == 'M' && cbuf[4] == 2U) {
+                        if (!chrono::tandem::verify_ciem2_sub(cbuf, static_cast<size_t>(nr),
+                                                              tandem_key_, req_hmac, &ciem2_replay_, sub2)) {
+                            auth_rejected_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+                            continue;
+                        }
+                        auto &sub = iem_subs_[sub2.aux_bus - 1U];
+                        if (sub2.op == 2U) {
+                            sub.active = false;
+                        } else {
+                            sub.active        = true;
+                            sub.frame_samples = (sub2.frame_samples == 48U) ? 48U : 24U;
+                            sub.profile       = static_cast<uint8_t>(std::min<uint8_t>(sub2.profile, 2U));
+                            sub.dst           = src;
+                            sub.last_seen_ns  = mono_ns();
+                        }
+                        continue;
+                    }
+
+                    /* Legacy unauthenticated CIEM1 text packet: strictly rejected when hmac_required == true! */
+                    if (req_hmac) {
+                        auth_rejected_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+                        continue;
+                    }
                     cbuf[nr] = '\0';
                     unsigned aux_id = 0, fsmp = 24, prof = 2;
-                    if (std::sscanf(cbuf, "CIEM1|SUB|%u|%u|%u", &aux_id, &fsmp, &prof) >= 1 &&
+                    if (std::sscanf(reinterpret_cast<const char *>(cbuf), "CIEM1|SUB|%u|%u|%u", &aux_id, &fsmp, &prof) >= 1 &&
                         aux_id >= 1U && aux_id <= kAuxBuses) {
                         auto &sub = iem_subs_[aux_id - 1U];
                         sub.active        = true;
@@ -1872,6 +2889,7 @@ private:
                         sub.last_seen_ns  = mono_ns();
                     }
                 }
+
                 const uint64_t now_ns = mono_ns();
                 uint16_t amask = 0;
                 for (uint32_t bus = 0; bus < kAuxBuses; ++bus) {
@@ -1881,14 +2899,13 @@ private:
                     amask |= static_cast<uint16_t>(1U << bus);
 
                     const uint32_t step = (sub.frame_samples == 24U) ? 24U : 48U;
-                    const uint32_t ulac_fs = step; /* libulac256 v1.9.0-unified native 24-sample (0.50 ms) & 48-sample (1.00 ms) frames */
                     for (uint32_t off = 0; off < kBlockSamples; off += step) {
                         int32_t iem_pcm[2 * 48]{};
-                        std::memcpy(&iem_pcm[0],       &b.aux_l[bus][off], sizeof(int32_t) * step);
-                        std::memcpy(&iem_pcm[ulac_fs], &b.aux_r[bus][off], sizeof(int32_t) * step);
+                        std::memcpy(&iem_pcm[0],    &b.aux_l[bus][off], sizeof(int32_t) * step);
+                        std::memcpy(&iem_pcm[step], &b.aux_r[bus][off], sizeof(int32_t) * step);
                         ulac_config_t icfg{};
                         icfg.num_channels  = 2U;
-                        icfg.frame_size    = static_cast<uint16_t>(ulac_fs);
+                        icfg.frame_size    = static_cast<uint16_t>(step);
                         icfg.bit_depth     = 24U;
                         icfg.tile_size     = 2U;
                         icfg.qmode         = ULAC_QMODE_PROFILE;
@@ -1951,14 +2968,24 @@ private:
                     slot.src_type      = cur_st;
                     slot.src_idx       = cur_idx;
                     (void)chrono_pfl_push(bus_, slot);
-                    /* 96 samples @ 48 kHz = 500 frames/sec => kbps = out_sz * 8 * 500 / 1000 = out_sz * 4 */
                     pfl_kbps_.store(static_cast<uint32_t>(out_sz * 4U), std::memory_order_relaxed);
                 }
             }
         }
     }
 
-    /* Core 10: Async 260-ch RF64 Poly-WAV Blackbox Recorder + Continuous 30s RAM Pre-Roll */
+    uint32_t refresh_rec_free_space() noexcept {
+        struct statvfs vfs{};
+        if (::statvfs("/var/rec", &vfs) == 0 && vfs.f_blocks > 0) {
+            const uint64_t free_b   = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+            const uint32_t free_mib = static_cast<uint32_t>(std::min<uint64_t>(free_b >> 20, 0xFFFFFFFFULL));
+            rf64_free_mib_.store(free_mib, std::memory_order_relaxed);
+            return free_mib;
+        }
+        return rf64_free_mib_.load(std::memory_order_relaxed);
+    }
+
+    /* Core 10: Async 260-ch RF64 Poly-WAV Blackbox Recorder + ENOSPC Guard + Non-RT Config/Show Service */
     void rf64_disk_loop() {
         pin_thread(10, SCHED_OTHER, 0);
         daw::disk::PolyWavWriter writer;
@@ -1967,9 +2994,67 @@ private:
         bool recording = false;
         std::string cur_rec_fname;
         uint64_t last_journal_ns = 0;
+        uint64_t last_statvfs_ns = 0;
+
+        auto safe_stop_on_low_disk = [&](const char *reason, uint32_t free_mib, uint32_t lim_mib) noexcept {
+            if (recording) {
+                (void)writer.close();
+                chrono::audio::remove_rf64_journal("/var/rec");
+                recording = false;
+            }
+            rec_cmd_state_.store(CHRONO_REC_DISK_LOW_SAFE_STOP, std::memory_order_release);
+            rec_live_state_.store(CHRONO_REC_DISK_LOW_SAFE_STOP, std::memory_order_release);
+            rf64_safe_stops_.fetch_add(1U, std::memory_order_relaxed);
+            rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
+            rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
+            push_audit_event(CHRONO_EVT_CRITICAL, "RF64_LOW_DISK_SAFE_STOP",
+                             "Safe-stopped 260-ch RF64 %s (%llu frames finalized, ds64 closed): %s (free=%u MiB < limit=%u MiB)",
+                             cur_rec_fname.c_str(), static_cast<unsigned long long>(writer.frames()),
+                             reason, free_mib, lim_mib);
+        };
 
         while (!g_stop.load(std::memory_order_acquire)) {
-            /* Persist split_dest.conf on Core 10 (off RT cores) for cold-reboot auto-resume */
+            /* Service Tandem HMAC security reload */
+            if (pending_security_reload_.exchange(false, std::memory_order_acq_rel)) {
+                load_or_init_tandem_security();
+            }
+
+            /* Service SMPTE 2022-7 physical multi-NIC verification */
+            if (pending_dp_check_.exchange(false, std::memory_order_acq_rel)) {
+                const bool want_en  = (pending_dp_enable_.load(std::memory_order_relaxed) != 0U);
+                const uint32_t ip_b = pending_dp_ip_be_.load(std::memory_order_relaxed);
+                const uint16_t pt_b = pending_dp_port_.load(std::memory_order_relaxed);
+                smpte_path_b_ip_be_.store(ip_b, std::memory_order_relaxed);
+                smpte_path_b_port_.store(pt_b, std::memory_order_relaxed);
+                audio_state_.smpte_path_b_port = pt_b;
+
+                if (!want_en) {
+                    smpte_dual_path_.store(false, std::memory_order_release);
+                    smpte_single_nic_blocked_.store(0U, std::memory_order_relaxed);
+                } else {
+                    const uint32_t ip_a = split_dest_ip_be_.load(std::memory_order_relaxed);
+                    const uint32_t eff_b = (ip_b != 0U) ? ip_b : ip_a;
+                    char if_a[32]{}, mac_a[32]{}, if_b[32]{}, mac_b[32]{};
+                    const bool ok_a = resolve_egress_nic_mac(ip_a,  if_a, sizeof(if_a), mac_a, sizeof(mac_a));
+                    const bool ok_b = resolve_egress_nic_mac(eff_b, if_b, sizeof(if_b), mac_b, sizeof(mac_b));
+                    const bool distinct_nics = ok_a && ok_b &&
+                                               std::strcmp(if_a, if_b) != 0 &&
+                                               mac_a[0] != '\0' && mac_b[0] != '\0' &&
+                                               std::strcmp(mac_a, mac_b) != 0;
+                    if (!distinct_nics && !allow_single_nic_2022_7_.load(std::memory_order_acquire)) {
+                        smpte_dual_path_.store(false, std::memory_order_release);
+                        smpte_single_nic_blocked_.store(1U, std::memory_order_relaxed);
+                        push_audit_event(CHRONO_EVT_WARN, "SMPTE_SINGLE_NIC_BLOCKED",
+                                         "Blocked fake SMPTE 2022-7 Dual-Path: Path A (%s %s) and Path B (%s %s) share physical NIC",
+                                         if_a[0] ? if_a : "eth0", mac_a, if_b[0] ? if_b : "eth0", mac_b);
+                    } else {
+                        smpte_dual_path_.store(true, std::memory_order_release);
+                        smpte_single_nic_blocked_.store(0U, std::memory_order_relaxed);
+                    }
+                }
+            }
+
+            /* Persist split_dest.conf */
             if (split_dest_dirty_.exchange(false, std::memory_order_acq_rel)) {
                 struct in_addr ina{};
                 ina.s_addr = split_dest_ip_be_.load(std::memory_order_relaxed);
@@ -1986,7 +3071,7 @@ private:
                     ::rename("/etc/chrono/split_dest.conf.tmp", "/etc/chrono/split_dest.conf");
                 }
             }
-            /* Service non-RT atomic Scene Save / Recall & Persistent Show Auto-Save on Core 10! */
+
             int32_t s_save = pending_scene_save_slot_.exchange(-1, std::memory_order_acq_rel);
             if (s_save >= 0 && s_save < static_cast<int32_t>(CHRONO_MAX_SCENES)) {
                 char spath[128];
@@ -2012,7 +3097,6 @@ private:
             }
             hotplug_.save_known_devices_if_dirty();
 
-            /* Phase-6B Non-RT SFZ + WAV Bank Hot-Load into ECC RAM with Atomic RCU Swap (Core 10) */
             int32_t sfz_slot = pending_sfz_slot_.exchange(-1, std::memory_order_acq_rel);
             if (sfz_slot >= 0 && sfz_slot < CHRONO_MAX_MIDI_INST) {
                 DIR *id = ::opendir("/var/rec/instruments");
@@ -2029,56 +3113,85 @@ private:
                 }
             }
 
+            const uint64_t now_ns = mono_ns();
+            if ((now_ns - last_statvfs_ns) >= 1000000000ULL) {
+                last_statvfs_ns = now_ns;
+                const uint32_t free_mib = refresh_rec_free_space();
+                const uint32_t lim_mib  = rf64_low_space_mib_.load(std::memory_order_acquire);
+                if (recording && free_mib < lim_mib) {
+                    safe_stop_on_low_disk("statvfs low-disk guard", free_mib, lim_mib);
+                }
+            }
+
             uint32_t req = rec_cmd_state_.load(std::memory_order_acquire);
 
-            /* Handle Start Recording transition: open RF64 Poly-WAV and splice RAM Pre-Roll! */
             if (req == CHRONO_REC_RECORDING && !recording) {
-                daw::disk::PolyFormat fmt{};
-                fmt.sample_rate = kSampleRate;
-                fmt.bits        = 24U;
-                fmt.map.reserve(kRecChannels);
-                for (uint16_t c = 1; c <= kNumChannels; ++c) fmt.map.push_back(c);
-                fmt.map.push_back(daw::disk::kMapPgmL);
-                fmt.map.push_back(daw::disk::kMapPgmR);
-                fmt.map.push_back(daw::disk::kMapCleanL);
-                fmt.map.push_back(daw::disk::kMapCleanR);
-                fmt.bext.description = "ChronoOS v1.0.0 260-ch Stagebox Blackbox RF64";
-                fmt.bext.originator  = "ChronoOS";
+                const uint32_t free_mib = refresh_rec_free_space();
+                const uint32_t lim_mib  = rf64_low_space_mib_.load(std::memory_order_acquire);
+                if (free_mib < lim_mib) {
+                    safe_stop_on_low_disk("pre-open low-disk guard", free_mib, lim_mib);
+                } else {
+                    daw::disk::PolyFormat fmt{};
+                    fmt.sample_rate = kSampleRate;
+                    fmt.bits        = 24U;
+                    fmt.map.reserve(kRecChannels);
+                    for (uint16_t c = 1; c <= kNumChannels; ++c) fmt.map.push_back(c);
+                    fmt.map.push_back(daw::disk::kMapPgmL);   /* Ch 257: Stage Main PA L */
+                    fmt.map.push_back(daw::disk::kMapPgmR);   /* Ch 258: Stage Main PA R */
+                    fmt.map.push_back(daw::disk::kMapCleanL); /* Ch 259: Discrete Engineer Cue L */
+                    fmt.map.push_back(daw::disk::kMapCleanR); /* Ch 260: Discrete Engineer Cue R */
+                    fmt.bext.description = "ChronoOS v1.4.0-unified 260-ch Stagebox Blackbox RF64";
+                    fmt.bext.originator  = "ChronoOS";
 
-                std::time_t now_t = std::time(nullptr);
-                char fname[64];
-                std::snprintf(fname, sizeof(fname), "chrono_blackbox_%lld.wav", static_cast<long long>(now_t));
-                std::string full_path = std::string("/var/rec/") + fname;
+                    std::time_t now_t = std::time(nullptr);
+                    char fname[64];
+                    std::snprintf(fname, sizeof(fname), "chrono_blackbox_%lld_%u.wav",
+                                  static_cast<long long>(now_t), rec_fn_gen_.load(std::memory_order_relaxed) + 1U);
+                    std::string full_path = std::string("/var/rec/") + fname;
 
-                if (writer.open(full_path, fmt, 4U << 20, 256ULL << 20)) {
-                    cur_rec_fname = fname;
-                    std::snprintf(rec_filename_buf_, sizeof(rec_filename_buf_), "%s", fname);
-                    rec_fn_gen_.fetch_add(1U, std::memory_order_release);
-                    recording = true;
-                    rec_live_state_.store(CHRONO_REC_RECORDING, std::memory_order_release);
-                    rec_chunk_max_us_.store(0U, std::memory_order_relaxed);
+                    if (writer.open(full_path, fmt, 4U << 20, 64ULL << 20)) {
+                        cur_rec_fname = fname;
+                        std::snprintf(rec_filename_buf_, sizeof(rec_filename_buf_),
+                                      "%.*s", static_cast<int>(sizeof(rec_filename_buf_) - 1U), fname);
+                        rec_fn_gen_.fetch_add(1U, std::memory_order_release);
+                        recording = true;
+                        rec_live_state_.store(CHRONO_REC_RECORDING, std::memory_order_release);
+                        rec_chunk_max_us_.store(0U, std::memory_order_relaxed);
 
-                    /* Splice RAM Pre-Roll (up to requested seconds, capped at accumulated blocks) */
-                    uint32_t want_blocks = rec_preroll_req_sec_.load(std::memory_order_relaxed) * 1000U;
-                    uint32_t splice_cnt  = std::min(preroll_count, std::min(want_blocks, kPreRollBlocks));
-                    uint32_t start_idx   = (preroll_head + kPreRollBlocks - splice_cnt) % kPreRollBlocks;
-                    for (uint32_t k = 0; k < splice_cnt; ++k) {
-                        uint32_t idx = (start_idx + k) % kPreRollBlocks;
-                        const uint8_t *src = preroll_ring_.data() + static_cast<size_t>(idx) * kRecBlockBytes;
-                        (void)writer.write_encoded(src, kRecBlockBytes);
+                        uint32_t want_blocks = rec_preroll_req_sec_.load(std::memory_order_relaxed) * 1000U;
+                        uint32_t splice_cnt  = std::min(preroll_count, std::min(want_blocks, kPreRollBlocks));
+                        uint32_t start_idx   = (preroll_head + kPreRollBlocks - splice_cnt) % kPreRollBlocks;
+                        bool splice_ok = true;
+                        for (uint32_t k = 0; k < splice_cnt; ++k) {
+                            uint32_t idx = (start_idx + k) % kPreRollBlocks;
+                            const uint8_t *src = preroll_ring_.data() + static_cast<size_t>(idx) * kRecBlockBytes;
+                            if (!writer.write_encoded(src, kRecBlockBytes)) {
+                                splice_ok = false;
+                                break;
+                            }
+                        }
+                        if (!splice_ok) {
+                            safe_stop_on_low_disk("ENOSPC/EIO during pre-roll write", refresh_rec_free_space(), lim_mib);
+                        } else {
+                            uint64_t committed = (writer.data_bytes() / (4ULL << 20)) * (4ULL << 20);
+                            chrono::audio::write_rf64_journal_atomic("/var/rec", cur_rec_fname.c_str(), 4096ULL, kRecChannels * 3U, committed);
+                            last_journal_ns = mono_ns();
+                            rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
+                            rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
+                            rec_chunk_max_us_.store(static_cast<uint32_t>(writer.max_block_ns() / 1000LL), std::memory_order_relaxed);
+                        }
+                    } else {
+                        safe_stop_on_low_disk("writer.open failed", free_mib, lim_mib);
                     }
-                    uint64_t committed = (writer.data_bytes() / (4ULL << 20)) * (4ULL << 20);
-                    chrono::audio::write_rf64_journal_atomic("/var/rec", cur_rec_fname.c_str(), 4096ULL, kRecChannels * 3U, committed);
-                    last_journal_ns = mono_ns();
-                    rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
-                    rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
-                    rec_chunk_max_us_.store(static_cast<uint32_t>(writer.max_block_ns() / 1000LL), std::memory_order_relaxed);
                 }
             } else if (req != CHRONO_REC_RECORDING && recording) {
                 writer.close();
                 chrono::audio::remove_rf64_journal("/var/rec");
                 recording = false;
-                rec_live_state_.store(CHRONO_REC_PREROLL_ARMED, std::memory_order_release);
+                rec_live_state_.store((req == CHRONO_REC_DISK_LOW_SAFE_STOP)
+                                          ? CHRONO_REC_DISK_LOW_SAFE_STOP
+                                          : CHRONO_REC_PREROLL_ARMED,
+                                      std::memory_order_release);
             }
 
             uint32_t r = rec_r_.load(std::memory_order_relaxed);
@@ -2087,30 +3200,44 @@ private:
                 uint32_t nv = rec_notify_.load(std::memory_order_acquire);
                 if (rec_r_.load(std::memory_order_relaxed) == rec_w_.load(std::memory_order_acquire) &&
                     rec_cmd_state_.load(std::memory_order_acquire) == req) {
-                    futex_wait(rec_notify_, nv);
+                    struct timespec fts{0, 100000000L}; /* 100 ms poll interval for statvfs low-disk check */
+                    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t *>(&rec_notify_),
+                                    FUTEX_WAIT_PRIVATE, nv, &fts, nullptr, 0);
                 }
                 continue;
             }
 
             while (r != w) {
                 const RecBlock &rb = rec_ring_[r & (kRecRingSlots - 1U)];
-                /* Always maintain continuous RAM Pre-Roll ring in 64 GiB ECC RAM */
                 uint8_t *pr_dst = preroll_ring_.data() + static_cast<size_t>(preroll_head) * kRecBlockBytes;
                 std::memcpy(pr_dst, rb.packed_i24, kRecBlockBytes);
                 preroll_head = (preroll_head + 1U) % kPreRollBlocks;
                 if (preroll_count < kPreRollBlocks) preroll_count++;
 
                 if (recording) {
-                    (void)writer.write_encoded(rb.packed_i24, kRecBlockBytes);
-                    uint64_t now_j = mono_ns();
-                    if (now_j - last_journal_ns >= 2000000000ULL) {
-                        uint64_t committed = (writer.data_bytes() / (4ULL << 20)) * (4ULL << 20);
-                        chrono::audio::write_rf64_journal_atomic("/var/rec", cur_rec_fname.c_str(), 4096ULL, kRecChannels * 3U, committed);
-                        last_journal_ns = now_j;
+                    if (!writer.write_encoded(rb.packed_i24, kRecBlockBytes)) {
+                        safe_stop_on_low_disk("ENOSPC/EIO during block write",
+                                              refresh_rec_free_space(),
+                                              rf64_low_space_mib_.load(std::memory_order_relaxed));
+                    } else {
+                        uint64_t now_j = mono_ns();
+                        if (now_j - last_journal_ns >= 2000000000ULL) {
+                            uint64_t committed = (writer.data_bytes() / (4ULL << 20)) * (4ULL << 20);
+                            chrono::audio::write_rf64_journal_atomic("/var/rec", cur_rec_fname.c_str(), 4096ULL, kRecChannels * 3U, committed);
+                            last_journal_ns = now_j;
+                        }
+                        if ((now_j - last_statvfs_ns) >= 250000000ULL) {
+                            last_statvfs_ns = now_j;
+                            const uint32_t fm = refresh_rec_free_space();
+                            const uint32_t lm = rf64_low_space_mib_.load(std::memory_order_acquire);
+                            if (fm < lm) {
+                                safe_stop_on_low_disk("statvfs threshold reached during recording", fm, lm);
+                            }
+                        }
+                        rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
+                        rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
+                        rec_chunk_max_us_.store(static_cast<uint32_t>(writer.max_block_ns() / 1000LL), std::memory_order_relaxed);
                     }
-                    rec_written_frames_.store(writer.frames(), std::memory_order_relaxed);
-                    rec_written_bytes_.store(writer.data_bytes(), std::memory_order_relaxed);
-                    rec_chunk_max_us_.store(static_cast<uint32_t>(writer.max_block_ns() / 1000LL), std::memory_order_relaxed);
                 }
                 r++;
                 rec_r_.store(r, std::memory_order_release);
@@ -2156,7 +3283,7 @@ private:
                 recall_safe_[c] = snap.recall_safe[c];
                 audio_state_.recall_safe[c] = snap.recall_safe[c];
             } else if (recall_safe_[c]) {
-                continue; /* Recall Safe protects this channel 100% bit-exactly! */
+                continue;
             }
             channels_[c].preamp_db_x10      = snap.preamp_db_x10[c];
             channels_[c].fader_db_x10       = snap.fader_db_x10[c];
@@ -2185,6 +3312,13 @@ private:
                 audio_state_.aux_send_gain_x10[b][s] = snap.aux_send_x10[b][s];
             }
         }
+        for (uint32_t d = 0; d < CHRONO_MATRIX_DIM; ++d) {
+            const uint16_t def_src = static_cast<uint16_t>(d < kNumChannels ? d : (d - kNumChannels));
+            matrix_src_[d]      = snap.matrix_src[d] < CHRONO_MATRIX_DIM ? snap.matrix_src[d] : def_src;
+            matrix_prev_src_[d] = matrix_src_[d];
+            matrix_gain_x10_[d] = snap.matrix_gain_x10[d];
+        }
+        rebuild_sparse_matrix_rcu();
     }
 
     void apply_snapshot_morph(const chrono::audio::SceneSnapshot &a, const chrono::audio::SceneSnapshot &b, float t) noexcept {
@@ -2221,10 +3355,19 @@ private:
         }
     }
 
-    /* Core 2-3 Dedicated RawMIDI + Bidirectional LAN MIDI Hub Thread (SCHED_FIFO 86) */
+    /* Core 3 Dedicated RawMIDI + LAN MIDI2 Hub + Kernel Netlink Hot-Plug & Duplex ALSA MMAP I/O Thread */
     void midi_io_loop() {
-        pin_thread(chrono::profile::pick_core(sys_profile_.cores_io_dma, 0U, 2), SCHED_FIFO, 86);
+        pin_thread(chrono::profile::pick_core(sys_profile_.cores_io_dma, 1U, 3), SCHED_FIFO, 86);
         while (!g_stop.load(std::memory_order_acquire)) {
+            if (pending_alsa_req_.exchange(false, std::memory_order_acq_rel)) {
+                const int32_t  op   = pending_alsa_op_.load(std::memory_order_relaxed);
+                const int32_t  card = pending_alsa_card_.load(std::memory_order_relaxed);
+                const uint32_t rch  = pending_alsa_ch_.load(std::memory_order_relaxed);
+                if (op == 0)      (void)hotplug_.detach_hardware_card(card);
+                else if (op == 1) (void)hotplug_.attach_hardware_card(card, rch);
+                else              hotplug_.scan_alsa_cards(rch);
+            }
+            hotplug_.poll_hotplug_io();
             midi_io_.poll_once(1);
         }
     }
@@ -2232,6 +3375,8 @@ private:
     chrono::profile::SystemProfile sys_profile_{};
     ChronoSharedBus *bus_ = nullptr;
     ChronoAudioState audio_state_{};
+    char hostname_[32]{"chrono-os"};
+
     chrono::audio::AlsaMmapHal alsa_;
     chrono::audio::AudioHotplugManager hotplug_;
     chrono::audio::MidiIoAndLanHub midi_io_;
@@ -2240,40 +3385,91 @@ private:
     int32_t usb_out_i24_[CHRONO_MAX_USB_OUT_CH][kBlockSamples]{};
     int16_t usb_out_peak_x10_[CHRONO_MAX_USB_OUT_CH]{};
     std::atomic<int32_t> pending_sfz_slot_{-1};
-    ulac::net::UdpEngine udp_tx_, udp_tx_b_, udp_rx_a_, udp_rx_b_;
-    ulac::transport::SfPacketizer split_pktz_;
-    ulac::transport::Raid6Encoder split_fec_;
-    ulac::transport::ChronoRxMatrix rx_matrix_;
-    chrono::tandem::Smpte20227Dedup rx_dedup_;
-    int manifest_fd_ = -1;
-    int iem_fd_      = -1;
 
-    /* 512x512 Non-Blocking RCU Matrix & Recall Safe */
-    uint16_t matrix_src_[CHRONO_MATRIX_DIM]{};
-    uint16_t matrix_prev_src_[CHRONO_MATRIX_DIM]{};
-    int16_t  matrix_gain_x10_[CHRONO_MATRIX_DIM]{};
-    uint16_t matrix_xfade_[CHRONO_MATRIX_DIM]{};
-    uint8_t  recall_safe_[kNumChannels]{};
+    /* ITU-R BS.1770-4 / EBU R128 + 4x True-Peak Meters (0 RT heap alloc!) */
+    daw::dsp::LoudnessMeterR128 r128_pa_;
+    daw::dsp::LoudnessMeterR128 r128_cue_;
+    std::atomic<uint32_t>       r128_reset_gen_{0};
+
+    /* Pre-allocated StudioHarmonicMix Reference Table */
+    std::vector<std::vector<int32_t>> ref_loop_;
+    std::vector<uint64_t>             ref_hash_;
+
+    /* AoIP Transport, CLNK v2 & PlayoutBuffer */
+    ulac::net::UdpEngine udp_tx_, udp_tx_b_, udp_rx_a_, udp_rx_b_;
+    ulac::transport::SfPacketizer   split_pktz_;
+    ulac::transport::Raid6Encoder   split_fec_;
+    ulac::transport::ChronoRxMatrix rx_matrix_;
+    ulac::sync::PlayoutBuffer       rx_playout_;
+    chrono::tandem::Smpte20227Dedup rx_dedup_;
+    int manifest_fd_  = -1;
+    int iem_fd_       = -1;
+    int clnk_disc_fd_ = -1;
+    int lvsp_disc_fd_ = -1;
+    std::array<ClnkDiscoveredPeer, 16> clnk_peers_{};
+    std::atomic<uint32_t> tx_session_id_{1};
+    std::atomic<uint8_t>  clnk_session_active_{0};
+    std::atomic<uint32_t> clnk_beacons_tx_{0};
+
+    /* Tandem Cryptographic Session Key & Anti-Replay Windows */
+    uint8_t                            tandem_key_[CHRONO_TANDEM_KEY_BYTES]{};
+    std::atomic<bool>                  hmac_required_{true};
+    std::atomic<bool>                  pending_security_reload_{false};
+    chrono::tandem::AntiReplayWindow64 cspl2_replay_{};
+    chrono::tandem::AntiReplayWindow64 ciem2_replay_{};
+    std::atomic<uint64_t>              auth_rejected_pkts_{0};
+    std::atomic<uint64_t>              cspl2_tx_pkts_{0};
+    std::atomic<uint64_t>              cspl2_rx_cmds_{0};
+    struct sockaddr_in                 cspl2_sub_addr_{};
+    bool                               cspl2_sub_valid_ = false;
+
+    /* 512x512 Non-Blocking Sparse RCU Matrix & Planar Buffers */
+    uint16_t             matrix_src_[CHRONO_MATRIX_DIM]{};
+    uint16_t             matrix_prev_src_[CHRONO_MATRIX_DIM]{};
+    int16_t              matrix_gain_x10_[CHRONO_MATRIX_DIM]{};
+    uint16_t             matrix_xfade_[CHRONO_MATRIX_DIM]{};
+    SparseMatrixEntry    extra_xps_[2048]{};
+    uint32_t             extra_xp_count_ = 0;
+    SparseMatrixPlane    sparse_planes_[2]{};
+    std::atomic<uint32_t> active_matrix_plane_{0};
+    std::vector<int32_t> local_in_planar_;
+    std::vector<int32_t> upper_out_planar_;
+    uint8_t              recall_safe_[kNumChannels]{};
 
     /* 16x ULAC-IEM Subscribers (Core 3) */
     IemSubSlot iem_subs_[kAuxBuses]{};
     std::atomic<uint16_t> iem_active_mask_{0};
     std::atomic<uint64_t> iem_tx_pkts_[kAuxBuses]{};
 
-    /* AoIP Return RX Ring (Core 2 -> Core 4) */
-    std::vector<AoipRxBlock> rx_return_ring_;
-    std::atomic<uint32_t> rx_ret_w_{0}, rx_ret_r_{0};
-    int32_t last_rx_ret_pcm_[kNumChannels * kBlockSamples]{};
+    /* AoIP Return RX Playout Output Double-Buffer (Core 2 -> Core 4, 0 locks!) */
+    std::vector<int32_t>  rx_pop_scratch_;
+    std::vector<int32_t>  rx_dac_out_[2];
+    std::atomic<uint32_t> rx_dac_active_{0};
+    std::atomic<bool>     aoip_rx_asrc_bypass_req_{true};
     std::atomic<uint64_t> aoip_rx_pkts_{0}, aoip_rx_frames_{0}, aoip_rx_fec_rec_{0};
+    std::atomic<uint64_t> aoip_rx_underruns_{0}, aoip_rx_exact_{0};
+    std::atomic<uint32_t> aoip_rx_gaps_{0}, aoip_rx_fill_{0}, aoip_rx_tl_relocks_{0};
+    std::atomic<int32_t>  aoip_rx_ppm_{0}, aoip_rx_tl_delta_{0}, aoip_rx_max_err_{0};
+    std::atomic<uint8_t>  aoip_rx_in_gap_{0};
 
-    /* SMPTE 2022-7 Dual-Path Atomics */
+    /* SMPTE 2022-7 Dual-Path Atomics & Physical NIC Enforcement */
     std::atomic<bool>     smpte_dual_path_{false};
+    std::atomic<bool>     allow_single_nic_2022_7_{false};
+    std::atomic<uint8_t>  smpte_single_nic_blocked_{0};
     std::atomic<uint32_t> smpte_path_b_ip_be_{0};
     std::atomic<uint16_t> smpte_path_b_port_{CHRONO_PORT_SPLIT_TX_B};
     std::atomic<uint8_t>  smpte_drop_mask_{0};
+    std::atomic<bool>     pending_dp_check_{false};
+    std::atomic<uint32_t> pending_dp_enable_{0}, pending_dp_ip_be_{0};
+    std::atomic<uint16_t> pending_dp_port_{CHRONO_PORT_SPLIT_TX_B};
     std::atomic<uint64_t> smpte_path_a_pkts_{0}, smpte_path_b_pkts_{0}, smpte_dedup_merged_{0};
 
-    /* 64 Scenes Morph & Non-Volatile Show Persistence (disk I/O on Core 10 only) */
+    /* Pending ALSA Hot-Plug Control (Core 4 -> Core 3) */
+    std::atomic<bool>     pending_alsa_req_{false};
+    std::atomic<int32_t>  pending_alsa_op_{0}, pending_alsa_card_{-1};
+    std::atomic<uint32_t> pending_alsa_ch_{16U};
+
+    /* 64 Scenes Morph & Non-Volatile Show Persistence */
     bool     show_dirty_ = false;
     uint64_t show_dirty_since_ns_ = 0;
     bool     morph_active_ = false;
@@ -2318,6 +3514,7 @@ private:
 
     /* Runtime Atomic Controls & Stats */
     std::atomic<bool>     split_tx_enabled_{false};
+    std::atomic<bool>     split_manual_pin_{false};
     std::atomic<bool>     split_dest_dirty_{false};
     std::atomic<uint32_t> split_dest_ip_be_{0};
     std::atomic<uint16_t> split_dest_port_{kDefaultSplitPort};
@@ -2334,6 +3531,9 @@ private:
     std::atomic<uint32_t> rec_preroll_req_sec_{30U};
     std::atomic<uint64_t> rec_written_frames_{0}, rec_written_bytes_{0};
     std::atomic<uint32_t> rec_chunk_max_us_{0}, rec_overruns_{0};
+    std::atomic<uint32_t> rf64_low_space_mib_{512U};
+    std::atomic<uint32_t> rf64_free_mib_{0U};
+    std::atomic<uint32_t> rf64_safe_stops_{0U};
     char                  rec_filename_buf_[64]{};
     std::atomic<uint32_t> rec_fn_gen_{0};
     uint32_t              last_fn_gen_{0};
@@ -2354,7 +3554,7 @@ int main() {
         std::fprintf(stderr, "[chrono_audiod] FATAL: Failed to initialize Hard-RT audio plane.\n");
         return 1;
     }
-    std::fprintf(stderr, "[chrono_audiod] v1.2.0-midi-stage online (Cores 2-11, RawMIDI + LAN MIDI Hub + 256-Voice ECC Synth + USB Multi-Out, 0 RT alloc).\n");
+    std::fprintf(stderr, "[chrono_audiod] v" CHRONO_VERSION_FULL " online (Cores 2-11, CLNK v2 256x256 Duplex + CSPL2 HMAC-64 + 512x512 Sparse Matrix + 1..64ch ALSA Duplex + R128, 0 RT alloc).\n");
     daemon.run();
     return 0;
 }

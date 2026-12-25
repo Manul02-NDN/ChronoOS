@@ -126,6 +126,7 @@ bool RawFile::preallocate(uint64_t total) {
 bool RawFile::make_sparse() { return fd_ >= 0; /* APFS / ext4: holes are sparse by default */ }
 bool RawFile::close() {
     if (fd_ < 0) return true;
+    (void)::fdatasync(fd_);
     const bool ok = ::close(fd_) == 0;
     fd_ = -1;
     return ok;

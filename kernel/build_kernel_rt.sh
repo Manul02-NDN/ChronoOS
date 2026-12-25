@@ -33,6 +33,7 @@ EOF
 fi
 
 echo "=== [1/6] Installing Native Kernel & Appliance Build Toolchain in RAM ==="
+if [ ! -x /usr/bin/gcc ] || [ ! -x /usr/bin/bc ] || [ ! -x /usr/bin/bison ] || [ ! -x /usr/bin/flex ]; then
 apk update
 apk add --no-cache \
     gcc g++ make bc bison flex perl patch diffutils findutils \
@@ -46,9 +47,13 @@ apk add --force-non-repository \
     squashfs-tools grub grub-efi efibootmgr dosfstools e2fsprogs e2fsprogs-extra \
     xfsprogs util-linux util-linux-misc sfdisk parted blkid \
     intel-ucode wireguard-tools iproute2 ethtool busybox-static curl || [ -x /usr/bin/gcc ]
+fi
 
 # 2. Extract uncompressed firmware blobs for built-in CONFIG_EXTRA_FIRMWARE
 echo "=== [2/6] Staging Built-In NIC Firmware (rtl_nic/rtl8168h-2.fw) ==="
+if [ ! -f /lib/firmware/rtl_nic/rtl8168h-2.fw ] && [ ! -f /lib/firmware/rtl_nic/rtl8168h-2.fw.zst ]; then
+    apk add --no-cache linux-firmware-rtl_nic || true
+fi
 if [ -f /lib/firmware/rtl_nic/rtl8168h-2.fw ]; then
     cp -f /lib/firmware/rtl_nic/rtl8168h-2.fw "$FW_DIR/rtl_nic/rtl8168h-2.fw"
 elif [ -f /lib/firmware/rtl_nic/rtl8168h-2.fw.zst ]; then
@@ -168,7 +173,7 @@ if ! grep -q "housekeeping_test_cpu" drivers/net/wireguard/queueing.h || \
     grep -q "static inline bool chrono_wg_cpu_allowed" drivers/net/wireguard/queueing.h
 fi
 
-if [ ! -f .config ] || ! grep -q "^CONFIG_USB_IPHETH=y$" .config; then
+if [ ! -f .config ] || ! grep -q "^CONFIG_SND_ALOOP=y$" .config; then
 echo "=== [4/6] Configuring Monolithic PREEMPT_RT Kernel for Huananzhi X99-QD4 ==="
 make x86_64_defconfig
 KCONFIG_CONFIG=.config ./scripts/kconfig/merge_config.sh -m .config "$FRAG_CFG"
@@ -232,6 +237,9 @@ KCONFIG_CONFIG=.config ./scripts/kconfig/merge_config.sh -m .config "$FRAG_CFG"
     --enable SOUND \
     --enable SND \
     --enable SND_HRTIMER \
+    --enable SND_RAWMIDI \
+    --enable SND_DRIVERS \
+    --enable SND_ALOOP \
     --enable SND_USB_AUDIO \
     --enable SND_HDA_INTEL \
     --enable SND_HDA_CODEC_REALTEK \
@@ -278,6 +286,8 @@ for sym in \
     CONFIG_NET_SCH_ETF=y \
     CONFIG_NET_SCH_FQ=y \
     CONFIG_NET_SCH_NETEM=y \
+    CONFIG_SND_ALOOP=y \
+    CONFIG_SND_RAWMIDI=y \
     CONFIG_SND_USB_AUDIO=y \
     CONFIG_SND_HDA_INTEL=y \
     CONFIG_SND_HDA_CODEC_REALTEK=y

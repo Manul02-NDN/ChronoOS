@@ -194,12 +194,14 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
 
 # 2. BroadcastDAW DSP & RF64 objects
 DFLAGS="-std=c++20 -O3 -mavx2 -I${DAW}/src -I${DAW}/include"
-for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
+for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/dsp/loudness_r128.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
     base="$(basename "$src" .cpp)"
     g++ $DFLAGS -c "${DAW}/${src}" -o "$B/obj/daw/${base}.o"
 done
 g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" \
     -c "${ULAC}/src/net/ulac_udp_engine.cpp" -o "$B/obj/daw/ulac_udp_engine.o"
+g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/tests" \
+    -c "${ULAC}/tests/test_signals.cpp" -o "$B/obj/daw/test_signals.o"
 
 # 3. 6 Sovereign Static Daemons (-Werror, 0 NEEDED)
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
@@ -210,7 +212,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
 g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-    -I/work/include -I/work/src/audiod -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" \
+    -I/work/include -I/work/src/audiod -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" -I"${ULAC}/tests" \
     -I"${DAW}/src" -I"${DAW}/include" \
     /work/src/audiod/alsa_mmap_hal.cpp /work/src/audiod/chrono_audiod.cpp /work/src/remoted/crypto_primitives.cpp \
     "$B/obj/daw"/*.o "$B/obj/ulac/libulac256.a" -o "$B/bin/chrono_audiod"

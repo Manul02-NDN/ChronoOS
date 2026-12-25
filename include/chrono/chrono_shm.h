@@ -33,7 +33,7 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00070000U           /* v1.2.0-midi-stage */
+#define CHRONO_SHM_VERSION       0x00080000U           /* v1.4.0-unified */
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -78,10 +78,11 @@ enum ChronoHubState {
 };
 
 enum ChronoRecState {
-    CHRONO_REC_STOPPED       = 0,
-    CHRONO_REC_PREROLL_ARMED = 1,
-    CHRONO_REC_RECORDING     = 2,
-    CHRONO_REC_MIRROR_FAULT  = 3
+    CHRONO_REC_STOPPED            = 0,
+    CHRONO_REC_PREROLL_ARMED      = 1,
+    CHRONO_REC_RECORDING          = 2,
+    CHRONO_REC_MIRROR_FAULT       = 3,
+    CHRONO_REC_DISK_LOW_SAFE_STOP = 4
 };
 
 /* Digital Split Tap Point per Channel */
@@ -139,7 +140,13 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_MIDI_INJECT_RAW    = 36, /* ON-AIR guarded: u32[0]=port(0..15), [1]=b0|b1<<8|b2<<16|len<<24, [2]=offset_ns, [3]=flags */
     CHRONO_CMD_MIDI_SIM_UNPLUG    = 37, /* ON-AIR guarded: u32[0]=port(0..15) */
     CHRONO_CMD_SFZ_RELOAD_BANK    = 38, /* u32[0]=inst_slot(0..15), [1]=bank_id_hash */
-    CHRONO_CMD_MIDI_USB_OUT_SIM   = 39  /* ON-AIR guarded: u32[0]=sim_out_channels(2..64) */
+    CHRONO_CMD_MIDI_USB_OUT_SIM   = 39, /* ON-AIR guarded: u32[0]=sim_out_channels(2..64) */
+    CHRONO_CMD_SET_CHANNEL_48V_PAD= 40, /* u32[0]=ch(0..255), [1]=phantom_48v(0/1), [2]=pad_on(0/1), [3]=phase_inv(0/1) */
+    CHRONO_CMD_SET_TANDEM_SECURITY= 41, /* u32[0]=hmac_required(0/1), [1]=reload_key_file(0/1) */
+    CHRONO_CMD_SET_REC_LOW_MIB    = 42, /* u32[0]=low_space_limit_mib (default 512 MiB) */
+    CHRONO_CMD_RESET_R128         = 43, /* Reset ITU-R BS.1770-4 / EBU R128 Integrated & Max True-Peak */
+    CHRONO_CMD_ALSA_HOTPLUG_CTL   = 44, /* u32[0]=op(0=detach_card,1=attach_card,2=rescan), [1]=card_idx, [2]=req_channels(1..64) */
+    CHRONO_CMD_SET_AOIP_RX_CFG    = 45  /* u32[0]=asrc_bypass(0/1), [1]=buffer_ms_x10, [2]=allow_single_nic_2022_7(0/1) */
 };
 
 #define CHRONO_MAX_MIDI_PORTS    16
@@ -545,6 +552,51 @@ typedef struct ChronoAudioState {
     ChronoUsbOutPatch     usb_out_patch[CHRONO_MAX_USB_OUT_CH];
     int16_t               midi_stem_peak_x10[CHRONO_MAX_MIDI_STEMS];
     int16_t               usb_out_peak_x10[CHRONO_MAX_USB_OUT_CH];
+
+    /* Phase-U3 (v1.4.0-unified): CLNK v2 Duplex, PlayoutBuffer/timeline_lock, CSPL2 HMAC-64,
+     * 512x512 Sparse Matrix, 1..64ch ALSA Duplex + Netlink Hot-Plug, ITU-R BS.1770-4 R128 & RF64 ENOSPC Guard */
+    uint8_t  clnk_session_active;
+    uint8_t  aoip_rx_asrc_bypass;
+    uint8_t  aoip_rx_in_gap;
+    uint8_t  smpte_single_nic_blocked;
+    uint32_t clnk_beacons_tx;
+    uint32_t clnk_peer_rx_port;
+    char     clnk_peer_name[32];
+    uint32_t aoip_rx_fill_samples;
+    int32_t  aoip_rx_pll_ppm;
+    uint32_t aoip_rx_tl_relocks;
+    int32_t  aoip_rx_tl_last_delta;
+    uint64_t aoip_rx_underruns;
+    uint64_t aoip_rx_exact_frames;
+    int32_t  aoip_rx_max_err;
+    uint32_t aoip_tx_pacing_us;
+
+    uint8_t  auth_hmac_required;
+    uint8_t  cspl2_enabled;
+    uint16_t reserved_u3_auth;
+    uint64_t auth_rejected_packets;
+    uint64_t cspl2_tx_packets;
+    uint64_t cspl2_rx_cmds;
+    uint64_t phantom_48v_mask[4];
+    uint64_t pad_on_mask[4];
+    uint64_t phase_inv_mask[4];
+
+    int16_t  lra_lu_x10;
+    int16_t  max_true_peak_dbtp_x10;
+    int16_t  cue_lufs_m_x10;
+    int16_t  cue_lufs_s_x10;
+    int16_t  cue_lufs_i_x10;
+    int16_t  cue_true_peak_dbtp_x10;
+
+    uint32_t rf64_low_space_limit_mib;
+    uint32_t rf64_free_mib;
+    uint32_t rf64_safe_stop_count;
+    uint32_t uevent_hotplug_events;
+    uint8_t  alsa_cap_channels;
+    uint8_t  alsa_play_channels;
+    uint16_t upper_out_peak_240_x10;
+    int32_t  upper_out_sample0_240;
+    int32_t  aoip_rx_sample0_250;
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */
