@@ -89,24 +89,37 @@ jobs:
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Compile Windows LAN MIDI Bridge & Package Studio Tools ZIP
+      - name: Compile C++20 Tandem Reference SDK & Package Studio SDK ZIP
         shell: pwsh
         run: |
           $ver = "${{ needs.build-linux-iso.outputs.version }}"
           $dir = "build\win_pkg"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude /Ithird_party\ulac256\include src\tandem_client\chrono_lan_midi_bridge.cpp /Fe:"$dir\chrono_lan_midi_bridge.exe" ws2_32.lib winmm.lib
-          if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
+          New-Item -ItemType Directory -Force "$dir\include\chrono" | Out-Null
+          New-Item -ItemType Directory -Force "$dir\include\ulac" | Out-Null
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude /Ithird_party\ulac256\include src\tandem_client\chrono_tandem_sdk_example.cpp /Fe:"$dir\chrono_tandem_sdk_example.exe" ws2_32.lib
+          if ($LASTEXITCODE -ne 0) { throw "sdk example compile failed" }
+          & "$dir\chrono_tandem_sdk_example.exe" --self-test
+          if ($LASTEXITCODE -ne 0) { throw "sdk example self-test failed" }
+          Copy-Item "include\chrono\chrono_tandem.h" "$dir\include\chrono\"
+          Copy-Item "third_party\ulac256\include\ulac\ulac_midi.h" "$dir\include\ulac\"
+          Copy-Item "src\tandem_client\chrono_tandem_sdk_example.cpp" "$dir\"
           Copy-Item "scripts\find_live_installer.py" "$dir\"
           Copy-Item "LICENSE" "$dir\"
           @"
-          ChronoOS v$ver — Windows Studio Tools Quick Start
-          =================================================
+          ChronoOS v$ver — Studio Integration & Open C++20 Tandem SDK
+          ===========================================================
           1. Discover a ChronoOS Live-ISO Installer on your LAN:
              python find_live_installer.py
 
-          2. Bridge ChronoOS Xeon LAN MIDI Hub (UDP :50215, LVSP v1 MIDI2) to your DAW:
-             chrono_lan_midi_bridge.exe --server <XEON_LAN_IP> --multicast --mode direct
+          2. Native Desktop Integration (Built-in, Zero CLI Bridges):
+             - BroadcastDAW v4.4.0+: native 256-ch CSPL2 HMAC-SHA256-64 Preamp Auto-Tracking,
+               TAP_POST_CLEAN control, and Engineer Tie-Line Talkback (STAGE TB).
+             - CrossLink v1.2.0+: native 256-ch CSPL2 Stage Name Sync (ASIO + OBS Tap),
+               built-in Virtual MIDI <-> LAN MIDI2 (:50215) Hub Bridge, and 0.50 ms CIEM2 (:50212).
+
+          3. Third-Party C++20 Reference SDK Probe:
+             chrono_tandem_sdk_example.exe --self-test
+             chrono_tandem_sdk_example.exe --server <STAGEBOX_LAN_IP> --key-hex <64_HEX_HMAC_KEY>
           "@ | Set-Content -Encoding UTF8 "$dir\QUICKSTART_WINDOWS.txt"
           Compress-Archive -Path "$dir\*" -DestinationPath "build\ChronoOS-Windows-Studio-Tools-v${ver}.zip" -Force
 

@@ -129,6 +129,11 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     "${SRC_BUNDLE_DIR}/tests/test_wraparound_64.cpp" -o "${BUILD_ROOT}/bin/test_wraparound_64"
 "${BUILD_ROOT}/bin/test_wraparound_64"
 
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I"${SRC_BUNDLE_DIR}/include" -I"${ULAC}/include" \
+    "${SRC_BUNDLE_DIR}/src/tandem_client/chrono_tandem_sdk_example.cpp" -o "${BUILD_ROOT}/bin/chrono_tandem_sdk_example"
+"${BUILD_ROOT}/bin/chrono_tandem_sdk_example" --self-test
+
 echo "=== [2/6] Compiling BroadcastDAW DSP (incl. ITU-R BS.1770-4 R128) & RF64 Modules ==="
 DAW_OBJ="${BUILD_ROOT}/obj/daw"
 mkdir -p "$DAW_OBJ"

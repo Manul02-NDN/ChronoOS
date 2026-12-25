@@ -69,35 +69,41 @@ const char *loudness_preset_name(LoudnessPreset p) {
     }
 }
 
-const PolyphaseTpTable &true_peak_4x_table() {
-    static const PolyphaseTpTable T = []() {
-        PolyphaseTpTable out{};
-        constexpr double kBeta = 7.0;
-        const double inv_i0 = 1.0 / bessel_i0(kBeta);
-        for (uint32_t p = 0u; p < PolyphaseTpTable::kPhases; ++p) {
-            if (p == 0u) {
-                for (uint32_t k = 0u; k < PolyphaseTpTable::kTaps; ++k) out.h[0][k] = 0.0f;
-                out.h[0][PolyphaseTpTable::kCenterTap] = 1.0f;
-                continue;
-            }
-            const double center = static_cast<double>(PolyphaseTpTable::kCenterTap) + static_cast<double>(p) * 0.25;
-            const double half = static_cast<double>(PolyphaseTpTable::kTaps) * 0.5;
-            double row[PolyphaseTpTable::kTaps]{};
-            double row_sum = 0.0;
-            for (uint32_t k = 0u; k < PolyphaseTpTable::kTaps; ++k) {
-                const double d = static_cast<double>(k) - center;
-                const double sinc = (std::fabs(d) < 1e-12) ? 1.0 : (std::sin(kPi * d) / (kPi * d));
-                const double u = d / half;
-                const double win = (std::fabs(u) <= 1.0) ? (bessel_i0(kBeta * std::sqrt(std::max(0.0, 1.0 - u * u))) * inv_i0) : 0.0;
-                row[k] = sinc * win;
-                row_sum += row[k];
-            }
-            for (uint32_t k = 0u; k < PolyphaseTpTable::kTaps; ++k)
-                out.h[p][k] = static_cast<float>(row[k] / row_sum);
+namespace {
+PolyphaseTpTable build_true_peak_4x_table() noexcept {
+    PolyphaseTpTable out{};
+    constexpr double kBeta = 7.0;
+    const double inv_i0 = 1.0 / bessel_i0(kBeta);
+    for (uint32_t p = 0u; p < PolyphaseTpTable::kPhases; ++p) {
+        if (p == 0u) {
+            for (uint32_t k = 0u; k < PolyphaseTpTable::kTaps; ++k) out.h[0][k] = 0.0f;
+            out.h[0][PolyphaseTpTable::kCenterTap] = 1.0f;
+            continue;
         }
-        return out;
-    }();
-    return T;
+        const double center = static_cast<double>(PolyphaseTpTable::kCenterTap) + static_cast<double>(p) * 0.25;
+        const double half = static_cast<double>(PolyphaseTpTable::kTaps) * 0.5;
+        double row[PolyphaseTpTable::kTaps]{};
+        double row_sum = 0.0;
+        for (uint32_t k = 0u; k < PolyphaseTpTable::kTaps; ++k) {
+            const double d = static_cast<double>(k) - center;
+            const double sinc = (std::fabs(d) < 1e-12) ? 1.0 : (std::sin(kPi * d) / (kPi * d));
+            const double u = d / half;
+            const double win = (std::fabs(u) <= 1.0) ? (bessel_i0(kBeta * std::sqrt(std::max(0.0, 1.0 - u * u))) * inv_i0) : 0.0;
+            row[k] = sinc * win;
+            row_sum += row[k];
+        }
+        for (uint32_t k = 0u; k < PolyphaseTpTable::kTaps; ++k)
+            out.h[p][k] = static_cast<float>(row[k] / row_sum);
+    }
+    return out;
+}
+
+/* Pre-initialized at module load before main() — zero _Init_thread_header / __cxa_guard_acquire mutex in RT! */
+const PolyphaseTpTable kTruePeak4xTable = build_true_peak_4x_table();
+} /* namespace */
+
+const PolyphaseTpTable &true_peak_4x_table() {
+    return kTruePeak4xTable;
 }
 
 void TruePeakDetector4x::reset() {

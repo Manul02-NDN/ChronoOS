@@ -42,9 +42,9 @@
 
 ### 4. Аудіо, USB Hot-Plug, MIDI / LAN MIDI Hub та Студійний Тандем
 - **USB Audio Hot-Plug (`2..64 ch`):** автоматичне виявлення карт + `PI-PLL + 32-tap Q24 SIMD ASRC` + 3 режими `Auto-Air` (`SMART_STAGE`, `FULL_AUTO_AIR`, `MANUAL_QUARANTINE`).
-- **USB RawMIDI + LAN MIDI Hub (`LVSP v1 MIDI2`, UDP `:50215`):** Multicast `239.255.50.215:50215` + 16 Unicast клієнтів + 16-event redundancy ring + клієнтський віртуальний порт для DAW (`chrono_lan_midi_bridge.exe` / CoreMIDI).
+- **USB RawMIDI + LAN MIDI Hub (`LVSP v1 MIDI2`, UDP `:50215`):** Multicast `239.255.50.215:50215` + 16 Unicast клієнтів + 16-event redundancy ring + `HMAC-SHA256-64` + вбудований віртуальний порт для DAW у `CrossLink v1.2.0+` (WinMM / CoreMIDI).
 - **256-голосний `ECC RAM` Мультисемплер / Синтезатор:** `.sfz + 16/24/32-bit WAV` з атомарною `RCU`-заміною, `Hi-Hat Choke`, `PolyBLEP VA + 4-Op FM` та поканальний вивід `MidiStem 1..32 -> USB Out 1..64`.
-- **Двопультовий 256-канальний тандем (`SMPTE 2022-7`):** `Stage MixRack (0 ms)` ↔ `Studio BroadcastDAW` з автокомпенсацією преампа (`CSPL1`).
+- **Двопультовий 256-канальний тандем (`SMPTE 2022-7` + `CSPL2 HMAC-SHA256-64`):** `Stage MixRack (0 ms)` ↔ `Studio BroadcastDAW v4.4.0+` з автокомпенсацією преампа (`±0.05 dB`), синхронізацією 256 імен каналів і персональним `0.50 ms` моніторингом `CIEM2 (:50212)` (відкритий C++20 SDK-приклад: `src/tandem_client/chrono_tandem_sdk_example.cpp`).
 
 > [!CAUTION]
 > **Примітка для плат `Huananzhi X99-QD4`:** не вмикайте штатний пункт `UEFI Network Stack (PXE)` у заводському BIOS (викликає зависання POST до `CLR_CMOS`). Для мережевого завантаження використовуйте вбудований безпечний `iPXE` із `CHRONO_EFI`.

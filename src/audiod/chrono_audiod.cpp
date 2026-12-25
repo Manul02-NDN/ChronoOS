@@ -1472,7 +1472,7 @@ private:
 
             float hum_blk[kBlockSamples]{};
             float tone1k_blk[kBlockSamples]{};
-            if (src_mode == 2U || src_mode == 4U) {
+            if (src_mode == 2U || src_mode == 4U || src_mode == 6U) {
                 for (uint32_t i = 0; i < kBlockSamples; ++i) {
                     hum_blk[i]    = static_cast<float>(hum_re_) * 0.25f;
                     tone1k_blk[i] = static_cast<float>(tone1k_re_);
@@ -1519,6 +1519,9 @@ private:
                         /* 12 kHz (fs/4) @ 45-deg phase 0.0 dBFS digital samples => +3.01 dBTP inter-sample True-Peak! */
                         const uint32_t ph4 = (sample_seq + i) & 3U;
                         raw_a = (c < 2U) ? ((ph4 < 2U) ? 8388607 : -8388607) : 0;
+                    } else if (src_mode == 6U) {
+                        /* 256-ch Tandem Preamp Calibration: 1000 Hz pure sine @ exact -20.00 dBFS RMS (peak = sqrt(2)*0.1 = 0.14142136f) */
+                        raw_a = float_to_i24(tone1k_blk[i] * 0.14142136f);
                     } else {
                         if (c < 16U) {
                             double nr = osc_re_[c] * osc_cos_[c] - osc_im_[c] * osc_sin_[c];
@@ -1837,8 +1840,10 @@ private:
                         float cl = pa_l[i] * dim_lin;
                         float cr = pa_r[i] * dim_lin;
                         if (tl_active && has_rx_ret) {
-                            cl += i24_to_float(aoip_rx_pcm[2U * kBlockSamples + i]);
-                            cr += i24_to_float(aoip_rx_pcm[3U * kBlockSamples + i]);
+                            cl += i24_to_float(aoip_rx_pcm[254U * kBlockSamples + i]) +
+                                  i24_to_float(aoip_rx_pcm[2U * kBlockSamples + i]);
+                            cr += i24_to_float(aoip_rx_pcm[255U * kBlockSamples + i]) +
+                                  i24_to_float(aoip_rx_pcm[3U * kBlockSamples + i]);
                         }
                         cue_f_l[i]   = cl;
                         cue_f_r[i]   = cr;
@@ -2694,10 +2699,36 @@ private:
                     cmd.param_u32[1]   = (ctl.param_u32 != 0U) ? 1U : 0U;
                     (void)chrono_cmd_enqueue(bus_, cmd);
                 } else if (ctl.cmd_op == CHRONO_CSPL2_CMD_PING_SUB) {
-                    /* Authenticated studio manifest subscriber */
-                    cspl2_sub_addr_  = src;
-                    cspl2_sub_valid_ = true;
+                    /* Authenticated studio manifest subscriber (8-slot fan-out so BroadcastDAW + CrossLink + SDK coexist on 1 PC) */
+                    int slot_idx = -1;
+                    int oldest_idx = 0;
+                    uint64_t oldest_ns = UINT64_MAX;
+                    for (int si = 0; si < 8; ++si) {
+                        if (cspl2_subs_[si].valid &&
+                            cspl2_subs_[si].addr.sin_addr.s_addr == src.sin_addr.s_addr &&
+                            cspl2_subs_[si].addr.sin_port == src.sin_port) {
+                            slot_idx = si;
+                            break;
+                        }
+                        if (!cspl2_subs_[si].valid && slot_idx < 0) slot_idx = si;
+                        if (cspl2_subs_[si].last_seen_ns < oldest_ns) {
+                            oldest_ns = cspl2_subs_[si].last_seen_ns;
+                            oldest_idx = si;
+                        }
+                    }
+                    if (slot_idx < 0) slot_idx = oldest_idx;
+                    cspl2_subs_[slot_idx].addr         = src;
+                    cspl2_subs_[slot_idx].last_seen_ns = now_ns;
+                    cspl2_subs_[slot_idx].valid        = true;
                     manifest_dirty_.store(true, std::memory_order_release);
+                } else if (ctl.cmd_op == CHRONO_CSPL2_CMD_SET_TAP && ctl.channel < kNumChannels && bus_) {
+                    ChronoCommandSlot cmd{};
+                    cmd.opcode         = CHRONO_CMD_SET_SPLIT_TAP;
+                    cmd.actor_role     = 2U;
+                    cmd.issued_mono_ns = now_ns;
+                    cmd.param_u32[0]   = ctl.channel;
+                    cmd.param_u32[1]   = (ctl.param_u32 != 0U || ctl.param_i16 != 0) ? CHRONO_TAP_POST_CLEAN : CHRONO_TAP_PRE_DSP;
+                    (void)chrono_cmd_enqueue(bus_, cmd);
                 }
             }
         }
@@ -2801,10 +2832,19 @@ private:
         msa.sin_port        = htons(dst_port);
         (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
                        reinterpret_cast<const struct sockaddr *>(&msa), sizeof(msa));
-        if (cspl2_sub_valid_ &&
-            (cspl2_sub_addr_.sin_addr.s_addr != msa.sin_addr.s_addr || cspl2_sub_addr_.sin_port != msa.sin_port)) {
-            (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
-                           reinterpret_cast<const struct sockaddr *>(&cspl2_sub_addr_), sizeof(cspl2_sub_addr_));
+        const uint64_t tx_now_ns = mono_ns();
+        for (int si = 0; si < 8; ++si) {
+            if (!cspl2_subs_[si].valid) continue;
+            if (tx_now_ns > cspl2_subs_[si].last_seen_ns + 10000000000ULL) {
+                cspl2_subs_[si].valid = false;
+                continue;
+            }
+            if (cspl2_subs_[si].addr.sin_addr.s_addr != msa.sin_addr.s_addr ||
+                cspl2_subs_[si].addr.sin_port != msa.sin_port) {
+                (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
+                               reinterpret_cast<const struct sockaddr *>(&cspl2_subs_[si].addr),
+                               sizeof(cspl2_subs_[si].addr));
+            }
         }
         cspl2_tx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
     }
@@ -3420,8 +3460,12 @@ private:
     std::atomic<uint64_t>              auth_rejected_pkts_{0};
     std::atomic<uint64_t>              cspl2_tx_pkts_{0};
     std::atomic<uint64_t>              cspl2_rx_cmds_{0};
-    struct sockaddr_in                 cspl2_sub_addr_{};
-    bool                               cspl2_sub_valid_ = false;
+    struct Cspl2SubSlot {
+        struct sockaddr_in addr{};
+        uint64_t           last_seen_ns = 0;
+        bool               valid        = false;
+    };
+    Cspl2SubSlot                       cspl2_subs_[8]{};
 
     /* 512x512 Non-Blocking Sparse RCU Matrix & Planar Buffers */
     uint16_t             matrix_src_[CHRONO_MATRIX_DIM]{};

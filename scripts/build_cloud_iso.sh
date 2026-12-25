@@ -192,6 +192,10 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     -I/work/include -I"${ULAC}/include" /work/tests/test_wraparound_64.cpp -o "$B/bin/test_wraparound_64"
 "$B/bin/test_wraparound_64"
 
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I/work/include -I"${ULAC}/include" /work/src/tandem_client/chrono_tandem_sdk_example.cpp -o "$B/bin/chrono_tandem_sdk_example"
+"$B/bin/chrono_tandem_sdk_example" --self-test
+
 # 2. BroadcastDAW DSP & RF64 objects
 DFLAGS="-std=c++20 -O3 -mavx2 -I${DAW}/src -I${DAW}/include"
 for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/dsp/loudness_r128.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do

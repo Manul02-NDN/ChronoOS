@@ -302,6 +302,8 @@ public:
         uint64_t last_seen_ms    = 0;
         char     ip_str[20]{};
         char     name[20]{};
+        chrono::midi_net::LvspMidiRedundancyTx peer_tx{};
+        chrono::midi_net::LvspMidiDedupRx      peer_rx{};
     };
 
     bool init(uint32_t stream_id = 0x43484D31U) noexcept {
@@ -492,7 +494,7 @@ public:
         if (need_tx_flush) {
             flush_lan_tx(now_ns / 1000ULL, false);
             last_tx_ms_ = now_ms;
-        } else if (tx_ring_.has_pending_retransmit() && (now_ms - last_tx_ms_) >= 2ULL) {
+        } else if (any_pending_retransmit() && (now_ms - last_tx_ms_) >= 2ULL) {
             flush_lan_tx(now_ns / 1000ULL, false);
             last_tx_ms_ = now_ms;
         } else if ((now_ms - last_hb_ms_) >= chrono::midi_net::kHeartbeatIntervalMs) {
@@ -524,11 +526,17 @@ public:
         if (key32 != nullptr) {
             std::memcpy(hmac_key_, key32, 32U);
             hmac_key_valid_ = true;
-            if (hmac_required) tx_ring_.set_auth_key(hmac_key_);
-            else               tx_ring_.clear_auth_key();
+            if (hmac_required) {
+                tx_ring_.set_auth_key(hmac_key_);
+                for (auto &p : peers_) p.peer_tx.set_auth_key(hmac_key_);
+            } else {
+                tx_ring_.clear_auth_key();
+                for (auto &p : peers_) p.peer_tx.clear_auth_key();
+            }
         } else {
             hmac_key_valid_ = false;
             tx_ring_.clear_auth_key();
+            for (auto &p : peers_) p.peer_tx.clear_auth_key();
         }
         hmac_required_.store(hmac_required ? 1U : 0U, std::memory_order_release);
     }
@@ -569,6 +577,7 @@ public:
         lp.port_mask       = port_mask ? port_mask : 0xFFFFU;
         lp.direction_flags = dir_flags ? dir_flags : 3U;
         lp.ipv4_be         = ipv4_be;
+        if (hmac_key_valid_ && hmac_required_.load(std::memory_order_relaxed)) lp.peer_tx.set_auth_key(hmac_key_);
         struct in_addr ia{};
         ia.s_addr = ipv4_be;
         ::inet_ntop(AF_INET, &ia, lp.ip_str, sizeof(lp.ip_str));
@@ -584,8 +593,14 @@ public:
         st.lan_midi_tx_events      = lan_tx_events_.load(std::memory_order_relaxed);
         st.lan_midi_rx_pkts        = lan_rx_pkts_.load(std::memory_order_relaxed);
         st.lan_midi_rx_events      = lan_rx_events_.load(std::memory_order_relaxed);
-        st.lan_midi_rx_deduped     = dedup_rx_.deduped();
-        st.lan_midi_epoch_resets   = dedup_rx_.epoch_resets();
+        uint64_t tot_dedup = dedup_rx_.deduped();
+        uint32_t tot_resets = dedup_rx_.epoch_resets();
+        for (const auto &p : peers_) {
+            tot_dedup += p.peer_rx.deduped();
+            tot_resets += p.peer_rx.epoch_resets();
+        }
+        st.lan_midi_rx_deduped     = tot_dedup;
+        st.lan_midi_epoch_resets   = tot_resets;
         st.midi_unplug_panic_count = unplug_panics_.load(std::memory_order_relaxed);
 
         for (uint32_t i = 0; i < CHRONO_MAX_MIDI_PORTS; ++i) {
@@ -656,6 +671,9 @@ private:
 
             if (rp.lan_fwd && ((fwd_port_mask_.load(std::memory_order_relaxed) >> p) & 1U)) {
                 tx_ring_.push_event(t_ns / 1000ULL, st, d1, d2, p);
+                for (auto &lp : peers_) {
+                    if (lp.active && (lp.direction_flags & 1U)) lp.peer_tx.push_event(t_ns / 1000ULL, st, d1, d2, p);
+                }
                 lan_tx_events_.fetch_add(1ULL, std::memory_order_relaxed);
             }
         });
@@ -685,6 +703,9 @@ private:
             (void)io_to_rt_ring_.push(ev);
 
             tx_ring_.push_event(now_us, st, d1, d2, port);
+            for (auto &lp : peers_) {
+                if (lp.active && (lp.direction_flags & 1U)) lp.peer_tx.push_event(now_us, st, d1, d2, port);
+            }
             lan_tx_events_.fetch_add(1ULL, std::memory_order_relaxed);
         });
         if (released > 0U) {
@@ -703,34 +724,47 @@ private:
         }
     }
 
+    bool any_pending_retransmit() const noexcept {
+        if (tx_ring_.has_pending_retransmit()) return true;
+        for (const auto &p : peers_) {
+            if (p.active && (p.direction_flags & 1U) && p.peer_tx.has_pending_retransmit()) return true;
+        }
+        return false;
+    }
+
     void flush_lan_tx(uint64_t now_us, bool is_heartbeat) noexcept {
         if (udp_fd_ < 0) return;
         uint8_t pkt[1024];
-        const size_t n = tx_ring_.build_datagram(pkt, sizeof(pkt), now_us, is_heartbeat);
-        if (n == 0U) return;
 
         /* Optional test-only simulated UDP loss (for Test 5 redundancy verification) */
         const uint8_t loss_pct = sim_loss_pct_.load(std::memory_order_relaxed);
-        if (loss_pct > 0U && !is_heartbeat) {
+        auto drop_sim = [&]() noexcept -> bool {
+            if (loss_pct == 0U || is_heartbeat) return false;
             loss_rng_ = loss_rng_ * 1664525U + 1013904223U;
-            if (((loss_rng_ >> 16) % 100U) < loss_pct) {
-                return; /* Drop this primary UDP datagram; next packet/heartbeat recovers via 16-event ring! */
-            }
-        }
+            return (((loss_rng_ >> 16) % 100U) < loss_pct);
+        };
 
         if (mcast_enabled_.load(std::memory_order_relaxed)) {
-            (void)::sendto(udp_fd_, pkt, n, MSG_DONTWAIT,
-                           reinterpret_cast<const struct sockaddr *>(&mcast_addr_), sizeof(mcast_addr_));
-            lan_tx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+            if (is_heartbeat || tx_ring_.has_pending_retransmit()) {
+                const size_t n = tx_ring_.build_datagram(pkt, sizeof(pkt), now_us, is_heartbeat);
+                if (n > 0U && !drop_sim()) {
+                    (void)::sendto(udp_fd_, pkt, n, MSG_DONTWAIT,
+                                   reinterpret_cast<const struct sockaddr *>(&mcast_addr_), sizeof(mcast_addr_));
+                    lan_tx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+            }
         }
 
         for (auto &p : peers_) {
             if (!p.active || !(p.direction_flags & 1U)) continue;
+            if (!is_heartbeat && !p.peer_tx.has_pending_retransmit()) continue;
+            const size_t pn = p.peer_tx.build_datagram(pkt, sizeof(pkt), now_us, is_heartbeat);
+            if (pn == 0U || drop_sim()) continue;
             struct sockaddr_in dst{};
             dst.sin_family      = AF_INET;
             dst.sin_addr.s_addr = p.ipv4_be;
             dst.sin_port        = htons(p.udp_port);
-            if (::sendto(udp_fd_, pkt, n, MSG_DONTWAIT,
+            if (::sendto(udp_fd_, pkt, pn, MSG_DONTWAIT,
                          reinterpret_cast<const struct sockaddr *>(&dst), sizeof(dst)) > 0) {
                 ++p.tx_packets;
                 lan_tx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -776,18 +810,25 @@ private:
             }
             lan_rx_pkts_.fetch_add(1ULL, std::memory_order_relaxed);
 
-            /* Update peer rx counter if known */
-            for (auto &p : peers_) {
-                if (p.active && p.ipv4_be == src.sin_addr.s_addr) {
+            /* Locate sender peer slot (for per-peer deduplication & zero-self-echo Any-to-Any LAN relay) */
+            int sender_slot = -1;
+            for (int pi = 0; pi < CHRONO_MAX_LAN_MIDI_PEER; ++pi) {
+                auto &p = peers_[pi];
+                if (p.active && (p.client_id == hdr.stream_id ||
+                                 (p.ipv4_be == src.sin_addr.s_addr && p.udp_port == ntohs(src.sin_port)))) {
                     ++p.rx_packets;
                     p.last_seen_ms = now_ns / 1000000ULL;
+                    sender_slot = pi;
                     break;
                 }
             }
 
+            chrono::midi_net::LvspMidiDedupRx &dedup = (sender_slot >= 0) ? peers_[sender_slot].peer_rx : dedup_rx_;
+            bool relayed_any = false;
+            const uint64_t now_us = now_ns / 1000ULL;
             for (uint16_t i = 0; i < hdr.event_count; ++i) {
                 bool epoch_reset = false;
-                if (!dedup_rx_.accept(hdr.stream_id, evs[i].event_seq, &epoch_reset)) {
+                if (!dedup.accept(hdr.stream_id, evs[i].event_seq, &epoch_reset)) {
                     continue;
                 }
                 lan_rx_events_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -801,8 +842,20 @@ private:
                 rev.from_lan   = 1U;
                 (void)io_to_rt_ring_.push(rev);
 
-                /* Also forward LAN -> Xeon into physical USB-MIDI OUT if present */
+                /* Forward LAN -> Xeon into physical USB-MIDI OUT + Multicast + all OTHER subscribed LAN peers! */
                 write_physical_midi_out(rev.port_index, rev.status, rev.data1, rev.data2);
+                tx_ring_.push_event(now_us, rev.status, rev.data1, rev.data2, rev.port_index);
+                for (int pi = 0; pi < CHRONO_MAX_LAN_MIDI_PEER; ++pi) {
+                    if (pi != sender_slot && peers_[pi].active && (peers_[pi].direction_flags & 1U)) {
+                        peers_[pi].peer_tx.push_event(now_us, rev.status, rev.data1, rev.data2, rev.port_index);
+                        relayed_any = true;
+                    }
+                }
+                lan_tx_events_.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            if (relayed_any) {
+                flush_lan_tx(now_us, false);
+                last_tx_ms_ = now_ns / 1000000ULL;
             }
         }
     }
@@ -841,6 +894,8 @@ private:
                 lp.ipv4_be         = src.sin_addr.s_addr;
                 lp.client_id       = sp.client_id;
                 lp.last_seen_ms    = now_ms;
+                if (hmac_key_valid_ && hmac_required_.load(std::memory_order_relaxed)) lp.peer_tx.set_auth_key(hmac_key_);
+                else lp.peer_tx.clear_auth_key();
                 ::inet_ntop(AF_INET, &src.sin_addr, lp.ip_str, sizeof(lp.ip_str));
                 std::snprintf(lp.name, sizeof(lp.name), "%s", sp.name[0] ? sp.name : "LAN-Client");
 

@@ -3237,7 +3237,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             cmd.opcode = CHRONO_CMD_SET_TEST_SOURCE;
             cmd.actor_role = static_cast<uint8_t>(c.claims.role);
             cmd.issued_mono_ns = mono_ns();
-            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(mode, 0, 5));
+            cmd.param_u32[0] = static_cast<uint32_t>(std::clamp<int64_t>(mode, 0, 6));
             cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(act_ch, 1, 256));
             chrono_cmd_enqueue(bus_, cmd);
         }

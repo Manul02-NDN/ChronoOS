@@ -55,6 +55,7 @@
 #define CHRONO_CSPL2_CMD_SET_PREAMP   1U /* ch(0..255), gain_db_x10, flags(bit0=48V, bit1=Pad, bit2=Phase) */
 #define CHRONO_CSPL2_CMD_SET_TIELINE  2U /* dir(0..2), active(0/1) */
 #define CHRONO_CSPL2_CMD_PING_SUB     3U /* Studio keepalive / manifest subscription */
+#define CHRONO_CSPL2_CMD_SET_TAP      4U /* ch(0..255), param_u32(0=TAP_PRE_DSP, 1=TAP_POST_CLEAN) */
 
 #ifdef __cplusplus
 #include <cstring>
@@ -595,6 +596,33 @@ private:
     uint64_t accepted_b_ = 0;
     uint64_t duplicates_dropped_ = 0;
 };
+
+inline void derive_default_tandem_key(uint8_t out_key32[CHRONO_TANDEM_KEY_BYTES]) noexcept {
+    const char *dom  = "CHRONO_TANDEM_CSPL2_KEY|";
+    const char *seed = "CHRONO_TANDEM_DEFAULT_BOOTSTRAP_SEED_V140";
+    detail::Sha256Mini h;
+    h.update(reinterpret_cast<const uint8_t *>(dom), std::strlen(dom));
+    h.update(reinterpret_cast<const uint8_t *>(seed), std::strlen(seed));
+    h.finish(out_key32);
+}
+
+inline bool parse_key_hex32(const char *hex, uint8_t out_key32[CHRONO_TANDEM_KEY_BYTES]) noexcept {
+    if (hex == nullptr) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < CHRONO_TANDEM_KEY_BYTES; ++i) {
+        if (hex[i * 2] == '\0' || hex[i * 2 + 1] == '\0') return false;
+        const int hi = nib(hex[i * 2]);
+        const int lo = nib(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out_key32[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
 
 } /* namespace chrono::tandem */
 #endif /* __cplusplus */
