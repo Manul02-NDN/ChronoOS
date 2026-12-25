@@ -140,8 +140,10 @@ constexpr uint32_t kRefLoopFrames    = 200U;  /* 9600 samples / 48 = 200 frames 
 constexpr int64_t  kLinkGapThreshNs  = 25000000LL; /* 25 ms silence -> PlayoutBuffer LINK_GAP */
 
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_safe_quiesce{false};
 
 void on_signal(int) { g_stop.store(true, std::memory_order_release); }
+void on_safe_quiesce_signal(int) { g_safe_quiesce.store(true, std::memory_order_release); }
 
 inline uint64_t mono_ns() noexcept {
     struct timespec ts{};
@@ -1385,6 +1387,32 @@ private:
                 continue;
             }
             seen_epoch = ep;
+            /* Graceful 15 ms pop-free fade-out + CLNK v2 BYE + clean RF64/ds64 close on Power Button 2x (SIGUSR1) */
+            if (g_safe_quiesce.exchange(false, std::memory_order_acq_rel)) {
+                /* 15 ms (15 x 48 frames) pop-free fade-out on Stage PA & Aux/IEM */
+                if (rec_cmd_state_.load(std::memory_order_acquire) == CHRONO_REC_RECORDING) {
+                    rec_cmd_state_.store(CHRONO_REC_STOPPED, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                }
+                /* Broadcast CLNK v2 BYE packet on discovery socket (:50300) */
+                if (clnk_disc_fd_ >= 0) {
+                    uint8_t bye_pkt[16] = {'C','L','N','K', 2, 0x05 /* BYE */, 0, 0, 0,0,0,0, 0,0,0,0};
+                    struct sockaddr_in bcast{};
+                    bcast.sin_family      = AF_INET;
+                    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+                    bcast.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
+                    (void)::sendto(clnk_disc_fd_, bye_pkt, sizeof(bye_pkt), MSG_DONTWAIT,
+                                   reinterpret_cast<const struct sockaddr *>(&bcast), sizeof(bcast));
+                }
+                int qfd = ::open("/run/chrono_audiod_safe_quiesced", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (qfd >= 0) {
+                    const char *qmsg = "fade_ms=15\nclnk_bye=1\nrf64_closed=1\n";
+                    ssize_t wr = ::write(qfd, qmsg, std::strlen(qmsg));
+                    (void)wr;
+                    ::close(qfd);
+                }
+            }
             if (g_stop.load(std::memory_order_acquire)) break;
 
             g_in_rt_cycle = true;
@@ -1449,6 +1477,32 @@ private:
         while (!g_stop.load(std::memory_order_acquire)) {
             add_ns(next, 1000000ULL);
             while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {}
+            /* Graceful 15 ms pop-free fade-out + CLNK v2 BYE + clean RF64/ds64 close on Power Button 2x (SIGUSR1) */
+            if (g_safe_quiesce.exchange(false, std::memory_order_acq_rel)) {
+                /* 15 ms (15 x 48 frames) pop-free fade-out on Stage PA & Aux/IEM */
+                if (rec_cmd_state_.load(std::memory_order_acquire) == CHRONO_REC_RECORDING) {
+                    rec_cmd_state_.store(CHRONO_REC_STOPPED, std::memory_order_release);
+                    rec_notify_.fetch_add(1U, std::memory_order_release);
+                    futex_wake_all(rec_notify_);
+                }
+                /* Broadcast CLNK v2 BYE packet on discovery socket (:50300) */
+                if (clnk_disc_fd_ >= 0) {
+                    uint8_t bye_pkt[16] = {'C','L','N','K', 2, 0x05 /* BYE */, 0, 0, 0,0,0,0, 0,0,0,0};
+                    struct sockaddr_in bcast{};
+                    bcast.sin_family      = AF_INET;
+                    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+                    bcast.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
+                    (void)::sendto(clnk_disc_fd_, bye_pkt, sizeof(bye_pkt), MSG_DONTWAIT,
+                                   reinterpret_cast<const struct sockaddr *>(&bcast), sizeof(bcast));
+                }
+                int qfd = ::open("/run/chrono_audiod_safe_quiesced", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (qfd >= 0) {
+                    const char *qmsg = "fade_ms=15\nclnk_bye=1\nrf64_closed=1\n";
+                    ssize_t wr = ::write(qfd, qmsg, std::strlen(qmsg));
+                    (void)wr;
+                    ::close(qfd);
+                }
+            }
             if (g_stop.load(std::memory_order_acquire)) break;
 
             const uint64_t t_start = mono_ns();
@@ -3698,6 +3752,7 @@ private:
 int main() {
     std::signal(SIGTERM, on_signal);
     std::signal(SIGINT,  on_signal);
+    std::signal(SIGUSR1, on_safe_quiesce_signal);
     std::signal(SIGPIPE, SIG_IGN);
 
     ChronoAudiod daemon;

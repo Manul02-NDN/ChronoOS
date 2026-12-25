@@ -98,7 +98,15 @@ async function post(url, body){
 }
 function setStep(s){ if(s<0||s>6) return; post('/api/v1/installer/step', {step:s}); }
 function applyCfg(patch){ post('/api/v1/installer/config', patch); }
-function startInstall(){ if(confirm('Почати форматування та встановлення ChronoOS v1.3.0 на ' + st.target_disk + '?')) post('/api/v1/installer/install', {}); }
+function startInstall(){
+  const modeLabel = (st.install_mode==='upgrade') ? 'A/B Upgrade (налаштування та записи збережено)' : 'Чисте форматування та встановлення';
+  if(confirm(modeLabel + ' ChronoOS v1.5.1 на ' + st.target_disk + '?')) post('/api/v1/installer/install', {install_mode:st.install_mode, pull_github:st.pull_github});
+}
+async function checkGh(){
+  const r = await post('/api/v1/installer/check-github', {});
+  if(r && r.latest_version) alert('GitHub Latest Release: v' + r.latest_version + ' (Ed25519 OK)');
+  else alert('GitHub недоступний або перевірка не пройшла: ' + JSON.stringify(r));
+}
 async function poll(){
   const r = await fetch('/api/v1/installer/state', {headers:hdrs()});
   if(r.status!==200) return;
@@ -140,10 +148,18 @@ function render(){
       </div>
       <p style="margin-top:10px"><button class="btn pri" onclick="applyCfg({rf64_preroll_sec:+rPr.value,midi_soundbank_max_mb:+rMd.value})">Застосувати бюджет RAM</button></p>`;
   } else if(curStep===3){
-    p.innerHTML = `<h3>Крок 4: Вибір диска та розмітка Slot A/B + XFS</h3>
+    p.innerHTML = `<h3>Крок 4: Вибір диска, Режим встановлення та Джерело образу</h3>
       <div class="rec"><b>[${rec.steps.disk.level}]</b> ${rec.steps.disk.reason_ua}</div>
+      ${st.existing_chrono?'<div class="rec" style="border-left-color:#34d399"><b>[ВИЯВЛЕНО ІСНУЮЧУ CHRONOOS]</b> Рекомендовано режим <b>Upgrade Existing ChronoOS (Keep Settings &amp; Recordings)</b> — оновлює слоти A/B зі збереженням /etc/chrono та /var/rec!</div>':''}
       <label>Цільовий диск</label><select id="dSel">${(hw.disks||[]).map(d=>`<option value="${d.dev}" ${d.dev===st.target_disk?'selected':''}>${d.dev} — ${d.model} (${d.transport}, ${d.size_gb} GiB, ${d.existing_fs})</option>`).join('')}</select>
-      <p style="margin-top:10px"><button class="btn pri" onclick="applyCfg({target_disk:dSel.value})">Обрати диск</button></p>`;
+      <div class="grid2" style="margin-top:8px">
+        <div><label>Режим встановлення</label><select id="mSel"><option value="upgrade" ${st.install_mode==='upgrade'?'selected':''}>Upgrade Existing ChronoOS (Keep Settings &amp; Recordings)</option><option value="clean" ${st.install_mode!=='upgrade'?'selected':''}>Clean Full Install (GPT Format)</option></select></div>
+        <div><label>Джерело образу</label><select id="gSel"><option value="0" ${!st.pull_github?'selected':''}>Локальний Live-ISO (офлайн)</option><option value="1" ${st.pull_github?'selected':''}>Pull Latest Release from GitHub (Manul02-NDN/ChronoOS)</option></select></div>
+      </div>
+      <p style="margin-top:10px;display:flex;gap:8px">
+        <button class="btn pri" onclick="applyCfg({target_disk:dSel.value,install_mode:mSel.value,pull_github:gSel.value==='1'})">Зберегти вибір</button>
+        <button class="btn" onclick="checkGh()">Перевірити останній реліз на GitHub ${st.github_latest_ver?('(v'+st.github_latest_ver+')'):''}</button>
+      </p>`;
   } else if(curStep===4){
     p.innerHTML = `<h3>Крок 5: Ім'я сервера, Мережа та Auto-Air</h3>
       <div class="rec"><b>[${rec.steps.net_audio.level}]</b> ${rec.steps.net_audio.reason_ua}</div>
@@ -164,11 +180,11 @@ function render(){
         <button class="btn" onclick="applyCfg({admin_user:'admin',admin_pass:'admin'})">Стандартні admin / admin</button>
       </p>`;
   } else {
-    p.innerHTML = `<h3>Крок 7: Зведення та Встановлення ChronoOS v1.3.0</h3>
-      <div class="rec"><b>Kernel cmdline:</b> <code>${st.kernel_cmdline}</code></div>
+    p.innerHTML = `<h3>Крок 7: Зведення та Встановлення ChronoOS v1.5.1</h3>
+      <div class="rec"><b>Режим:</b> ${st.install_mode==='upgrade'?'A/B Upgrade (Keep Settings &amp; Recordings)':'Clean Full Install'} | <b>Джерело:</b> ${st.pull_github?'GitHub Releases (Ed25519)':'Локальний Live-ISO'}<br><b>Kernel cmdline:</b> <code>${st.kernel_cmdline}</code></div>
       <p><b>Диск:</b> ${st.target_disk} | <b>OwnerAdmin:</b> ${st.admin_user} | <b>Стан:</b> ${st.status_line}</p>
       <div class="bar"><div class="fill" style="width:${st.progress_pct}%"></div></div>
-      <p><button class="btn ok" onclick="startInstall()" ${st.installing?'disabled':''}>Встановити ChronoOS на ${st.target_disk}</button></p>
+      <p><button class="btn ok" onclick="startInstall()" ${st.installing?'disabled':''}>${st.install_mode==='upgrade'?'Оновити (A/B Upgrade) ChronoOS на ':'Встановити ChronoOS на '}${st.target_disk}</button></p>
       <div class="log">${(st.logs||[]).join('<br>')}</div>`;
   }
 }
@@ -260,6 +276,10 @@ std::string build_state_json(const chrono::installer::InstallerUiState &st) {
        << "\"pin_enabled\":" << (st.pin_enabled ? "true" : "false") << ","
        << "\"web_clients\":" << st.web_clients << ","
        << "\"target_disk\":\"" << json_esc(st.target_disk) << "\","
+       << "\"existing_chrono\":" << (st.existing_chrono ? "true" : "false") << ","
+       << "\"install_mode\":\"" << json_esc(st.install_mode) << "\","
+       << "\"pull_github\":" << (st.pull_github ? "true" : "false") << ","
+       << "\"github_latest_ver\":\"" << json_esc(st.github_latest_ver) << "\","
        << "\"admin_user\":\"" << json_esc(st.admin_user) << "\","
        << "\"installing\":" << (st.installing ? "true" : "false") << ","
        << "\"install_done\":" << (st.install_done ? "true" : "false") << ","
@@ -337,6 +357,8 @@ int main(int argc, char **argv) {
     ui.rec         = chrono::installer::generate_recommendations(ui.hw);
     ui.cfg         = ui.rec.profile;
     ui.target_disk = ui.rec.target_disk;
+    ui.existing_chrono = chrono::installer::detect_existing_chrono_os(ui.target_disk);
+    ui.install_mode    = ui.existing_chrono ? "upgrade" : "clean";
     ui.web_port    = web_port;
     ui.pin         = forced_pin.empty() ? make_4_digit_pin() : forced_pin;
     for (const auto &n : ui.hw.nics) {
@@ -553,45 +575,113 @@ int main(int argc, char **argv) {
                 if (chrono::profile::extract_int(body, "default_auto_air_policy", iv))
                     ui.cfg.default_auto_air_policy = static_cast<uint8_t>(std::clamp<int64_t>(iv, 0, 2));
                 chrono::profile::extract_str(body, "target_disk", ui.target_disk);
+                ui.existing_chrono = chrono::installer::detect_existing_chrono_os(ui.target_disk);
+                chrono::profile::extract_str(body, "install_mode", ui.install_mode);
+                chrono::profile::extract_bool(body, "pull_github", ui.pull_github);
+                chrono::profile::extract_str(body, "github_base_url", ui.github_base_url);
                 chrono::profile::extract_str(body, "admin_user", ui.admin_user);
                 chrono::profile::extract_str(body, "admin_pass", ui.admin_pass);
                 chrono::profile::extract_str(body, "ssh_pubkey", ui.ssh_pubkey);
                 ui.revision++;
                 gui_dirty.store(true, std::memory_order_release);
                 send_http(cfd, 200, "OK", "application/json", "{\"ok\":true}");
+            } else if (path == "/api/v1/installer/check-github") {
+                std::string burl;
+                {
+                    std::lock_guard<std::mutex> lk(ui_mu);
+                    burl = ui.github_base_url;
+                }
+                chrono::profile::extract_str(body, "github_base_url", burl);
+                while (!burl.empty() && burl.back() == '/') burl.pop_back();
+                std::string tmp_m = "/tmp/chrono_inst_gh_mnf.json";
+                ::unlink(tmp_m.c_str());
+                std::string cacert = (::access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0)
+                                     ? "--cacert /etc/ssl/certs/ca-certificates.crt " : "";
+                std::string cmd = (::access("/usr/bin/curl", X_OK) == 0)
+                    ? ("/usr/bin/curl " + cacert + "--connect-timeout 5 --max-time 15 -fsSL -o '" + tmp_m + "' '" + burl + "/chrono_release.manifest'")
+                    : ("/bin/wget -q -T 8 -O '" + tmp_m + "' '" + burl + "/chrono_release.manifest'");
+                bool dl_ok = chrono::installer::run_shell_cmd(cmd);
+                std::string raw;
+                if (dl_ok) {
+                    FILE *mf = std::fopen(tmp_m.c_str(), "rb");
+                    if (mf) {
+                        char mb[4096]; size_t mr = 0;
+                        while ((mr = std::fread(mb, 1, sizeof(mb), mf)) > 0) raw.append(mb, mr);
+                        std::fclose(mf);
+                    }
+                }
+                ::unlink(tmp_m.c_str());
+                uint8_t pk[32]{};
+                chrono::manifest::ReleaseManifest mnf{};
+                std::string merr;
+                if (dl_ok && chrono::installer::get_trusted_pubkey(pk) &&
+                    chrono::manifest::parse_and_verify_manifest(raw, pk, mnf, merr)) {
+                    {
+                        std::lock_guard<std::mutex> lk(ui_mu);
+                        ui.github_latest_ver = mnf.version;
+                        ui.revision++;
+                    }
+                    gui_dirty.store(true, std::memory_order_release);
+                    send_http(cfd, 200, "OK", "application/json",
+                              "{\"ok\":true,\"latest_version\":\"" + mnf.version + "\",\"ed25519_verified\":true}");
+                } else {
+                    send_http(cfd, 502, "Bad Gateway", "application/json",
+                              "{\"ok\":false,\"error\":\"" + (merr.empty() ? std::string("GITHUB_UNREACHABLE") : merr) + "\"}");
+                }
             } else if (path == "/api/v1/installer/install") {
                 chrono::installer::InstallRequest ireq{};
                 bool can_start = false;
                 {
                     std::lock_guard<std::mutex> lk(ui_mu);
                     if (!ui.installing) {
+                        chrono::profile::extract_str(body, "install_mode", ui.install_mode);
+                        chrono::profile::extract_bool(body, "pull_github", ui.pull_github);
+                        chrono::profile::extract_str(body, "github_base_url", ui.github_base_url);
                         ui.installing   = true;
                         ui.install_done = false;
                         ui.install_ok   = false;
                         ui.progress_pct = 1;
                         ui.step         = 6;
                         ui.logs.clear();
-                        ireq.target_disk = ui.target_disk;
-                        ireq.payload_dir = payload_dir;
-                        ireq.admin_user  = ui.admin_user;
-                        ireq.admin_pass  = ui.admin_pass;
-                        ireq.ssh_pubkey  = ui.ssh_pubkey;
-                        ireq.profile     = ui.cfg;
-                        ireq.hw          = ui.hw;
+                        ireq.target_disk     = ui.target_disk;
+                        ireq.payload_dir     = payload_dir;
+                        ireq.install_mode    = ui.install_mode;
+                        ireq.pull_github     = ui.pull_github;
+                        ireq.github_base_url = ui.github_base_url;
+                        ireq.admin_user      = ui.admin_user;
+                        ireq.admin_pass      = ui.admin_pass;
+                        ireq.ssh_pubkey      = ui.ssh_pubkey;
+                        ireq.profile         = ui.cfg;
+                        ireq.hw              = ui.hw;
                         can_start = true;
                     }
                 }
                 if (can_start) {
                     if (worker_th.joinable()) worker_th.join();
                     worker_th = std::thread([&, ireq]() {
-                        bool ok = chrono::installer::execute_disk_installation(ireq, [&](int pct, const std::string &msg) {
+                        auto cb = [&](int pct, const std::string &msg) {
                             std::lock_guard<std::mutex> lk(ui_mu);
                             ui.progress_pct = pct;
                             ui.status_line  = msg;
                             ui.logs.push_back("[" + std::to_string(pct) + "%] " + msg);
                             ui.revision++;
                             gui_dirty.store(true, std::memory_order_release);
-                        });
+                        };
+                        bool ok = false;
+                        if (ireq.install_mode == "upgrade") {
+                            ok = chrono::installer::execute_ab_upgrade(ireq, cb);
+                        } else {
+                            chrono::installer::InstallRequest clean_req = ireq;
+                            if (clean_req.pull_github) {
+                                std::string dummy_ver;
+                                clean_req.payload_dir = "/tmp/chrono_gh_payload";
+                                ok = chrono::installer::pull_github_release_to_dir(
+                                         clean_req.github_base_url, clean_req.payload_dir, dummy_ver, cb) &&
+                                     chrono::installer::execute_disk_installation(clean_req, cb);
+                            } else {
+                                ok = chrono::installer::execute_disk_installation(clean_req, cb);
+                            }
+                        }
                         std::lock_guard<std::mutex> lk(ui_mu);
                         ui.installing   = false;
                         ui.install_done = true;

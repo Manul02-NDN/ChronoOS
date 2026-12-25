@@ -47,6 +47,10 @@ jobs:
               -I/work/include /work/tests/test_wraparound_64.cpp -o "$B/bin/test_wraparound_64"
           "$B/bin/test_wraparound_64"
 
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+              -I/work/include /work/tests/test_power_button_fsm.cpp -o "$B/bin/test_power_button_fsm"
+          "$B/bin/test_power_button_fsm"
+
           DFLAGS="-std=c++20 -O3 -mavx2 -I${DAW}/src -I${DAW}/include"
           for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/dsp/loudness_r128.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
               g++ $DFLAGS -c "${DAW}/${src}" -o "$B/daw/$(basename "$src" .cpp).o"
@@ -56,10 +60,11 @@ jobs:
           g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/tests" \
               -c "${ULAC}/tests/test_signals.cpp" -o "$B/daw/test_signals.o"
 
-          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -I/work/include /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/phase0_beacon/chrono_beacon.c -o "$B/bin/chrono_beacon"
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread /work/src/phase0_beacon/chrono_cyclictest.c -o "$B/bin/chrono_cyclictest"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+              -I/work/include \
               -DCHRONO_OTA_PUBKEY_HEX=\"0000000000000000000000000000000000000000000000000000000000000000\" \
               /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
           g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
@@ -97,3 +102,5 @@ jobs:
           build\win_ci\chrono_tandem_sdk_example.exe --self-test
           cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /wd4324 /EHsc /Iinclude /Ithird_party\ulac256\include tests\test_wraparound_64.cpp /Fe:build\win_ci\test_wraparound_64.exe
           build\win_ci\test_wraparound_64.exe
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude tests\test_power_button_fsm.cpp /Fe:build\win_ci\test_power_button_fsm.exe
+          build\win_ci\test_power_button_fsm.exe

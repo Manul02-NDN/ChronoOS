@@ -80,9 +80,10 @@ if ! command -v mksquashfs >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 |
         musl-dev elfutils-dev openssl-dev linux-headers libdrm-dev xz zstd tar gzip cpio \
         squashfs-tools grub grub-efi grub-bios xorriso mtools dosfstools e2fsprogs e2fsprogs-extra xfsprogs \
         util-linux util-linux-misc sfdisk blkid intel-ucode amd-ucode \
-        wireguard-tools iproute2 ethtool busybox-static curl \
+        wireguard-tools iproute2 ethtool busybox-static curl ca-certificates-bundle exfatprogs \
         openssh dmidecode pciutils nvme-cli lm-sensors pax-utils || [ -x /usr/bin/g++ ]
 fi
+apk add --no-cache ca-certificates-bundle exfatprogs >/dev/null 2>&1 || true
 
 # 0. Build or reuse Linux 6.12.123-chrono-rt with CONFIG_SND_ALOOP=y
 if [ -f "${SRC_BUNDLE_DIR}/prebuilt_kernel/vmlinuz-chrono-rt" ] && [ -f "${SRC_BUNDLE_DIR}/prebuilt_kernel/chrono_x99_rt.resolved.config" ]; then
@@ -133,6 +134,10 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     -I"${SRC_BUNDLE_DIR}/include" -I"${ULAC}/include" \
     "${SRC_BUNDLE_DIR}/src/tandem_client/chrono_tandem_sdk_example.cpp" -o "${BUILD_ROOT}/bin/chrono_tandem_sdk_example"
 "${BUILD_ROOT}/bin/chrono_tandem_sdk_example" --self-test
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I"${SRC_BUNDLE_DIR}/include" "${SRC_BUNDLE_DIR}/tests/test_power_button_fsm.cpp" \
+    -o "${BUILD_ROOT}/bin/test_power_button_fsm"
+"${BUILD_ROOT}/bin/test_power_button_fsm"
 
 echo "=== [2/6] Compiling BroadcastDAW DSP (incl. ITU-R BS.1770-4 R128) & RF64 Modules ==="
 DAW_OBJ="${BUILD_ROOT}/obj/daw"
@@ -149,8 +154,8 @@ g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULA
 g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/tests" \
     -c "${ULAC}/tests/test_signals.cpp" -o "${DAW_OBJ}/test_signals.o"
 
-echo "=== [3/6] Compiling 6 Sovereign Static C99 & C++20 ChronoOS v1.4.0-unified Daemons (-Werror) ==="
-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static \
+echo "=== [3/6] Compiling 6 Sovereign Static C99 & C++20 ChronoOS v1.5.1 Daemons (-Werror) ==="
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -I"${SRC_BUNDLE_DIR}/include" \
     "${SRC_BUNDLE_DIR}/src/initd/chrono_initd.c" -o "${BUILD_ROOT}/bin/chrono_initd"
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static \
     "${SRC_BUNDLE_DIR}/src/phase0_beacon/chrono_beacon.c" -o "${BUILD_ROOT}/bin/chrono_beacon"
@@ -159,10 +164,11 @@ gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread \
 
 VERSION_SHORT="$(grep '^#define CHRONO_VERSION_SHORT' "${SRC_BUNDLE_DIR}/include/chrono/chrono_version.h" | awk -F'"' '{print $2}')"
 VERSION_FULL="$(grep '^#define CHRONO_VERSION_FULL' "${SRC_BUNDLE_DIR}/include/chrono/chrono_version.h" | awk -F'"' '{print $2}')"
-[ -n "$VERSION_SHORT" ] || VERSION_SHORT="1.5.0"
-[ -n "$VERSION_FULL" ]  || VERSION_FULL="1.5.0-unified"
+[ -n "$VERSION_SHORT" ] || VERSION_SHORT="1.5.1"
+[ -n "$VERSION_FULL" ]  || VERSION_FULL="1.5.1-pwrbtn-ota"
 
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+    -I"${SRC_BUNDLE_DIR}/include" \
     -DCHRONO_OS_VERSION_STR=\"${VERSION_FULL}\" \
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     "${SRC_BUNDLE_DIR}/src/remoted/chrono_remoted.cpp" \
@@ -182,6 +188,7 @@ g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-si
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
     -I"${SRC_BUNDLE_DIR}/include" -I"${SRC_BUNDLE_DIR}/src/installerd" \
     -I/usr/include/drm \
+    -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     "${SRC_BUNDLE_DIR}/src/installerd/chrono_installerd.cpp" \
     "${SRC_BUNDLE_DIR}/src/remoted/crypto_primitives.cpp" \
     -o "${BUILD_ROOT}/bin/chrono_installerd"
@@ -281,6 +288,10 @@ copy_with_deps /bin/mount               bin/mount
 copy_with_deps /bin/umount              bin/umount
 copy_with_deps /usr/bin/taskset         usr/bin/taskset
 copy_with_deps /usr/bin/chrt            usr/bin/chrt
+copy_with_deps /usr/bin/curl            usr/bin/curl
+copy_with_deps /usr/sbin/mkfs.exfat     usr/sbin/mkfs.exfat
+mkdir -p "${ROOTFS_STAGE}/etc/ssl/certs"
+cp -fL /etc/ssl/certs/ca-certificates.crt "${ROOTFS_STAGE}/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
 
 [ -f /lib/firmware/rtl_nic/rtl8168h-2.fw ] && \
     cp -f /lib/firmware/rtl_nic/rtl8168h-2.fw "${ROOTFS_STAGE}/lib/firmware/rtl_nic/"

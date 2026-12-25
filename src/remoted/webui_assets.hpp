@@ -246,11 +246,22 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
     <div class="pane" id="pane2">
       <div class="grid2">
         <div>
-          <div class="card-title"><span>Signed Ed25519 A/B OTA Update (.chronoos.ota)</span></div>
-          <div class="field"><label>Select Signed Capsule (.ota)</label><input type="file" id="otaFile"></div>
+          <div class="card-title"><span>GitHub Cloud Update &amp; Live-ISO / USB Upgrade</span></div>
+          <div style="background:#0c1422;border:1px solid #243855;border-radius:6px;padding:8px;margin-bottom:8px;font-size:11px;font-family:Consolas,monospace">
+            <div>Current: <b id="ghCurVer">-</b> | Latest GitHub: <b id="ghLatVer">-</b></div>
+            <div style="color:var(--cyan);margin-top:4px">Power Button (PWR_SW): <b>2x = Safe Off | 3x = USB/ISO/GitHub Update | 4x+1s = Factory Reset</b></div>
+            <div id="pwrBtnStat" style="color:var(--muted);margin-top:2px">State: checking...</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <button class="btn primary" onclick="checkGithubRelease()">Check GitHub Release</button>
+            <button class="btn ok" onclick="downloadInstallGithub()">Download &amp; Install from GitHub</button>
+            <button class="btn" onclick="runSmartUpdate()">Scan USB (.ota / .iso) + GitHub</button>
+          </div>
+          <div class="card-title"><span>Local Signed Capsule (.ota) or Live-ISO (.iso) Upload</span></div>
+          <div class="field"><label>Select Signed .ota or .iso Image</label><input type="file" id="otaFile" accept=".ota,.iso"></div>
           <div style="display:flex;gap:8px;margin-top:8px">
-            <button class="btn primary" onclick="uploadOta(false)">Verify & Flash Standby Slot</button>
-            <button class="btn danger" onclick="activateStandby()">Arm Standby Slot & Reboot</button>
+            <button class="btn primary" onclick="uploadOta(false)">Verify &amp; Flash Standby Slot</button>
+            <button class="btn danger" onclick="activateStandby()">Arm Standby Slot &amp; Reboot</button>
           </div>
           <div class="prog-bg"><div class="prog-fg" id="otaProg"></div></div>
           <div id="otaMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px"></div>
@@ -881,6 +892,34 @@ async function activateStandby(){
   const r = await apiPost('/api/v1/system/ota/activate', {reboot: true});
   document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
 }
+async function refreshUpdateStatus(){
+  const r = await fetch('/api/v1/system/update/status', {headers: token ? {Authorization:'Bearer '+token} : {}});
+  if(r.status !== 200) return;
+  const d = await r.json();
+  if(document.getElementById('ghCurVer')) document.getElementById('ghCurVer').textContent = d.current_version || '-';
+  if(document.getElementById('ghLatVer')) document.getElementById('ghLatVer').textContent = d.latest_github_version || '(not checked)';
+  if(document.getElementById('pwrBtnStat')) document.getElementById('pwrBtnStat').textContent =
+    'Devices: ' + (d.pwrbtn_devices||0) + ' | Last Action: ' + (d.pwrbtn_last_action||'NONE') + ' (' + (d.pwrbtn_last_detail||'') + ') | Update: ' + (d.last_status||'IDLE');
+}
+async function checkGithubRelease(){
+  document.getElementById('otaMsg').textContent = 'Checking https://github.com/Manul02-NDN/ChronoOS/releases/latest...';
+  const r = await apiPost('/api/v1/system/update/check-github', {});
+  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+  refreshUpdateStatus();
+}
+async function downloadInstallGithub(){
+  document.getElementById('otaMsg').textContent = 'Downloading & verifying Ed25519 release from GitHub...';
+  const r = await apiPost('/api/v1/system/update/github', {});
+  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+  refreshUpdateStatus();
+}
+async function runSmartUpdate(){
+  document.getElementById('otaMsg').textContent = 'Running Smart Update Cascade (USB .ota / .iso -> GitHub)...';
+  const r = await apiPost('/api/v1/system/update/smart', {});
+  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+  refreshUpdateStatus();
+}
+setInterval(() => { if(token) refreshUpdateStatus(); }, 5000);
 function uploadStaging(){
   const f = document.getElementById('stgFile').files[0];
   if (!f) { alert('Select a file'); return; }

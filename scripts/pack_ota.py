@@ -191,7 +191,16 @@ def ensure_keys(key_path: Path, pub_path: Path) -> tuple[bytes, bytes]:
     return seed, pk
 
 
-def pack_capsule(release_dir: Path, out_ota: Path, version: str, kernel_rel: str, seed: bytes, pk: bytes) -> None:
+def pack_capsule(
+    release_dir: Path,
+    out_ota: Path,
+    version: str,
+    kernel_rel: str,
+    seed: bytes,
+    pk: bytes,
+    manifest_out: Path | None = None,
+    version_short: str | None = None,
+) -> None:
     comp_names = ["vmlinuz-chrono-rt", "initramfs-chrono.img", "rootfs.squashfs"]
     comps = []
     for name in comp_names:
@@ -201,11 +210,12 @@ def pack_capsule(release_dir: Path, out_ota: Path, version: str, kernel_rel: str
         sz, digest = sha256_file(p)
         comps.append({"name": name, "size": sz, "sha256": digest})
 
+    ts_now = int(time.time())
     hdr_obj = {
         "format": "CHROTA02",
         "version": version,
         "kernel": kernel_rel,
-        "timestamp": int(time.time()),
+        "timestamp": ts_now,
         "signer_pubkey": pk.hex(),
         "components": comps,
     }
@@ -238,6 +248,30 @@ def pack_capsule(release_dir: Path, out_ota: Path, version: str, kernel_rel: str
     print(f"     Ed25519 Pub  : {pk.hex()}")
     print(f"     Ed25519 Sig  : {sig.hex()[:64]}...")
 
+    if manifest_out is not None:
+        vshort = version_short or version.split("-", 1)[0]
+        mnf_core = {
+            "format": "CHRMNF01",
+            "version": vshort,
+            "version_full": version,
+            "kernel": kernel_rel,
+            "build_timestamp": ts_now,
+            "ota_filename": out_ota.name,
+            "ota_size": ota_sz,
+            "ota_sha256": ota_sha,
+            "signer_pubkey": pk.hex(),
+            "components": comps,
+        }
+        core_bytes = json.dumps(mnf_core, separators=(",", ":")).encode("utf-8")
+        mnf_sig = ed25519_sign(seed, b"CHRMNF01" + core_bytes)
+        if not ed25519_verify(pk, b"CHRMNF01" + core_bytes, mnf_sig):
+            raise RuntimeError("Internal Ed25519 manifest post-sign verification failed")
+        # Append ed25519_sig_hex as final key so verifiers reconstruct core_bytes trivially
+        full_json = core_bytes[:-1].decode("utf-8") + f',"ed25519_sig_hex":"{mnf_sig.hex()}"}}\n'
+        manifest_out.parent.mkdir(parents=True, exist_ok=True)
+        manifest_out.write_text(full_json, encoding="utf-8")
+        print(f"[OK] Wrote Ed25519-signed release manifest: {manifest_out.name}")
+
 
 def main() -> int:
     _selftest_rfc8032()
@@ -248,8 +282,10 @@ def main() -> int:
     ap.add_argument("--ensure-keys", action="store_true", help="Generate/verify Ed25519 keypair and print pubkey hex")
     ap.add_argument("--release-dir", type=Path, help="Directory with vmlinuz-chrono-rt, initramfs-chrono.img, rootfs.squashfs")
     ap.add_argument("--out", type=Path, help="Output .ota file path")
-    ap.add_argument("--version", default="0.2.0-remote-plane")
+    ap.add_argument("--version", default="1.5.1-pwrbtn-ota")
+    ap.add_argument("--version-short", default=None)
     ap.add_argument("--kernel", default="6.12.123-chrono-rt")
+    ap.add_argument("--manifest-out", type=Path, default=None, help="Output Ed25519-signed chrono_release.manifest")
     args = ap.parse_args()
 
     seed, pk = ensure_keys(args.key, args.pub)
@@ -260,7 +296,10 @@ def main() -> int:
     if not args.release_dir or not args.out:
         ap.error("--release-dir and --out are required unless --ensure-keys is used alone")
 
-    pack_capsule(args.release_dir, args.out, args.version, args.kernel, seed, pk)
+    pack_capsule(
+        args.release_dir, args.out, args.version, args.kernel, seed, pk,
+        manifest_out=args.manifest_out, version_short=args.version_short,
+    )
     return 0
 
 

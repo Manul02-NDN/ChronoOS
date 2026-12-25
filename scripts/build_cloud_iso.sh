@@ -155,7 +155,7 @@ apk add --no-cache \
     bash binutils gcc g++ musl-dev linux-headers libdrm-dev squashfs-tools zstd tar gzip cpio \
     dosfstools e2fsprogs e2fsprogs-extra xfsprogs util-linux util-linux-misc sfdisk blkid \
     intel-ucode amd-ucode wireguard-tools iproute2 ethtool busybox-static \
-    openssh dmidecode pciutils nvme-cli lm-sensors pax-utils grub
+    openssh dmidecode pciutils nvme-cli lm-sensors pax-utils grub curl ca-certificates-bundle
 
 B="/tmp/b"
 mkdir -p "$B/obj/ulac" "$B/obj/daw" "$B/bin" "$B/rootfs" "$B/initrd"
@@ -193,6 +193,10 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
 "$B/bin/test_wraparound_64"
 
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I/work/include /work/tests/test_power_button_fsm.cpp -o "$B/bin/test_power_button_fsm"
+"$B/bin/test_power_button_fsm"
+
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     -I/work/include -I"${ULAC}/include" /work/src/tandem_client/chrono_tandem_sdk_example.cpp -o "$B/bin/chrono_tandem_sdk_example"
 "$B/bin/chrono_tandem_sdk_example" --self-test
 
@@ -208,10 +212,11 @@ g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/tests" \
     -c "${ULAC}/tests/test_signals.cpp" -o "$B/obj/daw/test_signals.o"
 
 # 3. 6 Sovereign Static Daemons (-Werror, 0 NEEDED)
-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -I/work/include /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/phase0_beacon/chrono_beacon.c -o "$B/bin/chrono_beacon"
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread /work/src/phase0_beacon/chrono_cyclictest.c -o "$B/bin/chrono_cyclictest"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+    -I/work/include \
     -DCHRONO_OS_VERSION_STR=\"${VERSION_FULL}\" \
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
@@ -222,6 +227,7 @@ g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-si
     "$B/obj/daw"/*.o "$B/obj/ulac/libulac256.a" -o "$B/bin/chrono_audiod"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
     -I/work/include -I/work/src/installerd -I/usr/include/drm \
+    -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     /work/src/installerd/chrono_installerd.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_installerd"
 
 strip "$B/bin/chrono_initd" "$B/bin/chrono_beacon" "$B/bin/chrono_cyclictest" \
@@ -279,10 +285,13 @@ for pair in \
     "/sbin/mkfs.ext4 sbin/mkfs.ext4" "/sbin/mkfs.xfs sbin/mkfs.xfs" "/usr/bin/lsblk usr/bin/lsblk" \
     "/usr/bin/lscpu usr/bin/lscpu" "/usr/sbin/nvme usr/sbin/nvme" "/usr/bin/lspci usr/bin/lspci" \
     "/usr/bin/sensors usr/bin/sensors" "/usr/sbin/dmidecode usr/sbin/dmidecode" "/sbin/blkid sbin/blkid" \
-    "/bin/mount bin/mount" "/bin/umount bin/umount" "/usr/bin/taskset usr/bin/taskset" "/usr/bin/chrt usr/bin/chrt"; do
+    "/bin/mount bin/mount" "/bin/umount bin/umount" "/usr/bin/taskset usr/bin/taskset" "/usr/bin/chrt usr/bin/chrt" \
+    "/usr/bin/curl usr/bin/curl"; do
     set -- $pair
     copy_deps "$1" "$2"
 done
+mkdir -p "$R/etc/ssl/certs"
+cp -fL /etc/ssl/certs/ca-certificates.crt "$R/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
 
 printf "root:x:0:0:ChronoOS Root:/root:/bin/sh\nsshd:x:22:22:SSH:/var/empty:/sbin/nologin\n" > "$R/etc/passwd"
 printf "root:x:0:root\nsshd:x:22:\n" > "$R/etc/group"
@@ -358,15 +367,18 @@ cat $UC "$B/initrd_body.cpio.gz" > "$OUT/initramfs-chrono.img"
 (cd "$OUT_DIR" && sha256sum vmlinuz-chrono-rt initramfs-chrono.img rootfs.squashfs > manifest.sha256)
 
 # ------------------------------------------------------------------------------
-# Step 4: Pack Signed OTA Capsule (.ota)
+# Step 4: Pack Signed OTA Capsule (.ota) & Ed25519 Release Manifest (chrono_release.manifest)
 # ------------------------------------------------------------------------------
-echo "=== [3/5] Packing Ed25519-Signed OTA Capsule ==="
+echo "=== [3/5] Packing Ed25519-Signed OTA Capsule & Release Manifest ==="
 python3 scripts/pack_ota.py \
     --key "${KEY_DIR}/chrono_ota_signing.key" \
     --pub "${KEY_DIR}/chrono_ota_signing.pub" \
     --release-dir "$OUT_DIR" \
     --version "$VERSION_FULL" \
-    --out "${OUT_DIR}/chrono_os_v${VERSION}.ota"
+    --version-short "$VERSION" \
+    --out "${OUT_DIR}/chrono_os_v${VERSION}.ota" \
+    --manifest-out "${OUT_DIR}/chrono_release.manifest"
+cp -f "${OUT_DIR}/chrono_os_v${VERSION}.ota" "${OUT_DIR}/chrono_os.ota"
 
 # ------------------------------------------------------------------------------
 # Step 5: Build Hybrid UEFI + Legacy BIOS Bootable Live-ISO (grub-mkrescue / xorriso)
@@ -382,14 +394,18 @@ grub-mkstandalone -O x86_64-efi \
     -o "${PAY_ROOT}/chrono_factory_media/BOOTX64.EFI" \
     "boot/grub/grub.cfg=/dev/null" 2>/dev/null || true
 
-cp -f "${OUT_DIR}/vmlinuz-chrono-rt"    "${PAY_ROOT}/chrono_factory_media/"
-cp -f "${OUT_DIR}/initramfs-chrono.img" "${PAY_ROOT}/chrono_factory_media/"
-cp -f "${OUT_DIR}/rootfs.squashfs"      "${PAY_ROOT}/chrono_factory_media/"
-cp -f "${OUT_DIR}/manifest.sha256"      "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${OUT_DIR}/vmlinuz-chrono-rt"       "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${OUT_DIR}/initramfs-chrono.img"    "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${OUT_DIR}/rootfs.squashfs"         "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${OUT_DIR}/manifest.sha256"         "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${OUT_DIR}/chrono_release.manifest" "${PAY_ROOT}/chrono_factory_media/"
 
 (cd "$PAY_ROOT" && find chrono_factory_media -print0 | cpio --null -ov --format=newc 2>/dev/null > "${WORK_DIR}/iso_payload.cpio")
 cat "${OUT_DIR}/initramfs-chrono.img" "${WORK_DIR}/iso_payload.cpio" > "${ISO_ROOT}/boot/initramfs-installer.img"
-cp -f "${OUT_DIR}/vmlinuz-chrono-rt" "${ISO_ROOT}/boot/vmlinuz-chrono-rt"
+cp -f "${OUT_DIR}/vmlinuz-chrono-rt"       "${ISO_ROOT}/boot/vmlinuz-chrono-rt"
+cp -f "${OUT_DIR}/initramfs-chrono.img"    "${ISO_ROOT}/boot/initramfs-chrono.img"
+cp -f "${OUT_DIR}/rootfs.squashfs"         "${ISO_ROOT}/boot/rootfs.squashfs"
+cp -f "${OUT_DIR}/chrono_release.manifest" "${ISO_ROOT}/boot/chrono_release.manifest"
 
 cat << EOF > "${ISO_ROOT}/boot/grub/grub.cfg"
 set timeout=5

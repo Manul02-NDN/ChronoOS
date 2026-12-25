@@ -44,7 +44,46 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "chrono/chrono_version.h"
+#include "chrono/power_button_hal.h"
+
 static volatile sig_atomic_t g_shutdown_action = 0; /* 1 = poweroff, 2 = reboot */
+
+static void write_pwrbtn_state(int dev_cnt, const char *action, const char *detail) {
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "PWRBTN_DEVICES=%d\nLAST_ACTION=%s\nLAST_DETAIL=%s\nLAST_TS=%lld\n",
+             dev_cnt, action ? action : "NONE", detail ? detail : "READY", (long long)time(NULL));
+    int fd = open("/run/chrono_pwrbtn_state.tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        ssize_t wr = write(fd, buf, strlen(buf));
+        (void)wr;
+        close(fd);
+        rename("/run/chrono_pwrbtn_state.tmp", "/run/chrono_pwrbtn_state");
+    }
+}
+
+static void perform_factory_reset_etc_chrono(void) {
+    /* Reset /etc/chrono configuration to factory defaults (admin/admin, DHCP, 1:1 matrix)
+     * while strictly preserving /var/rec recordings and /etc/chrono/ssh keys! */
+    const char *files[] = {
+        "/etc/chrono/users.json",
+        "/etc/chrono/rbac.json",
+        "/etc/chrono/active_show.chrshow",
+        "/etc/chrono/net.conf",
+        "/etc/chrono/network.conf",
+        "/etc/chrono/wireguard.conf",
+        "/etc/chrono/wg0.conf",
+        "/etc/chrono/system_profile.json",
+        "/etc/chrono/update.conf",
+        "/etc/chrono/tandem_key.hex",
+        NULL
+    };
+    for (int i = 0; files[i]; i++) {
+        unlink(files[i]);
+    }
+    sync();
+}
 
 static void on_shutdown_signal(int sig) {
     if (sig == SIGUSR1) {
@@ -499,12 +538,12 @@ int main(int argc, char **argv) {
         }
     }
     sethostname(hname, strlen(hname));
-    log_msg("=== ChronoOS Sovereign Supervisor v1.3.0-installer Starting (Slot=%s, Trial=%d, Installer=%d, Host=%s) ===",
-            slot, is_trial, installer_mode, hname);
+    log_msg("=== ChronoOS Sovereign Supervisor v%s Starting (Slot=%s, Trial=%d, Installer=%d, Host=%s) ===",
+            CHRONO_VERSION_FULL, slot, is_trial, installer_mode, hname);
 
     /* Live-ISO Visual Installer Mode (Local DRM/FB GUI + Synchronized LAN Web :8080) */
     if (installer_mode) {
-        log_msg("[INSTALLER_MODE] Booting ChronoOS v1.3.0-installer Visual Live-ISO Installer...");
+        log_msg("[INSTALLER_MODE] Booting ChronoOS v%s Visual Live-ISO Installer...", CHRONO_VERSION_FULL);
         char *lo_up[]  = {"/sbin/ip", "link", "set", "lo", "up", NULL};
         char *lo_ip[]  = {"/sbin/ip", "addr", "add", "127.0.0.1/8", "dev", "lo", NULL};
         run_cmd_wait(lo_up);
@@ -639,8 +678,8 @@ int main(int argc, char **argv) {
             commit_ab_boot_ok(slot, rb_from, sizeof(rb_from));
             char status_buf[320];
             snprintf(status_buf, sizeof(status_buf),
-                     "STATE=HEALTHY\nVERSION=1.3.0-installer\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
-                     slot, rb_from, is_trial, ip_str, wd_timeout);
+                     "STATE=HEALTHY\nVERSION=%s\nACTIVE_SLOT=%s\nLAST_ROLLBACK_FROM=%s\nTRIAL=%d\nIPV4=%s\nWATCHDOG_SEC=%d\nTORAM=1\n",
+                     CHRONO_VERSION_FULL, slot, rb_from, is_trial, ip_str, wd_timeout);
             write_str_file("/run/chrono_status", status_buf);
             health_committed = 1;
             break;
@@ -658,11 +697,52 @@ int main(int argc, char **argv) {
         log_msg("[HEALTH_GATE_FAIL] Network/SSH/chrono_remoted did not pass within 20s! Withholding watchdog keepalive for hardware rollback!");
     }
 
-    /* 9. Steady-State PID 1 Supervisor (50ms fast self-healing < 250ms) & 5-Second Watchdog Keepalive Loop */
+    /* 9. Steady-State PID 1 Supervisor (50ms fast self-healing < 250ms), Power Button FSM & 5s Watchdog Loop */
+    ChronoPwrBtnHal pwrbtn;
+    chrono_pwrbtn_hal_init(&pwrbtn);
+    log_msg("[PWRBTN] PowerButtonFsm armed on CPU 0 (%d KEY_POWER evdev device(s)). Gestures: 2x=SafeOff | 3x=SmartUpdate | 4x+1s=FactoryReset",
+            pwrbtn.fd_count);
+    write_pwrbtn_state(pwrbtn.fd_count, "NONE", "ARMED");
+
     time_t last_wd_feed = 0;
     unsigned long daemon_respawns = 0;
     write_str_file("/run/chrono_respawns", "0\n");
     while (!g_shutdown_action) {
+        /* Poll physical/uinput power button gestures on Service Core 0 */
+        ChronoPwrBtnAction pact = chrono_pwrbtn_hal_poll(&pwrbtn);
+        if (pact == CHRONO_PWRBTN_ACTION_SAFE_SHUTDOWN) {
+            log_msg("[PWRBTN] 2x SHORT CLICK -> ACTION_SAFE_SHUTDOWN (15ms fade-out, CLNK BYE, RF64 close)");
+            unlink("/run/chrono_audiod_safe_quiesced");
+            if (audiod_pid > 0) kill(audiod_pid, SIGUSR1);
+            for (int w = 0; w < 25; w++) {
+                if (access("/run/chrono_audiod_safe_quiesced", R_OK) == 0) break;
+                usleep(10000);
+            }
+            if (access("/run/chrono_pwrbtn_dryrun", F_OK) == 0) {
+                log_msg("[PWRBTN] Dry-run sentinel active: DRY_RUN_RB_POWER_OFF_READY (skipping actual RB_POWER_OFF)");
+                write_pwrbtn_state(pwrbtn.fd_count, "SAFE_SHUTDOWN", "DRY_RUN_RB_POWER_OFF_READY");
+            } else {
+                write_pwrbtn_state(pwrbtn.fd_count, "SAFE_SHUTDOWN", "RB_POWER_OFF");
+                g_shutdown_action = 1;
+                break;
+            }
+        } else if (pact == CHRONO_PWRBTN_ACTION_SMART_UPDATE) {
+            log_msg("[PWRBTN] 3x SHORT CLICK -> ACTION_SMART_UPDATE (USB .ota/.iso -> GitHub Releases)");
+            write_pwrbtn_state(pwrbtn.fd_count, "SMART_UPDATE", "TRIGGERED_BY_PWRBTN");
+            write_str_file("/run/chrono_trigger_smart_update", "PWRBTN_3X\n");
+        } else if (pact == CHRONO_PWRBTN_ACTION_FACTORY_RESET) {
+            log_msg("[PWRBTN] 4x + 1.0s HOLD -> ACTION_FACTORY_RESET (resetting /etc/chrono, keeping /var/rec!)");
+            write_pwrbtn_state(pwrbtn.fd_count, "FACTORY_RESET", "EXECUTING_RESET_AND_REBOOT");
+            if (audiod_pid > 0) kill(audiod_pid, SIGUSR1);
+            usleep(100000);
+            if (audiod_pid > 0) kill(audiod_pid, SIGTERM);
+            if (remoted_pid > 0) kill(remoted_pid, SIGTERM);
+            usleep(250000);
+            perform_factory_reset_etc_chrono();
+            g_shutdown_action = 2; /* clean reboot */
+            break;
+        }
+
         int st = 0;
         pid_t dead;
         while ((dead = waitpid(-1, &st, WNOHANG)) > 0) {

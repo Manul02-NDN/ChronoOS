@@ -53,6 +53,11 @@ struct InstallerUiState {
     RecommendationPlan rec{};
     chrono::profile::SystemProfile cfg{};
     std::string target_disk;
+    bool        existing_chrono   = false;
+    std::string install_mode      = "clean"; /* "upgrade" (keep CFG+REC) or "clean" */
+    bool        pull_github       = false;
+    std::string github_base_url   = "https://github.com/Manul02-NDN/ChronoOS/releases/latest/download";
+    std::string github_latest_ver;
     std::string admin_user        = "admin";
     std::string admin_pass        = "admin";
     bool        use_default_admin = true;

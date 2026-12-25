@@ -65,9 +65,11 @@ jobs:
           test -s "${OUT}/chrono_os_v${VER}_installer.iso"
           test -s "${OUT}/chrono_os_installer.iso"
           test -s "${OUT}/chrono_os_v${VER}.ota"
+          test -s "${OUT}/chrono_os.ota"
+          test -s "${OUT}/chrono_release.manifest"
           xorriso -indev "${OUT}/chrono_os_v${VER}_installer.iso" -report_el_torito as_mkisofs
 
-      - name: Upload Linux ISO, Factory IMG & Signed OTA Artifacts
+      - name: Upload Linux ISO, Factory IMG, Manifest & Signed OTA Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: chrono-linux-release
@@ -76,6 +78,8 @@ jobs:
             build/release_v${{ steps.ver.outputs.version }}/chrono_os_installer.iso
             build/release_v${{ steps.ver.outputs.version }}/chrono_os_v${{ steps.ver.outputs.version }}_factory.img
             build/release_v${{ steps.ver.outputs.version }}/chrono_os_v${{ steps.ver.outputs.version }}.ota
+            build/release_v${{ steps.ver.outputs.version }}/chrono_os.ota
+            build/release_v${{ steps.ver.outputs.version }}/chrono_release.manifest
           if-no-files-found: error
 
   build-windows-tools:

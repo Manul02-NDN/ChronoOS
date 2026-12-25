@@ -7,9 +7,9 @@
 
 #define CHRONO_VERSION_MAJOR 1
 #define CHRONO_VERSION_MINOR 5
-#define CHRONO_VERSION_PATCH 0
+#define CHRONO_VERSION_PATCH 1
 
-#define CHRONO_VERSION_SHORT "1.5.0"
-#define CHRONO_VERSION_FULL  "1.5.0-unified"
+#define CHRONO_VERSION_SHORT "1.5.1"
+#define CHRONO_VERSION_FULL  "1.5.1-pwrbtn-ota"
 
 #endif /* CHRONO_VERSION_H */

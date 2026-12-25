@@ -72,6 +72,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "chrono/chrono_version.h"
+#include "chrono/release_manifest.hpp"
+
 #ifndef CHRONO_OS_VERSION_STR
 #define CHRONO_OS_VERSION_STR CHRONO_VERSION_FULL
 #endif
@@ -448,8 +451,14 @@ private:
     void refresh_wg_peer_dump();
     std::string build_telemetry_json(const ChronoTelemetryFrame &t, const AuthClaims *claims) const;
 
-    /* OTA Capsule Verifier & Inactive Slot Flasher */
+    /* OTA Capsule / Live-ISO / USB / GitHub Cloud Updater */
     int process_ota_capsule(const std::string &capsule_path, std::string &resp_json);
+    int process_manifest_dir(const std::string &boot_dir, bool no_reboot, std::string &resp_json);
+    int process_iso_image(const std::string &iso_path, bool no_reboot, std::string &resp_json);
+    int check_github_release(const std::string &base_url_override, std::string &resp_json);
+    int apply_github_update(const std::string &base_url_override, bool force_reinstall, bool no_reboot, std::string &resp_json);
+    int run_smart_update(const std::string &test_usb_dev, const std::string &base_url_override,
+                         bool force_reinstall, bool no_reboot, std::string &resp_json);
     int arm_standby_slot_for_boot(bool trigger_reboot, std::string &resp_json);
 
     /* Socket & epoll Handlers */
@@ -480,6 +489,15 @@ private:
     std::array<uint8_t, 32> ota_pubkey_{};
     std::string             wan_shared_key_;
     chrono::auth::UserStore users_;
+
+    /* Power Button & Smart Update (USB / Live-ISO / GitHub Releases) state */
+    std::string          github_release_base_url_ = "https://github.com/Manul02-NDN/ChronoOS/releases/latest/download";
+    std::atomic<int>     update_progress_pct_{0};
+    std::atomic<bool>    update_busy_{false};
+    std::string          gh_latest_ver_;
+    std::string          update_last_status_ = "IDLE";
+    std::string          update_last_source_ = "NONE";
+    std::string          update_last_json_   = "{}";
 
     /* Telemetry state */
     ChronoTelemetryFrame frame_{};
@@ -1410,6 +1428,36 @@ void ChronoRemoted::tick_60hz() {
         ::sync();
         ::kill(1, SIGUSR2);
     }
+
+    /* 8. Poll Power-Button 3x Smart Update IPC trigger (/run/chrono_trigger_smart_update) */
+    if ((tick_counter_ % 20ULL) == 0ULL && !update_busy_.load(std::memory_order_acquire) &&
+        ::access("/run/chrono_trigger_smart_update", F_OK) == 0) {
+        ::unlink("/run/chrono_trigger_smart_update");
+        std::string opt_usb, opt_url;
+        bool opt_force = false, opt_noreboot = false;
+        std::string opts_txt = read_text_file("/run/chrono_smart_update_opts");
+        if (!opts_txt.empty()) {
+            std::istringstream iss(opts_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                if (ln.rfind("test_usb_dev=", 0) == 0) opt_usb = ln.substr(13);
+                else if (ln.rfind("base_url=", 0) == 0) opt_url = ln.substr(9);
+                else if (ln == "force_reinstall=1") opt_force = true;
+                else if (ln == "no_reboot=1") opt_noreboot = true;
+            }
+        }
+        update_busy_.store(true, std::memory_order_release);
+        std::thread([this, opt_usb, opt_url, opt_force, opt_noreboot]() {
+            cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(11, &cs);
+            (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
+            std::string rj;
+            int code = run_smart_update(opt_usb, opt_url, opt_force, opt_noreboot, rj);
+            (void)code;
+            update_last_json_ = rj;
+            write_text_file("/run/chrono_smart_update_result.json", rj + "\n", 0644);
+            update_busy_.store(false, std::memory_order_release);
+        }).detach();
+    }
 }
 
 std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, const AuthClaims *claims) const {
@@ -1765,6 +1813,457 @@ int ChronoRemoted::arm_standby_slot_for_boot(bool trigger_reboot, std::string &r
        << (trigger_reboot ? "true" : "false") << "}";
     resp_json = ok.str();
     return 200;
+}
+
+/* ==================== Unified USB (.ota / .iso / Live-ISO) & GitHub Cloud Updater ==================== */
+static bool is_iso9660_file(const std::string &path) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char sig[5]{};
+    ssize_t n = ::pread(fd, sig, 5, 0x8001);
+    ::close(fd);
+    return (n == 5 && std::memcmp(sig, "CD001", 5) == 0);
+}
+
+static bool has_suffix_ci(const std::string &s, const char *suf) {
+    size_t sl = std::strlen(suf);
+    if (s.size() < sl) return false;
+    for (size_t i = 0; i < sl; ++i) {
+        char a = s[s.size() - sl + i];
+        char b = suf[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+int ChronoRemoted::process_manifest_dir(const std::string &boot_dir, bool no_reboot, std::string &resp_json) {
+    std::string mnf_path = boot_dir + "/chrono_release.manifest";
+    std::string raw_mnf = read_text_file(mnf_path.c_str());
+    if (raw_mnf.empty()) {
+        resp_json = "{\"error\":\"MANIFEST_NOT_FOUND\",\"path\":\"" + json_escape(mnf_path) + "\"}";
+        return 404;
+    }
+
+    chrono::manifest::ReleaseManifest mnf{};
+    std::string merr;
+    if (!chrono::manifest::parse_and_verify_manifest(raw_mnf, ota_pubkey_.data(), mnf, merr)) {
+        log_event(CHRONO_EVT_SECURITY, "MANIFEST_INVALID_SIGNATURE",
+                  "Rejected Live-ISO/USB manifest: " + merr);
+        resp_json = "{\"error\":\"" + json_escape(merr) + "\",\"signature\":\"FAILED\"}";
+        return 401;
+    }
+
+    /* Locate components in boot_dir (or sibling /live/ directory) and verify SHA-256 BEFORE touching NVMe */
+    std::vector<std::pair<chrono::manifest::CompEntry, std::string>> resolved;
+    for (const auto &c : mnf.components) {
+        std::string cand = boot_dir + "/" + c.name;
+        if (::access(cand.c_str(), R_OK) != 0) {
+            cand = boot_dir + "/../live/" + c.name;
+        }
+        std::array<uint8_t, 32> dig{};
+        if (!chrono::crypto::sha256_file(cand.c_str(), dig) ||
+            chrono::crypto::to_hex(dig.data(), dig.size()) != c.sha256) {
+            log_event(CHRONO_EVT_SECURITY, "ISO_COMP_HASH_MISMATCH",
+                      "SHA-256 mismatch on component " + c.name);
+            resp_json = "{\"error\":\"ISO_COMPONENT_HASH_MISMATCH\",\"component\":\"" + json_escape(c.name) + "\"}";
+            return 400;
+        }
+        resolved.push_back({c, cand});
+    }
+
+    update_progress_pct_.store(45, std::memory_order_release);
+
+    /* Mount INACTIVE standby NVMe slot */
+    char target_slot = (frame_.active_slot == 'A') ? 'B' : 'A';
+    std::string label_dev = std::string("/dev/disk/by-label/CHRONO_") + target_slot;
+    std::string raw_dev   = (target_slot == 'B') ? "/dev/nvme0n1p3" : "/dev/nvme0n1p2";
+    const char *mnt_dir   = "/run/chrono_ota_slot";
+    ::mkdir(mnt_dir, 0755);
+    ::umount(mnt_dir);
+
+    bool mounted = (::mount(label_dev.c_str(), mnt_dir, "ext4", MS_NOATIME, nullptr) == 0 ||
+                    ::mount(raw_dev.c_str(), mnt_dir, "ext4", MS_NOATIME, nullptr) == 0 ||
+                    run_proc({"/bin/mount", "-t", "ext4", "-L", std::string("CHRONO_") + target_slot, mnt_dir}) == 0);
+    if (!mounted) {
+        resp_json = "{\"error\":\"OTA_SLOT_MOUNT_FAILED\"}";
+        return 500;
+    }
+
+    std::vector<uint8_t> chunk(262144);
+    std::ostringstream manifest_sha;
+    for (size_t idx = 0; idx < resolved.size(); ++idx) {
+        const auto &c   = resolved[idx].first;
+        const auto &src = resolved[idx].second;
+        int sfd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
+        std::string dst = std::string(mnt_dir) + "/" + c.name;
+        int dfd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (sfd < 0 || dfd < 0) {
+            if (sfd >= 0) ::close(sfd);
+            if (dfd >= 0) ::close(dfd);
+            ::umount(mnt_dir);
+            resp_json = "{\"error\":\"ISO_FLASH_OPEN_FAILED\"}";
+            return 500;
+        }
+        for (;;) {
+            ssize_t got = ::read(sfd, chunk.data(), chunk.size());
+            if (got < 0) { ::close(sfd); ::close(dfd); ::umount(mnt_dir); resp_json = "{\"error\":\"ISO_READ_ERROR\"}"; return 500; }
+            if (got == 0) break;
+            if (::write(dfd, chunk.data(), static_cast<size_t>(got)) != got) {
+                ::close(sfd); ::close(dfd); ::umount(mnt_dir);
+                resp_json = "{\"error\":\"ISO_WRITE_ERROR\"}";
+                return 500;
+            }
+        }
+        ::fsync(dfd);
+        ::close(sfd);
+        ::close(dfd);
+        manifest_sha << c.sha256 << "  " << c.name << "\n";
+        update_progress_pct_.store(55 + static_cast<int>((idx + 1) * 10), std::memory_order_release);
+    }
+
+    write_text_file((std::string(mnt_dir) + "/manifest.sha256").c_str(), manifest_sha.str(), 0644);
+    write_text_file((std::string(mnt_dir) + "/slot.info").c_str(),
+                    std::string("SLOT=") + target_slot + "\nVERSION=" + mnf.version_full + "\n", 0644);
+    ::sync();
+    ::umount(mnt_dir);
+
+    /* Remount read-only and verify on-disk SHA-256 readback */
+    if (::mount(label_dev.c_str(), mnt_dir, "ext4", MS_RDONLY | MS_NOATIME, nullptr) != 0 &&
+        ::mount(raw_dev.c_str(), mnt_dir, "ext4", MS_RDONLY | MS_NOATIME, nullptr) != 0) {
+        resp_json = "{\"error\":\"OTA_REMOUNT_VERIFY_FAILED\"}";
+        return 500;
+    }
+    for (const auto &pr : resolved) {
+        std::string dst = std::string(mnt_dir) + "/" + pr.first.name;
+        std::array<uint8_t, 32> disk_dig{};
+        if (!chrono::crypto::sha256_file(dst.c_str(), disk_dig) ||
+            chrono::crypto::to_hex(disk_dig.data(), disk_dig.size()) != pr.first.sha256) {
+            ::umount(mnt_dir);
+            resp_json = "{\"error\":\"OTA_DISK_READBACK_MISMATCH\"}";
+            return 500;
+        }
+    }
+    ::sync();
+    ::umount(mnt_dir);
+    update_progress_pct_.store(95, std::memory_order_release);
+
+    bool staged_only = (frame_.on_air_locked != 0) || no_reboot;
+    std::string arm_resp;
+    int arm_rc = arm_standby_slot_for_boot(!staged_only, arm_resp);
+    if (arm_rc != 200) {
+        resp_json = arm_resp;
+        return arm_rc;
+    }
+
+    update_progress_pct_.store(100, std::memory_order_release);
+    update_last_status_ = staged_only ? "UPDATE_STAGED_FOR_REBOOT" : "UPDATE_REBOOTING";
+    log_event(CHRONO_EVT_INFO, update_last_status_.c_str(),
+              "Verified Live-ISO/Manifest v" + mnf.version_full + " flashed to Slot " + std::string(1, target_slot));
+
+    std::ostringstream ok;
+    ok << "{\"ok\":true,\"status\":\"" << update_last_status_
+       << "\",\"version\":\"" << json_escape(mnf.version)
+       << "\",\"version_full\":\"" << json_escape(mnf.version_full)
+       << "\",\"flashed_slot\":\"" << target_slot
+       << "\",\"active_slot\":\"" << frame_.active_slot
+       << "\",\"signature\":\"ED25519_VERIFIED\",\"readback_sha256\":\"VERIFIED\""
+       << ",\"on_air_locked\":" << (frame_.on_air_locked ? "true" : "false")
+       << ",\"rebooting\":" << (!staged_only ? "true" : "false") << "}";
+    resp_json = ok.str();
+    return 200;
+}
+
+int ChronoRemoted::process_iso_image(const std::string &iso_path, bool no_reboot, std::string &resp_json) {
+    const char *iso_mnt = "/run/chrono_iso_ro";
+    ::mkdir(iso_mnt, 0755);
+    ::umount(iso_mnt);
+    if (run_proc({"/bin/mount", "-t", "iso9660", "-o", "loop,ro,nodev,noexec", iso_path, iso_mnt}) != 0) {
+        resp_json = "{\"error\":\"ISO_LOOP_MOUNT_FAILED\"}";
+        return 400;
+    }
+    int rc = process_manifest_dir(std::string(iso_mnt) + "/boot", no_reboot, resp_json);
+    ::umount(iso_mnt);
+    return rc;
+}
+
+int ChronoRemoted::check_github_release(const std::string &base_url_override, std::string &resp_json) {
+    std::string base = base_url_override.empty() ? github_release_base_url_ : base_url_override;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    std::string url = base + "/chrono_release.manifest";
+    const char *tmp_mnf = "/run/chrono_gh_manifest.json";
+    ::unlink(tmp_mnf);
+
+    std::vector<std::string> cmd;
+    if (::access("/usr/bin/taskset", X_OK) == 0) {
+        cmd.push_back("/usr/bin/taskset"); cmd.push_back("-c"); cmd.push_back("11");
+    }
+    if (::access("/usr/bin/curl", X_OK) == 0) {
+        cmd.push_back("/usr/bin/curl");
+        if (::access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
+            cmd.push_back("--cacert"); cmd.push_back("/etc/ssl/certs/ca-certificates.crt");
+        }
+        cmd.push_back("--connect-timeout"); cmd.push_back("5");
+        cmd.push_back("--max-time"); cmd.push_back("15");
+        cmd.push_back("-fsSL");
+        cmd.push_back("-o"); cmd.push_back(tmp_mnf);
+        cmd.push_back(url);
+    } else {
+        cmd.push_back("/bin/wget");
+        cmd.push_back("-q"); cmd.push_back("-T"); cmd.push_back("8");
+        cmd.push_back("-O"); cmd.push_back(tmp_mnf);
+        cmd.push_back(url);
+    }
+
+    int rc = run_proc(cmd);
+    std::string raw = (rc == 0) ? read_text_file(tmp_mnf) : std::string();
+    if (rc != 0 || raw.empty()) {
+        ::unlink(tmp_mnf);
+        update_last_status_ = "GITHUB_UNREACHABLE";
+        resp_json = "{\"ok\":false,\"status\":\"GITHUB_UNREACHABLE\",\"url\":\"" + json_escape(url) + "\"}";
+        return 502;
+    }
+    ::unlink(tmp_mnf);
+
+    chrono::manifest::ReleaseManifest mnf{};
+    std::string merr;
+    if (!chrono::manifest::parse_and_verify_manifest(raw, ota_pubkey_.data(), mnf, merr)) {
+        update_last_status_ = merr;
+        log_event(CHRONO_EVT_SECURITY, "GITHUB_MANIFEST_BAD_SIG", "Rejected GitHub manifest: " + merr);
+        resp_json = "{\"ok\":false,\"status\":\"" + json_escape(merr) + "\",\"ed25519_verified\":false}";
+        return 401;
+    }
+
+    gh_latest_ver_ = mnf.version;
+    int cmp = chrono::manifest::semver_compare(mnf.version, CHRONO_VERSION_SHORT);
+    bool avail = (cmp > 0);
+    update_last_status_ = avail ? "GITHUB_UPDATE_AVAILABLE" : "GITHUB_ALREADY_UP_TO_DATE";
+    log_event(CHRONO_EVT_INFO, update_last_status_.c_str(),
+              "GitHub Release manifest Ed25519-verified: latest=" + mnf.version + " current=" + CHRONO_VERSION_SHORT);
+
+    std::ostringstream ok;
+    ok << "{\"ok\":true,\"status\":\"" << update_last_status_
+       << "\",\"current_version\":\"" << CHRONO_VERSION_SHORT
+       << "\",\"latest_version\":\"" << json_escape(mnf.version)
+       << "\",\"latest_version_full\":\"" << json_escape(mnf.version_full)
+       << "\",\"ota_size\":" << mnf.ota_size
+       << ",\"ota_sha256\":\"" << json_escape(mnf.ota_sha256)
+       << "\",\"update_available\":" << (avail ? "true" : "false")
+       << ",\"ed25519_verified\":true}";
+    resp_json = ok.str();
+    return 200;
+}
+
+int ChronoRemoted::apply_github_update(const std::string &base_url_override,
+                                       bool force_reinstall,
+                                       bool no_reboot,
+                                       std::string &resp_json) {
+    update_progress_pct_.store(5, std::memory_order_release);
+    update_last_source_ = "GITHUB_RELEASES";
+    std::string base = base_url_override.empty() ? github_release_base_url_ : base_url_override;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+
+    std::string chk_resp;
+    int crc = check_github_release(base, chk_resp);
+    if (crc != 200) {
+        resp_json = chk_resp;
+        return crc;
+    }
+
+    /* Re-parse latest_version & ota_sha256 from verified check response */
+    std::string lat_ver, ota_sha;
+    json_get_string(chk_resp, "latest_version", lat_ver);
+    json_get_string(chk_resp, "ota_sha256", ota_sha);
+    if (!force_reinstall && chrono::manifest::semver_compare(lat_ver, CHRONO_VERSION_SHORT) <= 0) {
+        update_progress_pct_.store(100, std::memory_order_release);
+        resp_json = chk_resp;
+        return 200;
+    }
+
+    update_progress_pct_.store(20, std::memory_order_release);
+    const char *tmp_ota = "/run/chrono_github_update.ota";
+    ::unlink(tmp_ota);
+    std::string ota_url = base + "/chrono_os.ota";
+
+    std::vector<std::string> cmd;
+    if (::access("/usr/bin/taskset", X_OK) == 0) {
+        cmd.push_back("/usr/bin/taskset"); cmd.push_back("-c"); cmd.push_back("11");
+    }
+    if (::access("/usr/bin/curl", X_OK) == 0) {
+        cmd.push_back("/usr/bin/curl");
+        if (::access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
+            cmd.push_back("--cacert"); cmd.push_back("/etc/ssl/certs/ca-certificates.crt");
+        }
+        cmd.push_back("--connect-timeout"); cmd.push_back("5");
+        cmd.push_back("--max-time"); cmd.push_back("180");
+        cmd.push_back("--limit-rate"); cmd.push_back("12M");
+        cmd.push_back("-fsSL");
+        cmd.push_back("-o"); cmd.push_back(tmp_ota);
+        cmd.push_back(ota_url);
+    } else {
+        cmd.push_back("/bin/wget");
+        cmd.push_back("-q"); cmd.push_back("-T"); cmd.push_back("30");
+        cmd.push_back("-O"); cmd.push_back(tmp_ota);
+        cmd.push_back(ota_url);
+    }
+
+    if (run_proc(cmd) != 0) {
+        ::unlink(tmp_ota);
+        update_last_status_ = "GITHUB_DOWNLOAD_FAILED";
+        resp_json = "{\"ok\":false,\"status\":\"GITHUB_DOWNLOAD_FAILED\",\"url\":\"" + json_escape(ota_url) + "\"}";
+        return 502;
+    }
+
+    update_progress_pct_.store(60, std::memory_order_release);
+    if (!ota_sha.empty()) {
+        std::array<uint8_t, 32> dl_dig{};
+        if (!chrono::crypto::sha256_file(tmp_ota, dl_dig) ||
+            chrono::crypto::to_hex(dl_dig.data(), dl_dig.size()) != ota_sha) {
+            ::unlink(tmp_ota);
+            update_last_status_ = "GITHUB_OTA_SHA256_MISMATCH";
+            resp_json = "{\"ok\":false,\"status\":\"GITHUB_OTA_SHA256_MISMATCH\"}";
+            return 400;
+        }
+    }
+
+    std::string flash_resp;
+    int frc = process_ota_capsule(tmp_ota, flash_resp);
+    ::unlink(tmp_ota);
+    if (frc != 200) {
+        update_last_status_ = "GITHUB_OTA_FLASH_FAILED";
+        resp_json = flash_resp;
+        return frc;
+    }
+
+    bool staged_only = (frame_.on_air_locked != 0) || no_reboot;
+    std::string arm_resp;
+    int arc = arm_standby_slot_for_boot(!staged_only, arm_resp);
+    if (arc != 200) {
+        resp_json = arm_resp;
+        return arc;
+    }
+
+    update_progress_pct_.store(100, std::memory_order_release);
+    update_last_status_ = staged_only ? "UPDATE_STAGED_FOR_REBOOT" : "UPDATE_REBOOTING";
+    std::ostringstream ok;
+    ok << "{\"ok\":true,\"source\":\"GITHUB_RELEASES\",\"status\":\"" << update_last_status_
+       << "\",\"version\":\"" << json_escape(lat_ver)
+       << "\",\"signature\":\"ED25519_VERIFIED\",\"readback_sha256\":\"VERIFIED\""
+       << ",\"on_air_locked\":" << (frame_.on_air_locked ? "true" : "false")
+       << ",\"rebooting\":" << (!staged_only ? "true" : "false") << "}";
+    resp_json = ok.str();
+    return 200;
+}
+
+int ChronoRemoted::run_smart_update(const std::string &test_usb_dev,
+                                    const std::string &base_url_override,
+                                    bool force_reinstall,
+                                    bool no_reboot,
+                                    std::string &resp_json) {
+    update_progress_pct_.store(2, std::memory_order_release);
+    std::vector<std::string> candidates;
+    if (!test_usb_dev.empty()) {
+        candidates.push_back(test_usb_dev);
+    } else {
+        /* Scan removable USB block devices in /sys/block, skipping nvme* and system disks */
+        DIR *bd = ::opendir("/sys/block");
+        if (bd) {
+            struct dirent *de;
+            while ((de = ::readdir(bd)) != nullptr) {
+                std::string name(de->d_name);
+                if (name[0] == '.' || name.rfind("nvme", 0) == 0 || name.rfind("loop", 0) == 0 || name.rfind("ram", 0) == 0)
+                    continue;
+                std::string rem_txt = read_text_file(("/sys/block/" + name + "/removable").c_str());
+                if (rem_txt.empty() || rem_txt[0] != '1') {
+                    continue;
+                }
+                /* Add partitions first (e.g. sda1, sda2), then whole device (e.g. sda for Rufus/dd ISO) */
+                for (int p = 1; p <= 4; ++p) {
+                    std::string pdev = "/dev/" + name + std::to_string(p);
+                    if (::access(pdev.c_str(), R_OK) == 0) candidates.push_back(pdev);
+                }
+                candidates.push_back("/dev/" + name);
+            }
+            ::closedir(bd);
+        }
+    }
+
+    const char *usb_mnt = "/run/chrono_usb_ro";
+    ::mkdir(usb_mnt, 0755);
+
+    for (const auto &dev : candidates) {
+        ::umount(usb_mnt);
+        if (run_proc({"/bin/mount", "-o", "ro,nodev,noexec", dev, usb_mnt}) != 0) {
+            continue;
+        }
+        update_progress_pct_.store(15, std::memory_order_release);
+
+        /* Format A: Signed *.ota capsule in /, /ChronoOS, /updates, /ota */
+        const char *ota_dirs[] = {"", "/ChronoOS", "/updates", "/ota", nullptr};
+        for (int i = 0; ota_dirs[i]; ++i) {
+            std::string dir = std::string(usb_mnt) + ota_dirs[i];
+            DIR *d = ::opendir(dir.c_str());
+            if (!d) continue;
+            struct dirent *fe;
+            while ((fe = ::readdir(d)) != nullptr) {
+                std::string fn(fe->d_name);
+                if (fn[0] == '.' || !has_suffix_ci(fn, ".ota")) continue;
+                std::string fpath = dir + "/" + fn;
+                ::closedir(d);
+                update_last_source_ = "USB_OTA";
+                std::string ota_resp;
+                int orc = process_ota_capsule(fpath, ota_resp);
+                ::umount(usb_mnt);
+                if (orc != 200) { resp_json = ota_resp; return orc; }
+                bool staged_only = (frame_.on_air_locked != 0) || no_reboot;
+                std::string arm_resp;
+                int arc = arm_standby_slot_for_boot(!staged_only, arm_resp);
+                if (arc != 200) { resp_json = arm_resp; return arc; }
+                update_progress_pct_.store(100, std::memory_order_release);
+                update_last_status_ = staged_only ? "UPDATE_STAGED_FOR_REBOOT" : "UPDATE_REBOOTING";
+                resp_json = "{\"ok\":true,\"source\":\"USB_OTA\",\"file\":\"" + json_escape(fn) +
+                            "\",\"status\":\"" + update_last_status_ +
+                            "\",\"signature\":\"ED25519_VERIFIED\",\"readback_sha256\":\"VERIFIED\"}";
+                return 200;
+            }
+            ::closedir(d);
+        }
+
+        /* Format B: Flashed Live-ISO USB stick (/boot/chrono_release.manifest directly) */
+        if (::access((std::string(usb_mnt) + "/boot/chrono_release.manifest").c_str(), R_OK) == 0) {
+            update_last_source_ = "USB_LIVE_ISO_STICK";
+            int mrc = process_manifest_dir(std::string(usb_mnt) + "/boot", no_reboot, resp_json);
+            ::umount(usb_mnt);
+            return mrc;
+        }
+
+        /* Format C: Ventoy / copied chrono_os*.iso file on exFAT/NTFS/FAT32 USB */
+        const char *iso_dirs[] = {"", "/ChronoOS", "/ISO", "/isos", nullptr};
+        for (int i = 0; iso_dirs[i]; ++i) {
+            std::string dir = std::string(usb_mnt) + iso_dirs[i];
+            DIR *d = ::opendir(dir.c_str());
+            if (!d) continue;
+            struct dirent *fe;
+            while ((fe = ::readdir(d)) != nullptr) {
+                std::string fn(fe->d_name);
+                if (fn[0] == '.' || !has_suffix_ci(fn, ".iso")) continue;
+                if (fn.find("chrono") == std::string::npos && fn.find("CHRONO") == std::string::npos) continue;
+                std::string fpath = dir + "/" + fn;
+                ::closedir(d);
+                update_last_source_ = "USB_VENTOY_ISO";
+                int irc = process_iso_image(fpath, no_reboot, resp_json);
+                ::umount(usb_mnt);
+                return irc;
+            }
+            ::closedir(d);
+        }
+
+        ::umount(usb_mnt);
+    }
+
+    /* No USB update found -> Cascade to GitHub Releases over HTTPS! */
+    return apply_github_update(base_url_override, force_reinstall, no_reboot, resp_json);
 }
 
 /* ========================= Socket & HTTP/WS Engine ========================= */
@@ -2313,14 +2812,19 @@ void ChronoRemoted::finish_streaming_body(ClientConn &c) {
 
     if (c.mode == ConnMode::HTTP_STREAM_OTA) {
         std::string resp;
-        int code = process_ota_capsule(c.stream_tmp_path, resp);
+        int code = 500;
+        if (is_iso9660_file(c.stream_tmp_path)) {
+            code = process_iso_image(c.stream_tmp_path, !c.activate_ota, resp);
+        } else {
+            code = process_ota_capsule(c.stream_tmp_path, resp);
+            if (code == 200 && c.activate_ota && !frame_.on_air_locked) {
+                std::string act_resp;
+                code = arm_standby_slot_for_boot(true, act_resp);
+                resp = act_resp;
+            }
+        }
         ::unlink(c.stream_tmp_path.c_str());
         c.stream_tmp_path.clear();
-        if (code == 200 && c.activate_ota) {
-            std::string act_resp;
-            code = arm_standby_slot_for_boot(true, act_resp);
-            resp = act_resp;
-        }
         const char *st = (code == 200) ? "OK" : (code == 401 ? "Unauthorized" : (code == 400 ? "Bad Request" : "Internal Server Error"));
         queue_http_response(c, code, st, "application/json", resp);
     }
@@ -4553,6 +5057,69 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << ",\"delay_ms\":" << delay_ms << ",\"duration_sec\":" << dur_sec << "}";
         queue_http_response(c, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error",
                             "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    /* System Update & Power Button Status / GitHub Cloud Update / Smart USB+ISO+GitHub Cascade */
+    if (c.method == "GET" && c.path == "/api/v1/system/update/status") {
+        std::string pwr_txt = read_text_file("/run/chrono_pwrbtn_state");
+        std::string pwr_act = "NONE", pwr_det = "ARMED";
+        int pwr_devs = 0;
+        if (!pwr_txt.empty()) {
+            std::istringstream iss(pwr_txt);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                if (ln.rfind("PWRBTN_DEVICES=", 0) == 0) pwr_devs = std::atoi(ln.c_str() + 15);
+                else if (ln.rfind("LAST_ACTION=", 0) == 0) pwr_act = ln.substr(12);
+                else if (ln.rfind("LAST_DETAIL=", 0) == 0) pwr_det = ln.substr(12);
+            }
+        }
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"current_version\":\"" << CHRONO_VERSION_SHORT
+           << "\",\"current_version_full\":\"" << CHRONO_OS_VERSION_STR
+           << "\",\"latest_github_version\":\"" << json_escape(gh_latest_ver_)
+           << "\",\"update_busy\":" << (update_busy_.load() ? "true" : "false")
+           << ",\"progress_pct\":" << update_progress_pct_.load()
+           << ",\"last_source\":\"" << json_escape(update_last_source_)
+           << "\",\"last_status\":\"" << json_escape(update_last_status_)
+           << "\",\"pwrbtn_devices\":" << pwr_devs
+           << ",\"pwrbtn_last_action\":\"" << json_escape(pwr_act)
+           << "\",\"pwrbtn_last_detail\":\"" << json_escape(pwr_det) << "\"}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/system/update/check-github") {
+        std::string base_url;
+        json_get_string(body, "base_url", base_url);
+        std::string resp;
+        int code = check_github_release(base_url, resp);
+        queue_http_response(c, code, code == 200 ? "OK" : "Bad Gateway", "application/json", resp, keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/system/update/github") {
+        std::string base_url;
+        int64_t force_v = 0, no_rb = 0;
+        json_get_string(body, "base_url", base_url);
+        json_get_int(body, "force_reinstall", force_v);
+        json_get_int(body, "no_reboot", no_rb);
+        std::string resp;
+        int code = apply_github_update(base_url, force_v != 0, no_rb != 0, resp);
+        queue_http_response(c, code, code == 200 ? "OK" : "Error", "application/json", resp, keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/system/update/smart") {
+        std::string usb_dev, base_url;
+        int64_t force_v = 0, no_rb = 0;
+        json_get_string(body, "test_usb_dev", usb_dev);
+        json_get_string(body, "base_url", base_url);
+        json_get_int(body, "force_reinstall", force_v);
+        json_get_int(body, "no_reboot", no_rb);
+        std::string resp;
+        int code = run_smart_update(usb_dev, base_url, force_v != 0, no_rb != 0, resp);
+        queue_http_response(c, code, code == 200 ? "OK" : "Error", "application/json", resp, keep_alive);
         return;
     }
 
