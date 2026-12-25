@@ -43,6 +43,7 @@ inline int frame_size_to_code(uint16_t frame_size) {
         case 48u:  return 1;
         case 96u:  return 2;
         case 192u: return 3;
+        case 24u:  return 4; /* v1.9.0: sub-ms 0.5 ms @ 48 kHz IEM frame (signaled via bit 6 of frame_q) */
         default:   return -1;
     }
 }
@@ -1289,10 +1290,12 @@ ulac_status_t ulac_encode_superframe(
         (is_lossless ? 0x20u : 0x00u) |
         ((cfg->noise_shaping & 0x03u) << 6)
     );
+    const int fcode = frame_size_to_code(frame_sz);
     const uint8_t frame_q = static_cast<uint8_t>(
-        (static_cast<uint8_t>(frame_size_to_code(frame_sz)) & 0x03u) |
+        (static_cast<uint8_t>((fcode >= 0 && fcode <= 3) ? fcode : 0) & 0x03u) |
         ((cfg->qmode & 0x03u) << 2) |
-        ((cfg->profile & 0x03u) << 4)
+        ((cfg->profile & 0x03u) << 4) |
+        ((fcode == 4) ? 0x40u : 0x00u)
     );
 
     out_buf[0] = kMagic0;
@@ -1404,7 +1407,7 @@ ulac_status_t ulac_decode_superframe(
     const bool     is_lossless = ((ver_flags & 0x20u) != 0u);
     const uint8_t  ns_mode     = static_cast<uint8_t>((ver_flags >> 6) & 0x03u);
     const uint8_t  frame_q     = in_buf[3];
-    const uint16_t frame_sz    = code_to_frame_size(frame_q & 0x03u);
+    const uint16_t frame_sz    = ((frame_q & 0x40u) != 0u) ? 24u : code_to_frame_size(frame_q & 0x03u);
     const uint8_t  qmode       = static_cast<uint8_t>((frame_q >> 2) & 0x03u);
     const uint8_t  profile     = static_cast<uint8_t>((frame_q >> 4) & 0x03u);
     const uint16_t num_ch      = static_cast<uint16_t>(in_buf[4]) + 1u;

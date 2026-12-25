@@ -1881,7 +1881,7 @@ private:
                     amask |= static_cast<uint16_t>(1U << bus);
 
                     const uint32_t step = (sub.frame_samples == 24U) ? 24U : 48U;
-                    const uint32_t ulac_fs = (step == 24U) ? 32U : 48U;
+                    const uint32_t ulac_fs = step; /* libulac256 v1.9.0-unified native 24-sample (0.50 ms) & 48-sample (1.00 ms) frames */
                     for (uint32_t off = 0; off < kBlockSamples; off += step) {
                         int32_t iem_pcm[2 * 48]{};
                         std::memcpy(&iem_pcm[0],       &b.aux_l[bus][off], sizeof(int32_t) * step);

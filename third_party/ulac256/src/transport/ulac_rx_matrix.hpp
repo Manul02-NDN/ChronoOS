@@ -48,7 +48,8 @@ public:
         bool     enable_plc,
         uint32_t num_slots = kNumSlots,
         uint32_t fec_known = 512u,
-        size_t   fec_sym_stride = kFecStdSymStride /* v1.7.2: fec_sym_stride_for(mtu_payload) for jumbo frames */
+        size_t   fec_sym_stride = kFecStdSymStride, /* v1.7.2: fec_sym_stride_for(mtu_payload) for jumbo frames */
+        uint32_t sample_rate_hz = 48000u            /* v1.9.0: exact 1.0 s stale-tile window at 48 / 96 kHz */
     );
 
     /* Bytes of PCM held by the slots (RAM audit) */
@@ -118,6 +119,7 @@ private:
     uint16_t        num_channels_;
     uint16_t        frame_size_;
     uint8_t         bit_depth_;
+    uint32_t        sample_rate_hz_ = 48000u;
     bool            enable_fec_;
     bool            enable_ghost_;
     bool            enable_plc_;

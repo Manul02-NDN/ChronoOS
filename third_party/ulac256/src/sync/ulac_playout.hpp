@@ -49,7 +49,8 @@ public:
         uint32_t           min_delay_samples,
         uint32_t           max_delay_samples,
         bool               clock_sync_disabled = false,
-        uint32_t           ring_capacity = kDefaultRingCapacity /* power of two; LOCKED Ethernet: 2048 */
+        uint32_t           ring_capacity = kDefaultRingCapacity, /* power of two; LOCKED Ethernet: 2048 */
+        uint32_t           sample_rate_hz = 48000u               /* v1.9.0: exact ms windows at 48 / 96 kHz */
     );
 
     /* Bytes held by the sample ring (RAM audit) */
@@ -115,6 +116,7 @@ public:
     const PlayoutStats &stats() const { return stats_; }
     uint32_t            fill_samples() const { return fill_; }
     uint32_t            target_delay_samples() const { return target_delay_; }
+    uint32_t            sample_rate_hz() const { return sample_rate_hz_; }
     uint64_t            asrc_step_q32() const { return asrc_.step_q32(); }
     int32_t             pll_integrator_ppm() const { return pll_.integrator_ppm(); }
     int64_t             pll_integrator_q32() const { return pll_.integrator_q32(); }
@@ -131,6 +133,7 @@ private:
     uint16_t           num_channels_;
     uint16_t           frame_size_;
     uint8_t            bit_depth_;
+    uint32_t           sample_rate_hz_ = 48000u;
     ulac_buffer_mode_t mode_;
     uint32_t           target_delay_;
     uint32_t           min_delay_;

@@ -55,7 +55,7 @@ struct ChronoHeader {
     uint8_t  tile_id;
     uint8_t  tile_ch_offset;
     uint8_t  tile_ch_count;
-    uint16_t frame_samples; /* 32, 48, 96, or 192 */
+    uint16_t frame_samples; /* 24, 32, 48, 96, or 192 */
     uint16_t payload_len;
     uint32_t stream_id;
     uint32_t pkt_seq;

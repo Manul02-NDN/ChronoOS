@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+#define ULAC_VERSION_MAJOR     1u
+#define ULAC_VERSION_MINOR     9u
+#define ULAC_VERSION_PATCH     0u
+#define ULAC_VERSION_STRING    "1.9.0-unified"
+
 #define ULAC_MAX_CHANNELS      256u
 #define ULAC_ACTIVE_MASK_BYTES 32u
 #define ULAC_LPC_ORDER         6u
@@ -53,7 +58,7 @@ typedef enum ulac_quality_mode {
 
 typedef struct ulac_config {
     uint16_t num_channels;       /* 1 .. 256 */
-    uint16_t frame_size;         /* 32, 48, 96, or 192 samples per channel */
+    uint16_t frame_size;         /* 24, 32, 48, 96, or 192 samples per channel (24 = 0.5 ms sub-ms IEM) */
     uint8_t  bit_depth;          /* 16 or 24 */
     uint8_t  tile_size;          /* 1 .. 16 (typical 8 or 16) */
     uint8_t  shift_s;            /* 0 .. 22 (used when qmode == ULAC_QMODE_FIXED_SHIFT) */

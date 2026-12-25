@@ -72,15 +72,8 @@ struct HotplugDeviceRuntime {
     void preallocate() {
         raw_in_planar.assign(kMaxSimCh * (kBlockFrames + 8U), 0);
         asrc_out_planar.assign(kMaxSimCh * kBlockFrames, 0);
-        asrc.configure(static_cast<uint16_t>(kMaxSimCh), 24U, false);
-        /* Warm-up process_planar() with NON-ZERO signal so PolyphaseAsrc pre-allocates live_ch_ & all scratch (0 RT alloc!) */
-        std::fill(raw_in_planar.begin(), raw_in_planar.end(), 1000);
-        uint32_t dummy = 0;
-        asrc.set_step_q32(ulac::sync::ppm_to_step_q32(100));
-        (void)asrc.process_planar(raw_in_planar.data(), kBlockFrames + 4U, kBlockFrames + 8U,
-                                  asrc_out_planar.data(), kBlockFrames, kBlockFrames, &dummy);
-        std::fill(raw_in_planar.begin(), raw_in_planar.end(), 0);
-        std::fill(asrc_out_planar.begin(), asrc_out_planar.end(), 0);
+        /* libulac256 v1.9.0-unified pre-allocates & 64B-aligns all 8 internal ASRC buffers in configure() (0 RT alloc!) */
+        asrc.configure(static_cast<uint16_t>(kMaxSimCh), 24U, false, kBlockFrames + 8U, 1U);
         asrc.reset();
     }
 };

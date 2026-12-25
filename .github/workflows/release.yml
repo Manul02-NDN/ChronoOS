@@ -95,7 +95,7 @@ jobs:
           $ver = "${{ needs.build-linux-iso.outputs.version }}"
           $dir = "build\win_pkg"
           New-Item -ItemType Directory -Force $dir | Out-Null
-          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude src\tandem_client\chrono_lan_midi_bridge.cpp /Fe:"$dir\chrono_lan_midi_bridge.exe" ws2_32.lib winmm.lib
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude /Ithird_party\ulac256\include src\tandem_client\chrono_lan_midi_bridge.cpp /Fe:"$dir\chrono_lan_midi_bridge.exe" ws2_32.lib winmm.lib
           if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
           Copy-Item "scripts\find_live_installer.py" "$dir\"
           Copy-Item "LICENSE" "$dir\"

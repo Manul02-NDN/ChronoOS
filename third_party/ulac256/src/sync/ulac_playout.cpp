@@ -47,12 +47,14 @@ void PlayoutBuffer::configure(
     uint32_t           min_delay_samples,
     uint32_t           max_delay_samples,
     bool               clock_sync_disabled,
-    uint32_t           ring_capacity
+    uint32_t           ring_capacity,
+    uint32_t           sample_rate_hz
 ) {
-    num_channels_ = num_channels;
-    frame_size_   = frame_size;
-    bit_depth_    = bit_depth;
-    mode_         = mode;
+    num_channels_   = num_channels;
+    frame_size_     = frame_size;
+    bit_depth_      = bit_depth;
+    sample_rate_hz_ = (sample_rate_hz > 0u) ? sample_rate_hz : 48000u;
+    mode_           = mode;
     /*
      * ADAPTIVE keeps 2 frames + ASRC taps of guard. LOCKED honours an explicit 2-frame target
      * (2.0 ms @ N=48): a pull needs frame_size + 4 samples, the 32-tap history lives in the ASRC.
@@ -60,10 +62,12 @@ void PlayoutBuffer::configure(
     const uint32_t guard = (mode == ULAC_BUFFER_LOCKED) ? 0u : kAsrcTaps;
     min_delay_    = std::max<uint32_t>(min_delay_samples, static_cast<uint32_t>(frame_size) * 2u + guard);
     uint32_t cap = 256u;
-    while (cap < ring_capacity && cap < kDefaultRingCapacity) cap <<= 1u;
+    const uint32_t cap_ceil = (sample_rate_hz_ > 48000u) ? (kDefaultRingCapacity * 2u) : kDefaultRingCapacity;
+    while (cap < ring_capacity && cap < cap_ceil) cap <<= 1u;
     ring_cap_ = cap;
+    const uint32_t delay_ceil = (sample_rate_hz_ > 48000u) ? (kMaxDelaySamples * (sample_rate_hz_ / 48000u)) : kMaxDelaySamples;
     /* The ring must hold the deepest allowed delay plus one frame */
-    max_delay_    = std::min<uint32_t>(std::min<uint32_t>(std::max(max_delay_samples, min_delay_), kMaxDelaySamples),
+    max_delay_    = std::min<uint32_t>(std::min<uint32_t>(std::max(max_delay_samples, min_delay_), delay_ceil),
                                        ring_cap_ - frame_size - 8u);
     target_delay_ = std::clamp(target_delay_samples, std::min(min_delay_, max_delay_), max_delay_);
 
@@ -73,8 +77,8 @@ void PlayoutBuffer::configure(
     scratch_in_.assign(static_cast<size_t>(num_channels_) * (frame_size_ + 32u), 0);
     last_out_.assign(num_channels_, 0);
 
-    pll_.configure(mode_, 48000u, frame_size_);
-    asrc_.configure(num_channels_, bit_depth_, clock_sync_disabled);
+    pll_.configure(mode_, sample_rate_hz_, frame_size_);
+    asrc_.configure(num_channels_, bit_depth_, clock_sync_disabled, static_cast<uint32_t>(frame_size_) + 64u, 4u);
     reset();
 }
 
@@ -87,7 +91,7 @@ void PlayoutBuffer::reset() {
     jitter_cnt_    = 0u;
     jitter_seen_   = 0u;
     peak_us_q8_    = 0u;
-    spike_age_smp_ = kSpikeWinSmp + 1u;
+    spike_age_smp_ = 4u * sample_rate_hz_ + 1u;
     peak_hold_smp_ = 0u;
     err_filt_q8_   = 0;
     underrun_debt_ = 0u;
@@ -161,12 +165,15 @@ void PlayoutBuffer::set_min_delay(uint32_t samples) {
 void PlayoutBuffer::forget_peaks() {
     peak_us_q8_    = 0u;
     peak_hold_smp_ = 0u;
-    spike_age_smp_ = kSpikeWinSmp + 1u;
+    spike_age_smp_ = 4u * sample_rate_hz_ + 1u;
 }
 
 void PlayoutBuffer::update_jitter_estimator(uint32_t jitter_us) {
+    const uint32_t sr      = (sample_rate_hz_ > 0u) ? sample_rate_hz_ : 48000u;
+    const uint32_t smp_ms  = sr / 1000u;
+    const uint32_t spike_w = 4u * sr;
     /* The first 50 ms are start-up handshake, not network jitter */
-    const bool handshake = jitter_seen_ < 50u * 48u;
+    const bool handshake = jitter_seen_ < 50u * smp_ms;
     if (handshake) {
         jitter_seen_ += frame_size_;
         jitter_us = 0u;
@@ -194,27 +201,28 @@ void PlayoutBuffer::update_jitter_estimator(uint32_t jitter_us) {
         /* Until primed the configured start level stands; the envelope already listens */
         /* Peak-hold envelope: instant attack, 4 s hold, then -0.8 ms/s (205 us/s per 256) */
         uint32_t peak_in = jitter_us;
-        if (spike_age_smp_ <= kSpikeWinSmp) spike_age_smp_ += frame_size_;
-        const uint32_t floor_us = min_delay_ * 125u / 6u; /* samples at 48 kHz -> us */
+        if (spike_age_smp_ <= spike_w) spike_age_smp_ += frame_size_;
+        const uint32_t floor_us = static_cast<uint32_t>((static_cast<uint64_t>(min_delay_) * 1000000ULL) / sr);
         const uint32_t cap_us   = std::max(floor_us, p995_us + 4000u) + kSpikeUs - kPeakGuardUs;
         if (jitter_us > cap_us) {
-            if (spike_age_smp_ > kSpikeWinSmp) peak_in = cap_us;
+            if (spike_age_smp_ > spike_w) peak_in = cap_us;
             spike_age_smp_ = 0u;
         }
         const uint64_t in_q8 = static_cast<uint64_t>(peak_in) << 8;
         if (in_q8 >= peak_us_q8_) {
             peak_us_q8_    = in_q8;
-            peak_hold_smp_ = 4u * 48000u;
+            peak_hold_smp_ = 4u * sr;
         } else if (peak_hold_smp_ > frame_size_) {
             peak_hold_smp_ -= frame_size_;
         } else {
-            /* 800 us/s = 800 * 256 * frame / 48000 in Q8 per frame */
-            const uint64_t fall = (800ULL * 256ULL * frame_size_) / 48000ULL;
+            /* 800 us/s = 800 * 256 * frame / sr in Q8 per frame */
+            const uint64_t fall = (800ULL * 256ULL * frame_size_) / sr;
             peak_hold_smp_ = 0u;
             peak_us_q8_    = (peak_us_q8_ > in_q8 + fall) ? peak_us_q8_ - fall : in_q8;
         }
-        const uint64_t need_us = std::max<uint64_t>(static_cast<uint64_t>(p995_us) + 4000ULL, (peak_us_q8_ >> 8) + kPeakGuardUs);
-        const uint64_t need    = std::min<uint64_t>((need_us * 48ULL + 999ULL) / 1000ULL, kMaxDelaySamples);
+        const uint64_t need_us   = std::max<uint64_t>(static_cast<uint64_t>(p995_us) + 4000ULL, (peak_us_q8_ >> 8) + kPeakGuardUs);
+        const uint64_t delay_cap = (sr > 48000u) ? (static_cast<uint64_t>(kMaxDelaySamples) * (sr / 48000u)) : static_cast<uint64_t>(kMaxDelaySamples);
+        const uint64_t need      = std::min<uint64_t>((need_us * smp_ms + 999ULL) / 1000ULL, delay_cap);
         if (primed_) target_delay_ = std::clamp(static_cast<uint32_t>(need), min_delay_, max_delay_);
     }
     stats_.target_delay_samples = target_delay_;
@@ -298,10 +306,12 @@ void PlayoutBuffer::pull_frame(int32_t *pcm_planar_out) {
         const int64_t dist_q32   = (ref_delay_q32_ > target_q32) ? ref_delay_q32_ - target_q32 : target_q32 - ref_delay_q32_;
         if (dist_q32 > (target_q32 >> 2))          fast_relax_ = true;
         else if (dist_q32 <= target_q32 / 10)      fast_relax_ = false;
-        int64_t       slew_ppm = fast_relax_ ? 1650LL : 900LL;
-        const int64_t deep     = ref_delay_q32_ - target_q32 - (static_cast<int64_t>(14u * 48u) << 32);
+        const uint32_t smp_ms   = ((sample_rate_hz_ > 0u) ? sample_rate_hz_ : 48000u) / 1000u;
+        int64_t        slew_ppm = fast_relax_ ? 1650LL : 900LL;
+        const int64_t  deep     = ref_delay_q32_ - target_q32 - (static_cast<int64_t>(14u * smp_ms) << 32);
         if (deep > 0) {
-            slew_ppm = 1650LL + std::min<int64_t>(700LL, ((deep >> 32) * 700LL) / 96LL);
+            const int64_t two_ms = static_cast<int64_t>(2u * smp_ms);
+            slew_ppm = 1650LL + std::min<int64_t>(700LL, ((deep >> 32) * 700LL) / (two_ms > 0 ? two_ms : 96LL));
             rail_ppm = static_cast<int32_t>(std::min<int64_t>(slew_ppm + 150LL, 2400LL));
         }
         const int64_t max_elastic_q32 = (slew_ppm * static_cast<int64_t>(kUnitStepQ32)) / 1000000LL;

@@ -182,8 +182,14 @@ g++ -std=c++20 -O2 -static -pthread -Wl,-z,stack-size=2097152 \
     "$B/obj/ulac/libulac256.a" -o "$B/bin/test_bit_identity"
 "$B/bin/test_bit_identity"
 
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+    -I"${ULAC}/include" -I"${ULAC}/src/sync" -I"${ULAC}/src/transport" -I"${ULAC}/src/hal" -I"${ULAC}/tests" \
+    "${ULAC}/tests/test_signals.cpp" "${ULAC}/tests/test_zero_rt_alloc_and_midi.cpp" \
+    "$B/obj/ulac/libulac256.a" -o "$B/bin/test_zero_rt_alloc_and_midi"
+"$B/bin/test_zero_rt_alloc_and_midi"
+
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
-    -I/work/include /work/tests/test_wraparound_64.cpp -o "$B/bin/test_wraparound_64"
+    -I/work/include -I"${ULAC}/include" /work/tests/test_wraparound_64.cpp -o "$B/bin/test_wraparound_64"
 "$B/bin/test_wraparound_64"
 
 # 2. BroadcastDAW DSP & RF64 objects

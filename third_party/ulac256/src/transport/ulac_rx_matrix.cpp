@@ -26,14 +26,16 @@ void ChronoRxMatrix::configure(
     bool     enable_plc,
     uint32_t num_slots,
     uint32_t fec_known,
-    size_t   fec_sym_stride
+    size_t   fec_sym_stride,
+    uint32_t sample_rate_hz
 ) {
-    num_channels_ = num_channels;
-    frame_size_   = frame_size;
-    bit_depth_    = bit_depth;
-    enable_fec_   = enable_fec;
-    enable_ghost_ = enable_ghost;
-    enable_plc_   = enable_plc;
+    num_channels_   = num_channels;
+    frame_size_     = frame_size;
+    bit_depth_      = bit_depth;
+    sample_rate_hz_ = (sample_rate_hz > 0u) ? sample_rate_hz : 48000u;
+    enable_fec_     = enable_fec;
+    enable_ghost_   = enable_ghost;
+    enable_plc_     = enable_plc;
 
     num_slots_ = num_slots < 2u ? 2u : num_slots;
     /* Frame stride rounded to a cache line so every slot starts 64-byte aligned */
@@ -47,9 +49,17 @@ void ChronoRxMatrix::configure(
         slots_[i].primary_pcm = base + per_slot * i;
         slots_[i].ghost_pcm   = enable_ghost_ ? slots_[i].primary_pcm + frame_samples : nullptr;
     }
+    /* v1.9.0: Pre-allocate Container v3 superframe reassembly arena & worker scratch upfront (0 RT heap allocs!) */
+    const uint32_t T = (num_channels_ + kSfTileChannels - 1u) / kSfTileChannels;
+    sf_cap_ = 2u * T + static_cast<size_t>(T) * (static_cast<size_t>(kSfTileChannels) * frame_size_ * 3u + 64u);
+    sf_arena_.assign(sf_cap_ * num_slots_, 0u);
+    sf_off_.assign(static_cast<size_t>(kSfMaxSegments) * num_slots_, 0u);
+    sf_len_.assign(static_cast<size_t>(kSfMaxSegments) * num_slots_, 0u);
+    pend_pcm_.assign(static_cast<size_t>(kPendMax) * kSfTileChannels * frame_size_, 0);
+
     fec_dec_ = std::make_unique<EwRlcDecoder>(fec_known, fec_sym_stride);
     delivered_.clear();
-    delivered_.reserve(64u);
+    delivered_.reserve(128u);
 
     plc_.configure(num_channels_, frame_size_, bit_depth_);
     reset();
@@ -89,11 +99,11 @@ ChronoRxMatrix::FrameSlot *ChronoRxMatrix::get_or_alloc_slot(uint64_t sample_seq
      * treated as a stream restart rather than as a late tile.
      */
     /* Signed modular distances: correct for any 64-bit start value, including a wrap of the counter */
-    constexpr int64_t kStaleWindow = 48000;
+    const int64_t stale_window = static_cast<int64_t>(sample_rate_hz_);
     const int64_t behind_floor = static_cast<int64_t>(pop_floor_ - sample_seq_64);
-    if (behind_floor > 0 && behind_floor <= kStaleWindow) return nullptr;
+    if (behind_floor > 0 && behind_floor <= stale_window) return nullptr;
     const int64_t behind_slot = static_cast<int64_t>(s.sample_seq_64 - sample_seq_64);
-    if (s.valid && behind_slot > 0 && behind_slot <= kStaleWindow) return nullptr;
+    if (s.valid && behind_slot > 0 && behind_slot <= stale_window) return nullptr;
     if (!s.valid || s.sample_seq_64 != sample_seq_64) {
         if (n_pend_ > 0u) flush_pending(); /* queued tiles may still point into this slot */
         s.valid         = true;
@@ -194,13 +204,8 @@ bool ChronoRxMatrix::sf_covered(const FrameSlot *slot, size_t si, uint32_t a, ui
 }
 
 void ChronoRxMatrix::ingest_sf_segment(FrameSlot *slot, const SfSegment &sg, bool from_fec) {
-    if (sf_cap_ == 0u) {
-        const uint32_t T = (num_channels_ + kSfTileChannels - 1u) / kSfTileChannels;
-        sf_cap_ = 2u * T + static_cast<size_t>(T) * (static_cast<size_t>(kSfTileChannels) * frame_size_ * 3u + 64u);
-        sf_arena_.assign(sf_cap_ * num_slots_, 0u);
-        sf_off_.assign(static_cast<size_t>(kSfMaxSegments) * num_slots_, 0u);
-        sf_len_.assign(static_cast<size_t>(kSfMaxSegments) * num_slots_, 0u);
-    }
+    /* Never allocate on the RT packet path: sf_arena_ is pre-allocated in configure() */
+    if (sf_cap_ == 0u) return;
     if (sg.total > sf_cap_ || static_cast<uint32_t>(sg.tiles) * kSfTileChannels < num_channels_ ||
         (static_cast<uint32_t>(sg.tiles) - 1u) * kSfTileChannels >= num_channels_) return;
     const size_t si = static_cast<size_t>(slot - slots_.data());
@@ -271,7 +276,8 @@ void ChronoRxMatrix::commit_sf_tile(FrameSlot *slot, uint32_t t, const int32_t *
 void ChronoRxMatrix::set_worker_pool(ulac::sync::WorkerPool *pool) {
     if (n_pend_ > 0u) flush_pending();
     pool_ = pool;
-    if (pool_ != nullptr) pend_pcm_.assign(static_cast<size_t>(kPendMax) * kSfTileChannels * frame_size_, 0);
+    const size_t need = static_cast<size_t>(kPendMax) * kSfTileChannels * frame_size_;
+    if (pool_ != nullptr && pend_pcm_.size() < need) pend_pcm_.assign(need, 0);
 }
 
 void ChronoRxMatrix::decode_task(void *ctx, uint32_t task, uint32_t worker) {

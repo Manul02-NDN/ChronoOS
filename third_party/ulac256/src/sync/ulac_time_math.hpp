@@ -28,10 +28,12 @@ inline uint64_t ns_to_samples(int64_t ns, uint32_t sr = 48000u) {
     return (u / static_cast<uint64_t>(kNsPerSec)) * sr + ((u % static_cast<uint64_t>(kNsPerSec)) * sr) / static_cast<uint64_t>(kNsPerSec);
 }
 
-/* signed ns -> Q8 samples at 48 kHz (12288 Q8 samples per ms), overflow-free for |ns| < 2^63 */
-inline int64_t ns_to_q8_samples(int64_t ns) {
+/* signed ns -> Q8 samples at rate sr (12288 Q8 samples/ms at 48 kHz, 24576 at 96 kHz), overflow-free for |ns| < 2^63 */
+inline int64_t ns_to_q8_samples(int64_t ns, uint32_t sr = 48000u) {
     const int64_t s = ns / kNsPerSec, r = ns % kNsPerSec;
-    return s * (48000LL * 256LL) + (r * 12288LL) / 1000000LL;
+    const int64_t sr_q8 = static_cast<int64_t>(sr) * 256LL;
+    const int64_t sr_q8_per_ms = sr_q8 / 1000LL;
+    return s * sr_q8 + (r * sr_q8_per_ms) / 1000000LL;
 }
 
 /* performance-counter ticks -> ns (QPC, mach ticks expressed as freq) */

@@ -50,6 +50,7 @@ inline int frame_samples_to_code(uint16_t n) {
         case 48u:  return 1;
         case 96u:  return 2;
         case 192u: return 3;
+        case 24u:  return 4; /* v1.9.0: sub-ms 24-sample frame (bit 7 of out[5]) */
         default:   return -1;
     }
 }
@@ -72,14 +73,14 @@ size_t serialize_chrono_header(const ChronoHeader &hdr, uint8_t out[kChronoHeade
     const uint8_t vf = static_cast<uint8_t>(
         (hdr.version_flags & 0xF0u) |
         (ver & 0x03u) |
-        ((static_cast<uint8_t>(fcode >= 0 ? fcode : 1) & 0x03u) << 2)
+        ((static_cast<uint8_t>((fcode >= 0 && fcode <= 3) ? fcode : 1) & 0x03u) << 2)
     );
 
     put_u16_le(out + 0u,  kChronoMagic);
     out[2] = vf;
     out[3] = hdr.tile_id;
     out[4] = hdr.tile_ch_offset;
-    out[5] = hdr.tile_ch_count;
+    out[5] = static_cast<uint8_t>((hdr.tile_ch_count & 0x7Fu) | ((fcode == 4) ? 0x80u : 0x00u));
     put_u16_le(out + 6u,  hdr.payload_len);
     put_u32_le(out + 8u,  hdr.stream_id);
     put_u32_le(out + 12u, hdr.pkt_seq);
@@ -101,12 +102,13 @@ bool parse_chrono_header(const uint8_t *in, size_t in_size, ChronoHeader &hdr) {
     if (ver != kChronoProtoVer && ver != kChronoProtoVerMt && ver != kChronoProtoVerSf) {
         return false;
     }
+    const bool is_f24  = (in[5] & 0x80u) != 0u;
     hdr.magic          = magic;
     hdr.version_flags  = vf;
     hdr.tile_id        = in[3];
     hdr.tile_ch_offset = in[4];
-    hdr.tile_ch_count  = in[5];
-    hdr.frame_samples  = code_to_frame_samples((vf >> 2) & 0x03u);
+    hdr.tile_ch_count  = static_cast<uint8_t>(in[5] & 0x7Fu);
+    hdr.frame_samples  = is_f24 ? 24u : code_to_frame_samples(static_cast<uint8_t>((vf >> 2) & 0x03u));
     hdr.payload_len    = get_u16_le(in + 6u);
     hdr.stream_id      = get_u32_le(in + 8u);
     hdr.pkt_seq        = get_u32_le(in + 12u);
