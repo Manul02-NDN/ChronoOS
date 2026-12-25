@@ -73,6 +73,7 @@
 #include <vector>
 
 #include "chrono/chrono_version.h"
+#include "chrono/fabric_orchestrator.hpp"
 #include "chrono/release_manifest.hpp"
 
 #ifndef CHRONO_OS_VERSION_STR
@@ -489,6 +490,7 @@ private:
     std::array<uint8_t, 32> ota_pubkey_{};
     std::string             wan_shared_key_;
     chrono::auth::UserStore users_;
+    chrono::fabric::FabricOrchestrator fabric_{"chrono-xeon"};
 
     /* Power Button & Smart Update (USB / Live-ISO / GitHub Releases) state */
     std::string          github_release_base_url_ = "https://github.com/Manul02-NDN/ChronoOS/releases/latest/download";
@@ -4202,6 +4204,140 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             chrono_cmd_enqueue(bus_, cmd);
         }
         queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"approved_slot\":" + std::to_string(slot) + "}", keep_alive);
+        return;
+    }
+
+    /* ===================== Phase v1.6.0 Centralized LAN Audio Fabric (CFAB1) ===================== */
+    if (c.method == "GET" && c.path == "/api/v1/fabric/topology") {
+        queue_http_response(c, 200, "OK", "application/json", fabric_.to_json(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/fabric/node/register") {
+        std::string nid, nip;
+        if (!json_get_string(body, "node_id", nid) || nid.empty()) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_NODE_ID\"}", keep_alive);
+            return;
+        }
+        json_get_string(body, "ip", nip);
+        if (nip.empty()) nip = c.peer_ip;
+        int64_t allow_c = 1;
+        bool allow_b = true;
+        if (body.find("\"allow_central\":false") != std::string::npos) allow_b = false;
+        else if (json_get_int(body, "allow_central", allow_c)) allow_b = (allow_c != 0);
+
+        chrono::fabric::FabricNode fn{};
+        fn.node_id = nid;
+        fn.ip = nip;
+        fn.allow_central = allow_b;
+        fn.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
+
+        size_t dp = 0;
+        while ((dp = body.find("\"dev_id\":", dp)) != std::string::npos) {
+            const size_t ds = body.rfind('{', dp);
+            const size_t de = body.find('}', dp);
+            if (ds != std::string::npos && de != std::string::npos) {
+                std::string_view dsub = body.substr(ds, de - ds + 1);
+                chrono::fabric::NodeDevice nd{};
+                int64_t v = 0;
+                if (json_get_int(dsub, "dev_id", v)) nd.dev_id = static_cast<uint8_t>(v);
+                if (json_get_int(dsub, "kind", v))   nd.kind   = static_cast<uint8_t>(v);
+                if (json_get_int(dsub, "in_ch", v))  nd.in_ch  = static_cast<uint16_t>(v);
+                if (json_get_int(dsub, "out_ch", v)) nd.out_ch = static_cast<uint16_t>(v);
+                nd.is_attached    = (dsub.find("\"is_attached\":true") != std::string::npos);
+                nd.is_primary_out = (dsub.find("\"is_primary_out\":true") != std::string::npos);
+                json_get_string(dsub, "name", nd.name);
+                json_get_string(dsub, "backend", nd.backend);
+                fn.devices.push_back(std::move(nd));
+            }
+            dp += 9;
+        }
+        fabric_.upsert_node(fn);
+        log_event(CHRONO_EVT_INFO, "FABRIC_NODE", "Registered LAN Fabric node: " + nid + " (" + nip + ", " + std::to_string(fn.devices.size()) + " devs)");
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"node_id\":\"" + json_escape(nid) + "\"}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && (c.path == "/api/v1/fabric/route" ||
+                               c.path == "/api/v1/fabric/device/config" ||
+                               c.path == "/api/v1/fabric/scene/save" ||
+                               c.path == "/api/v1/fabric/scene/load")) {
+        if (c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN_ROLE_READONLY\"}", keep_alive);
+            return;
+        }
+        if (c.path == "/api/v1/fabric/route") {
+            std::string act;
+            json_get_string(body, "action", act);
+            if (act == "remove") {
+                int64_t rid = 0;
+                json_get_int(body, "route_id", rid);
+                bool ok = fabric_.remove_route(static_cast<uint32_t>(rid));
+                queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                                    ok ? "{\"ok\":true}" : "{\"error\":\"ROUTE_NOT_FOUND\"}", keep_alive);
+                return;
+            }
+            chrono::fabric::CompiledRoute cr{}, out{};
+            int64_t v = 0;
+            json_get_string(body, "src_node", cr.src_node);
+            json_get_string(body, "dst_node", cr.dst_node);
+            json_get_string(body, "label", cr.label);
+            if (json_get_int(body, "src_dev_id", v)) cr.src_dev_id = static_cast<uint8_t>(v);
+            if (json_get_int(body, "src_ch", v))     cr.src_ch     = static_cast<uint16_t>(v);
+            if (json_get_int(body, "dst_dev_id", v)) cr.dst_dev_id = static_cast<uint8_t>(v);
+            if (json_get_int(body, "dst_ch", v))     cr.dst_ch     = static_cast<uint16_t>(v);
+            if (json_get_int(body, "gain_db_x10", v)) cr.gain_db_x10 = static_cast<int16_t>(v);
+            if (json_get_int(body, "flags", v))      cr.flags      = static_cast<uint8_t>(v);
+            if (!fabric_.add_route(cr, out)) {
+                queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"FABRIC_ROUTE_ALLOC_FAILED\"}", keep_alive);
+                return;
+            }
+            /* Propagate transit crosspoint into Xeon 512x512 RT Matrix when crossing LAN */
+            if (bus_ && out.trunk_tx_ch >= 0 && out.trunk_rx_ch >= 0) {
+                ChronoCommandSlot cmd{};
+                cmd.opcode = CHRONO_CMD_SET_MATRIX_XP;
+                cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                cmd.issued_mono_ns = mono_ns();
+                cmd.param_u32[0] = 256U + static_cast<uint32_t>(out.trunk_tx_ch);
+                cmd.param_u32[1] = static_cast<uint32_t>(out.trunk_rx_ch);
+                cmd.param_u32[2] = 1U;
+                cmd.param_i32[0] = static_cast<int32_t>(out.gain_db_x10);
+                chrono_cmd_enqueue(bus_, cmd);
+            }
+            std::ostringstream js;
+            js << "{\"ok\":true,\"route_id\":" << out.route_id
+               << ",\"mode\":\"" << out.route_mode
+               << "\",\"trunk_tx_ch\":" << out.trunk_tx_ch
+               << ",\"trunk_rx_ch\":" << out.trunk_rx_ch << "}";
+            queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+            return;
+        }
+        if (c.path == "/api/v1/fabric/device/config") {
+            std::string nid;
+            int64_t did = 0;
+            json_get_string(body, "node_id", nid);
+            json_get_int(body, "dev_id", did);
+            bool pout = (body.find("\"is_primary_out\":true") != std::string::npos);
+            bool att  = (body.find("\"is_attached\":false") == std::string::npos);
+            bool ok = fabric_.update_device_config(nid, static_cast<uint8_t>(did), pout, att);
+            queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                                ok ? "{\"ok\":true}" : "{\"error\":\"DEVICE_OR_NODE_LOCKED\"}", keep_alive);
+            return;
+        }
+        std::string sname;
+        json_get_string(body, "name", sname);
+        if (sname.empty()) sname = "default";
+        ::mkdir("/etc/chrono/fabric_scenes", 0755);
+        std::string spath = "/etc/chrono/fabric_scenes/" + sname + ".json";
+        if (c.path == "/api/v1/fabric/scene/save") {
+            bool ok = fabric_.save_scene_file(spath);
+            queue_http_response(c, ok ? 200 : 500, ok ? "OK" : "Error", "application/json",
+                                ok ? "{\"ok\":true,\"scene\":\"" + json_escape(sname) + "\"}" : "{\"error\":\"SAVE_FAILED\"}", keep_alive);
+            return;
+        }
+        bool ok = fabric_.load_scene_exists(spath);
+        queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                            ok ? "{\"ok\":true,\"scene\":\"" + json_escape(sname) + "\"}" : "{\"error\":\"SCENE_NOT_FOUND\"}", keep_alive);
         return;
     }
 

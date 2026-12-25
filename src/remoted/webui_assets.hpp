@@ -284,6 +284,13 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
       <div id="tieLineBox" style="background:#101a2a;border:1px solid #264060;padding:6px 10px;border-radius:6px;margin-bottom:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">
         Tie-Line (Stage &harr; Studio): Ready
       </div>
+      <div style="background:#0c1422;border:1px solid #243855;border-radius:6px;padding:8px 10px;margin-bottom:8px;font-size:11px">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <b>LAN Audio Fabric (v1.6.0 Centralized Multi-PC Matrix)</b>
+          <button class="btn" onclick="refreshFabric()">Refresh LAN Topology</button>
+        </div>
+        <div id="fabricTopo" style="font-family:Consolas,monospace;color:var(--muted);margin-top:4px">Click Refresh LAN Topology to view all PCs, physical cards &amp; virtual buses.</div>
+      </div>
       <canvas id="meterCanvas" width="1200" height="110"></canvas>
       <div class="grid2" style="margin-top:10px">
         <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
@@ -900,6 +907,17 @@ async function refreshUpdateStatus(){
   if(document.getElementById('ghLatVer')) document.getElementById('ghLatVer').textContent = d.latest_github_version || '(not checked)';
   if(document.getElementById('pwrBtnStat')) document.getElementById('pwrBtnStat').textContent =
     'Devices: ' + (d.pwrbtn_devices||0) + ' | Last Action: ' + (d.pwrbtn_last_action||'NONE') + ' (' + (d.pwrbtn_last_detail||'') + ') | Update: ' + (d.last_status||'IDLE');
+}
+async function refreshFabric(){
+  try{
+    const r = await api('/api/v1/fabric/topology');
+    const d = await r.json();
+    const el = document.getElementById('fabricTopo');
+    if(el && d.nodes){
+      el.innerHTML = d.nodes.map(n => `<div><b>${n.node_id}</b> (${n.ip}) &mdash; ${n.devices.length} devices [${n.devices.map(x=>x.name).join(', ')}]</div>`).join('')
+        + `<div style="color:var(--cyan);margin-top:4px">Active Routes: ${(d.routes||[]).length} | Trunks TX:${d.active_tx_trunks||0} RX:${d.active_rx_trunks||0}</div>`;
+    }
+  }catch(e){}
 }
 async function checkGithubRelease(){
   document.getElementById('otaMsg').textContent = 'Checking https://github.com/Manul02-NDN/ChronoOS/releases/latest...';
