@@ -308,12 +308,24 @@ canvas{width:100%;height:120px;background:var(--inset);border:1px solid var(--bo
       <div id="tieLineBox" style="background:#101a2a;border:1px solid #264060;padding:6px 10px;border-radius:6px;margin-bottom:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">
         Tie-Line (Stage &harr; Studio): Ready
       </div>
-      <div style="background:#0c1422;border:1px solid #243855;border-radius:6px;padding:8px 10px;margin-bottom:8px;font-size:11px">
-        <div style="display:flex;justify-content:space-between;align-items:center">
-          <b>LAN Audio Fabric (v1.6.0 Centralized Multi-PC Matrix)</b>
-          <button class="btn" onclick="refreshFabric()">Refresh LAN Topology</button>
+      <div style="background:var(--bg-card,#262626);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:11px">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
+          <b>LAN Audio Fabric &mdash; VB-Grid Multi-Slot Matrix (v1.8.0)</b>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+            <button class="btn" onclick="vbSceneAction('A',event)">Scene A</button>
+            <button class="btn" onclick="vbSceneAction('B',event)">Scene B</button>
+            <button class="btn" onclick="vbSceneAction('C',event)">Scene C</button>
+            <button class="btn" onclick="vbSceneAction('D',event)">Scene D</button>
+            <button class="btn" id="vbSaveArmBtn" onclick="vbToggleSaveArm()">Save</button>
+            <button class="btn primary" id="vbLoopGuardBtn" onclick="vbToggleLoopGuard()">LoopGuard: ON</button>
+            <button class="btn" onclick="vbExpandAll(false)">+All</button>
+            <button class="btn" onclick="vbExpandAll(true)">-All</button>
+            <button class="btn" onclick="refreshFabric()">Refresh LAN</button>
+          </div>
         </div>
-        <div id="fabricTopo" style="font-family:Consolas,monospace;color:var(--muted);margin-top:4px">Click Refresh LAN Topology to view all PCs, physical cards &amp; virtual buses.</div>
+        <div id="fabricTopo" style="font-family:Consolas,monospace;color:var(--muted);margin-top:6px">Click Refresh LAN to view all PCs, physical cards &amp; virtual buses.</div>
+        <div id="vbGridWrap" style="margin-top:8px;overflow:auto;max-height:240px"></div>
+        <div id="vbGridMsg" style="margin-top:4px;font-family:Consolas,monospace;color:var(--cyan)"></div>
       </div>
       <canvas id="meterCanvas" width="1200" height="110"></canvas>
       <div class="grid2" style="margin-top:10px">
@@ -973,15 +985,95 @@ async function pollBgUpdateBanner(){
 setInterval(pollBgUpdateBanner, 15000);
 setTimeout(pollBgUpdateBanner, 1500);
 
+let vbState = { nodes: [], routes: [], loopGuard: true, saveArmed: false, collapsed: {} };
+function vbToggleSaveArm(){
+  vbState.saveArmed = !vbState.saveArmed;
+  const b = document.getElementById('vbSaveArmBtn');
+  if (b) b.className = vbState.saveArmed ? 'btn warn' : 'btn';
+  const m = document.getElementById('vbGridMsg');
+  if (m) m.textContent = vbState.saveArmed ? 'Click Scene A/B/C/D (or Shift+Click) to save global LAN snapshot' : '';
+}
+async function vbSceneAction(slot, ev){
+  const doSave = vbState.saveArmed || (ev && ev.shiftKey);
+  const ep = doSave ? '/api/v1/fabric/scene/save' : '/api/v1/fabric/scene/load';
+  const r = await apiPost(ep, { name: 'quick_' + slot });
+  vbState.saveArmed = false;
+  const b = document.getElementById('vbSaveArmBtn'); if (b) b.className = 'btn';
+  const m = document.getElementById('vbGridMsg');
+  if (m) m.textContent = (doSave ? 'Saved' : 'Recalled') + ' Quick Scene ' + slot + ' (HTTP ' + r.status + ')';
+  if (!doSave) refreshFabric();
+}
+async function vbToggleLoopGuard(){
+  const next = !vbState.loopGuard;
+  const r = await apiPost('/api/v1/fabric/route', { action: 'set_loop_guard', enabled: next });
+  if (r.status === 200) vbState.loopGuard = next;
+  const b = document.getElementById('vbLoopGuardBtn');
+  if (b) { b.textContent = 'LoopGuard: ' + (vbState.loopGuard ? 'ON' : 'OFF'); b.className = vbState.loopGuard ? 'btn primary' : 'btn warn'; }
+}
+function vbExpandAll(col){
+  (vbState.nodes || []).forEach(n => { vbState.collapsed[n.node_id] = !!col; });
+  renderVbGrid();
+}
+function vbToggleNode(nid){
+  vbState.collapsed[nid] = !vbState.collapsed[nid];
+  renderVbGrid();
+}
+async function vbPatchCell(sn, sd, sc, dn, dd, dc, ev){
+  const force = !!(ev && ev.shiftKey);
+  const existing = (vbState.routes || []).find(rt => rt.src_node === sn && rt.src_dev_id === sd && rt.src_ch === sc && rt.dst_node === dn && rt.dst_dev_id === dd && rt.dst_ch === dc);
+  const m = document.getElementById('vbGridMsg');
+  if (existing) {
+    await apiPost('/api/v1/fabric/route', { action: 'remove', route_id: existing.route_id });
+    if (m) m.textContent = 'Removed route #' + existing.route_id;
+  } else {
+    const r = await apiPost('/api/v1/fabric/route', { src_node: sn, src_dev_id: sd, src_ch: sc, dst_node: dn, dst_dev_id: dd, dst_ch: dc, gain_db_x10: 0, force: force });
+    if (m) m.textContent = (r.status === 200) ? ('Patched ' + sn + '[' + sc + '] -> ' + dn + '[' + dc + '] (0.0 dB Bit-Exact)') : ('Blocked: ' + JSON.stringify(r.data));
+  }
+  refreshFabric();
+}
+function renderVbGrid(){
+  const wrap = document.getElementById('vbGridWrap');
+  if (!wrap) return;
+  const slots = [];
+  (vbState.nodes || []).forEach(n => {
+    const col = !!vbState.collapsed[n.node_id];
+    (n.devices || []).slice(0, col ? 1 : 3).forEach(d => {
+      slots.push({ node: n.node_id, dev: d.dev_id, name: n.node_id + ':' + d.name.slice(0, 14), ch: col ? 1 : Math.min(d.in_ch || d.out_ch || 2, 2), collapsed: col });
+    });
+  });
+  if (!slots.length) { wrap.innerHTML = ''; return; }
+  let h = '<table style="border-collapse:collapse;font-size:10px;font-family:Consolas,monospace"><tr><th style="padding:3px 6px;border:1px solid var(--border)">SRC \\ DST</th>';
+  slots.forEach(s => { h += `<th style="padding:3px 6px;border:1px solid var(--border);cursor:pointer" onclick="vbToggleNode('${s.node}')">${s.collapsed ? '[+] ' : '[-] '}${s.name}</th>`; });
+  h += '</tr>';
+  slots.forEach(sr => {
+    h += `<tr><td style="padding:3px 6px;border:1px solid var(--border);font-weight:700;cursor:pointer" onclick="vbToggleNode('${sr.node}')">${sr.name}</td>`;
+    slots.forEach(ds => {
+      const rt = (vbState.routes || []).find(x => x.src_node === sr.node && x.src_dev_id === sr.dev && x.dst_node === ds.node && x.dst_dev_id === ds.dev);
+      const isSelf = (sr.node === ds.node && sr.dev === ds.dev);
+      const bg = rt ? (rt.gain_db_x10 === 0 ? '#1b5e3a' : '#264f78') : (isSelf ? 'rgba(229,160,67,0.12)' : 'transparent');
+      const txt = rt ? (rt.gain_db_x10 === 0 ? '0.0' : (rt.gain_db_x10 / 10).toFixed(1)) : (isSelf ? 'LG' : '&middot;');
+      h += `<td style="text-align:center;padding:3px 6px;border:1px solid var(--border);cursor:pointer;background:${bg}" title="Click patch | Shift+Click override LoopGuard" onclick="vbPatchCell('${sr.node}',${sr.dev},0,'${ds.node}',${ds.dev},0,event)">${txt}</td>`;
+    });
+    h += '</tr>';
+  });
+  h += '</table>';
+  wrap.innerHTML = h;
+}
 async function refreshFabric(){
   try{
     const r = await api('/api/v1/fabric/topology');
     const d = await r.json();
+    vbState.nodes = d.nodes || [];
+    vbState.routes = d.routes || [];
+    if (typeof d.loop_guard === 'boolean') vbState.loopGuard = d.loop_guard;
+    const b = document.getElementById('vbLoopGuardBtn');
+    if (b) { b.textContent = 'LoopGuard: ' + (vbState.loopGuard ? 'ON' : 'OFF'); b.className = vbState.loopGuard ? 'btn primary' : 'btn warn'; }
     const el = document.getElementById('fabricTopo');
     if(el && d.nodes){
       el.innerHTML = d.nodes.map(n => `<div><b>${n.node_id}</b> (${n.ip}) &mdash; ${n.devices.length} devices [${n.devices.map(x=>x.name).join(', ')}]</div>`).join('')
-        + `<div style="color:var(--cyan);margin-top:4px">Active Routes: ${(d.routes||[]).length} | Trunks TX:${d.active_tx_trunks||0} RX:${d.active_rx_trunks||0}</div>`;
+        + `<div style="color:var(--cyan);margin-top:4px">Active Routes: ${(d.routes||[]).length} | Trunks TX:${d.active_tx_trunks||0} RX:${d.active_rx_trunks||0} | LoopGuard: ${vbState.loopGuard ? 'ON' : 'OFF'}</div>`;
     }
+    renderVbGrid();
   }catch(e){}
 }
 async function updPref(act){

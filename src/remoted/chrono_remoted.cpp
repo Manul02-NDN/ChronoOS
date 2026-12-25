@@ -4296,10 +4296,27 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         if (c.path == "/api/v1/fabric/route") {
             std::string act;
             json_get_string(body, "action", act);
+            if (act == "set_loop_guard") {
+                bool on = (body.find("\"enabled\":false") == std::string::npos);
+                fabric_.set_loop_guard(on);
+                queue_http_response(c, 200, "OK", "application/json",
+                                    std::string("{\"ok\":true,\"loop_guard\":") + (on ? "true}" : "false}"), keep_alive);
+                return;
+            }
             if (act == "remove") {
                 int64_t rid = 0;
                 json_get_int(body, "route_id", rid);
                 bool ok = fabric_.remove_route(static_cast<uint32_t>(rid));
+                queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                                    ok ? "{\"ok\":true}" : "{\"error\":\"ROUTE_NOT_FOUND\"}", keep_alive);
+                return;
+            }
+            if (act == "update") {
+                int64_t rid = 0, g = 0, fl = CHRONO_ROUTE_FLAG_ACTIVE;
+                json_get_int(body, "route_id", rid);
+                json_get_int(body, "gain_db_x10", g);
+                json_get_int(body, "flags", fl);
+                bool ok = fabric_.update_route(static_cast<uint32_t>(rid), static_cast<int16_t>(g), static_cast<uint8_t>(fl));
                 queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                                     ok ? "{\"ok\":true}" : "{\"error\":\"ROUTE_NOT_FOUND\"}", keep_alive);
                 return;
@@ -4315,8 +4332,12 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             if (json_get_int(body, "dst_ch", v))     cr.dst_ch     = static_cast<uint16_t>(v);
             if (json_get_int(body, "gain_db_x10", v)) cr.gain_db_x10 = static_cast<int16_t>(v);
             if (json_get_int(body, "flags", v))      cr.flags      = static_cast<uint8_t>(v);
-            if (!fabric_.add_route(cr, out)) {
-                queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"FABRIC_ROUTE_ALLOC_FAILED\"}", keep_alive);
+            bool force_override = (body.find("\"force\":true") != std::string::npos);
+            bool blocked_loop = false;
+            if (!fabric_.add_route(cr, out, force_override, &blocked_loop)) {
+                queue_http_response(c, 409, "Conflict", "application/json",
+                                    blocked_loop ? "{\"error\":\"FEEDBACK_LOOP_BLOCKED\"}" : "{\"error\":\"FABRIC_ROUTE_ALLOC_FAILED\"}",
+                                    keep_alive);
                 return;
             }
             /* Propagate transit crosspoint into Xeon 512x512 RT Matrix when crossing LAN */

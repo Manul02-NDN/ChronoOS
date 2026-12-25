@@ -119,8 +119,28 @@ public:
         return found;
     }
 
-    bool add_route(CompiledRoute req, CompiledRoute &out) {
+    void set_loop_guard(bool on) {
         std::lock_guard<std::mutex> lk(m_);
+        loop_guard_ = on;
+    }
+
+    bool loop_guard_enabled() const {
+        std::lock_guard<std::mutex> lk(m_);
+        return loop_guard_;
+    }
+
+    bool would_create_feedback_loop(const CompiledRoute &req) const {
+        std::lock_guard<std::mutex> lk(m_);
+        return would_create_feedback_loop_locked(req);
+    }
+
+    bool add_route(CompiledRoute req, CompiledRoute &out, bool force_override = false, bool *blocked_by_loop = nullptr) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (blocked_by_loop) *blocked_by_loop = false;
+        if (loop_guard_ && !force_override && would_create_feedback_loop_locked(req)) {
+            if (blocked_by_loop) *blocked_by_loop = true;
+            return false;
+        }
         if (routes_.size() >= CHRONO_FABRIC_MAX_ROUTES) return false;
         req.route_id = next_route_id_++;
         req.trunk_tx_ch = -1;
@@ -150,6 +170,18 @@ public:
         routes_.push_back(req);
         out = req;
         return true;
+    }
+
+    bool update_route(uint32_t route_id, int16_t gain_db_x10, uint8_t flags) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (auto &r : routes_) {
+            if (r.route_id == route_id) {
+                r.gain_db_x10 = gain_db_x10;
+                r.flags = flags;
+                return true;
+            }
+        }
+        return false;
     }
 
     bool remove_route(uint32_t route_id) {
@@ -207,7 +239,8 @@ public:
         };
         std::ostringstream ss;
         ss << "{\"ok\":true,\"stagebox_id\":\"" << esc(stagebox_id_)
-           << "\",\"active_tx_trunks\":" << count_used_locked(tx_trunk_used_)
+           << "\",\"loop_guard\":" << (loop_guard_ ? "true" : "false")
+           << ",\"active_tx_trunks\":" << count_used_locked(tx_trunk_used_)
            << ",\"active_rx_trunks\":" << count_used_locked(rx_trunk_used_)
            << ",\"nodes\":[";
         bool fn = true;
@@ -277,8 +310,20 @@ private:
         return c;
     }
 
+    bool would_create_feedback_loop_locked(const CompiledRoute &req) const {
+        if (req.src_node == req.dst_node && req.src_dev_id == req.dst_dev_id) return true;
+        for (const auto &ex : routes_) {
+            if (ex.src_node == req.dst_node && ex.src_dev_id == req.dst_dev_id &&
+                ex.dst_node == req.src_node && ex.dst_dev_id == req.src_dev_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::string                     stagebox_id_;
     mutable std::mutex              m_;
+    bool                            loop_guard_ = true;
     std::map<std::string, FabricNode> nodes_;
     std::vector<CompiledRoute>      routes_;
     std::array<bool, 256>           tx_trunk_used_{};
