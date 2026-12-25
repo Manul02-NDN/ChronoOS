@@ -1,36 +1,81 @@
 #!/usr/bin/env python3
 """
-ChronoOS v1.7.0 Embedded Web Console JS/HTML & RBAC Audit:
-  1. Extracts embedded <script> blocks from src/remoted/webui_assets.hpp and runs `node --check`
-  2. Verifies `async function api(` is defined (0 ReferenceError calls)
-  3. Verifies every `onclick="fn(...)"` handler maps to a defined JS function
-  4. Verifies LanVid Studio Neutral Grey tokens (#1F1F1F, #262626, #F3F3F6, data-theme="light")
+ChronoOS v1.8.1 Clean Web Console DOM, JS & RBAC Audit Gate:
+  - Can audit local `src/remoted/webui_assets.hpp` OR live server URL (`--url http://...:8080/`)
+  - ASSERT 1: Legacy 9-tab frame & hardcoded CPU banner completely absent
+  - ASSERT 2: New 54px 4-tab structure, UA default + EN toggle, Auto/Light/Dark, Scale, RBAC UI,
+              Talent full-screen IEM mixer, CPU map & evtBox strictly inside Diagnostics sub-tab
+  - ASSERT 3: `node --check` passes with 0 syntax errors, `missing onclick = 0`, VB-Grid & REST/WS intact
 """
 from __future__ import annotations
 
+import argparse
 import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HTML_HDR = ROOT / "src" / "remoted" / "webui_assets.hpp"
 
 
-def main() -> int:
+def load_html(url: str | None) -> str:
+    if url:
+        with urllib.request.urlopen(url, timeout=8) as resp:
+            cc = resp.headers.get("Cache-Control", "")
+            assert "no-store" in cc.lower(), f"Missing Cache-Control: no-store on {url} (got: {cc!r})"
+            return resp.read().decode("utf-8")
     raw = HTML_HDR.read_text(encoding="utf-8")
     m = re.search(r'R"CHRONOHTML\((.*?)\)CHRONOHTML"', raw, re.S)
     assert m, "CHRONOHTML raw string not found"
-    html = m.group(1)
+    return m.group(1)
 
-    # 1. Verify LanVid Studio Neutral Grey tokens + Light theme + Auto/Light/Dark + Scale
-    for tok in ("#1F1F1F", "#262626", "#343438", "#F3F3F6", 'data-theme="light"', "prefers-color-scheme: light", "stepUiScale"):
-        assert tok in html, f"Missing design-system token: {tok}"
 
-    # 2. Extract all inline <script> blocks and run node --check
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", default=None, help="Optional live HTTP URL to audit (e.g. http://<host>:8080/)")
+    args = ap.parse_args()
+
+    html = load_html(args.url)
+
+    # ASSERT 1: Legacy 9-tab frame & hardcoded CPU banner MUST NOT exist
+    forbidden = [
+        "Network & WAN WireGuard",
+        "RBAC & Talent IEM",
+        "System A/B OTA & Bundle Staging",
+        "512x512 Tandem, Scenes & Vault",
+        "XEON E5-2670 V3 — 12 PHYSICAL CORES",
+        "XEON E5-2670 V3",
+    ]
+    for bad in forbidden:
+        assert bad not in html, f"ASSERT 1 FAILED: legacy string still present: {bad!r}"
+
+    # ASSERT 2: New 54px 4-tab structure, Neutral Grey tokens, Scale, Theme, UA/EN, RBAC & Diagnostics placement
+    required = [
+        "height:54px",
+        "#1F1F1F", "#262626", "#343438", "#F3F3F6",
+        'data-theme="light"', "prefers-color-scheme: light", "stepUiScale",
+        "Пульт ефіру", "Матриця та LAN", "Сцена та MIDI", "Система та Доступ",
+        "Діагностика та Ядра", "talentWrap", "applyRbacView",
+        "Мульти-слот LAN-матриця (VB-Grid)", "Захист петель",
+    ]
+    for tok in required:
+        assert tok in html, f"ASSERT 2 FAILED: missing required token: {tok!r}"
+
+    # Verify cpuGrid and evtBox live strictly inside sub-3-3 (Diagnostics sub-tab inside tab-3)
+    m_diag = re.search(r'<div class="sub-pane" id="sub-3-3">(.*?)</div>\s*</section>', html, re.S)
+    assert m_diag, "ASSERT 2 FAILED: sub-3-3 diagnostics container not found"
+    diag_html = m_diag.group(1)
+    assert 'id="cpuGrid"' in diag_html, "ASSERT 2 FAILED: cpuGrid not inside sub-3-3"
+    assert 'id="evtBox"' in diag_html, "ASSERT 2 FAILED: evtBox not inside sub-3-3"
+    # Verify neither cpuGrid nor evtBox appears outside sub-3-3
+    assert html.count('id="cpuGrid"') == 1 and html.count('id="evtBox"') == 1
+
+    # ASSERT 3: JS syntax check (`node --check`), `api()`, and 0 missing onclick handlers
     scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
-    assert scripts, "No <script> blocks found"
+    assert scripts, "ASSERT 3 FAILED: No <script> blocks found"
     combined_js = "\n;\n".join(scripts)
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
         tf.write(combined_js)
@@ -38,21 +83,25 @@ def main() -> int:
     try:
         r = subprocess.run(["node", "--check", js_path], capture_output=True, text=True)
         if r.returncode != 0:
-            print(f"FAIL node --check:\n{r.stderr}")
+            print(f"ASSERT 3 FAILED node --check:\n{r.stderr}")
             return 1
     finally:
         Path(js_path).unlink(missing_ok=True)
 
-    # 3. Verify `api(` is defined and every onclick handler function exists
-    assert "function api(" in combined_js, "FAIL: api() helper not defined!"
+    assert "function api(" in combined_js, "ASSERT 3 FAILED: api() helper not defined"
+    for ep in ("/api/v1/fabric/topology", "/api/v1/fabric/route", "/api/v1/fabric/scene/save",
+               "/api/v1/multitrack/list", "/api/v1/audio/recorder", "/api/v1/auth/login", "/ws/telemetry"):
+        assert ep in combined_js, f"ASSERT 3 FAILED: missing API endpoint {ep}"
+
     defined_fns = set(re.findall(r"(?:async\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", combined_js))
     onclick_fns = set(re.findall(r'onclick="([A-Za-z_][A-Za-z0-9_]*)\s*\(', html))
     missing = sorted(f for f in onclick_fns if f not in defined_fns)
     if missing:
-        print(f"FAIL undefined onclick handlers: {missing}")
+        print(f"ASSERT 3 FAILED undefined onclick handlers: {missing}")
         return 1
 
-    print(f"WEBUI_JS_AUDIT PASS: node --check OK | defined_fns={len(defined_fns)} | onclick_handlers={len(onclick_fns)} | missing=0")
+    src_label = args.url if args.url else "local webui_assets.hpp"
+    print(f"WEBUI_DOM_RBAC_AUDIT PASS ({src_label}): ASSERT 1-3 OK | node --check OK | defined_fns={len(defined_fns)} | onclick={len(onclick_fns)} | missing=0")
     return 0
 
 

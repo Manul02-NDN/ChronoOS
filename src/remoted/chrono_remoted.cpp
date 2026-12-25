@@ -2443,7 +2443,7 @@ void ChronoRemoted::queue_http_response(ClientConn &c, int status, std::string_v
     hdr << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
-        << "Cache-Control: no-store\r\n"
+        << "Cache-Control: no-store, must-revalidate\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n";
     c.tx_buf += hdr.str();
     c.tx_buf.append(body.data(), body.size());

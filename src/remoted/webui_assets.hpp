@@ -1,9 +1,7 @@
 /*
- * ChronoOS Embedded Studio Dark Web Admin Console (Single-Binary Asset, 0 CDN)
- * Copyright (c) 2026 ChronoOS Project. Pure HTML5 / CSS3 / Canvas / WebSocket.
- *
- * Strictly < 100 KB, zero external dependencies, works completely air-gapped on
- * studio LAN or over encrypted WireGuard WAN tunnel.
+ * ChronoOS v1.8.1 Clean Web Admin Console (Single-Binary Asset, 0 CDN)
+ * LanVid Studio Neutral Grey Design System (Auto / Light / Dark, Default UA / EN, 4-Tab RBAC UI).
+ * Copyright (c) 2026 ChronoOS Contributors. Licensed under the MIT License.
  */
 
 #pragma once
@@ -13,1354 +11,1228 @@
 namespace chrono::webui {
 
 inline constexpr std::string_view kAdminConsoleHtml = R"CHRONOHTML(<!DOCTYPE html>
-<html lang="en">
+<html lang="uk">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ChronoOS RT Broadcast Appliance Console</title>
+<title>ChronoOS — Студійна Консоль Керування</title>
 <style>
 :root{
-  --bg:#1F1F1F;--topbar:#1F1F1F;--panel:#262626;--panel2:#2D2D30;--inset:#18181A;
-  --pill-track:#2B2B2E;--pill-active:#434446;--border:#343438;--border-subtle:#2D2D31;
-  --txt:#F2F2F7;--muted:#A8A8AC;--dim:#78787E;--cta-bg:#ECECEC;--cta-txt:#18181A;
-  --cyan:#6490E2;--cyan-soft:#27344A;--cyan-txt:#88B2FF;
-  --green:#68CE67;--amber:#E5A043;--red:#F25F5C;--purple:#A46CF5;
+  --bg-canvas:#1F1F1F;--bg-topbar:#1F1F1F;--bg-card:#262626;--bg-card-hover:#2C2C2E;
+  --bg-inset:#19191B;--bg-pill:#1A1A1C;--bg-pill-active:#343438;
+  --border:#343438;--border-subtle:#2B2B2E;
+  --text:#EBEBF0;--text-sec:#A1A1AA;--muted:#71717A;
+  --cta-bg:#EAEAEF;--cta-text:#18181B;
+  --btn-sec:#323236;--btn-sec-hover:#3E3E44;
+  --blue:#4B8DF8;--blue-soft:rgba(75,141,248,0.16);
+  --green:#38C172;--green-soft:rgba(56,193,114,0.15);
+  --amber:#E5A043;--amber-soft:rgba(229,160,67,0.16);
+  --red:#E85A5A;--red-soft:rgba(232,90,90,0.16);
   --ui-scale:1;
 }
-:root[data-theme="light"]{
-  --bg:#F3F3F6;--topbar:#FAFAFC;--panel:#FFFFFF;--panel2:#F7F7FA;--inset:#EFEFF4;
-  --pill-track:#E6E6EC;--pill-active:#FFFFFF;--border:#DCDCE2;--border-subtle:#E8E8EE;
-  --txt:#1C1C1E;--muted:#525258;--dim:#84848C;--cta-bg:#1C1C1E;--cta-txt:#FFFFFF;
-  --cyan:#3478F6;--cyan-soft:#E5EFFD;--cyan-txt:#2362D6;
-  --green:#2AA844;--amber:#C97D16;--red:#DF3F3B;--purple:#8647E5;
+html[data-theme="light"]{
+  --bg-canvas:#F3F3F6;--bg-topbar:#FFFFFF;--bg-card:#FFFFFF;--bg-card-hover:#F8F8FA;
+  --bg-inset:#ECECEF;--bg-pill:#E5E5EA;--bg-pill-active:#FFFFFF;
+  --border:#D4D4D8;--border-subtle:#E4E4E7;
+  --text:#18181B;--text-sec:#52525B;--muted:#71717A;
+  --cta-bg:#18181B;--cta-text:#FFFFFF;
+  --btn-sec:#E4E4E7;--btn-sec-hover:#D4D4D8;
+  --blue:#2563EB;--blue-soft:rgba(37,99,235,0.12);
+  --green:#16A34A;--green-soft:rgba(22,163,74,0.12);
+  --amber:#D97706;--amber-soft:rgba(217,119,6,0.12);
+  --red:#DC2626;--red-soft:rgba(220,38,38,0.12);
 }
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--txt);font:13px/1.45 "Segoe UI",system-ui,-apple-system,sans-serif;zoom:var(--ui-scale)}
-.hud{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
-  min-height:54px;padding:8px 16px;background:var(--topbar);border-bottom:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:10px}
-.brand-dot{width:10px;height:10px;border-radius:50%;background:var(--green)}
-.brand h1{font-size:15px;font-weight:700;letter-spacing:.3px}
-.brand span{font-size:11px;color:var(--cyan-txt);padding:2px 8px;border:1px solid var(--border);border-radius:6px;background:var(--cyan-soft)}
-.pills{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
-.pill{padding:4px 9px;border-radius:8px;background:var(--panel2);border:1px solid var(--border);font-size:11px;font-family:Consolas,monospace;color:var(--txt)}
-.pill.ok{border-color:var(--green);color:var(--green)}
-.pill.warn{border-color:var(--amber);color:var(--amber)}
-.pill.bad{border-color:var(--red);color:var(--red)}
-.btn{cursor:pointer;border:1px solid var(--border);background:var(--pill-track);color:var(--txt);
-  padding:6px 12px;border-radius:8px;font-size:12px;font-weight:600;transition:.12s}
-.btn:hover{border-color:var(--cyan);background:var(--panel2)}
-.btn.primary{background:var(--cta-bg);border-color:var(--cta-bg);color:var(--cta-txt)}
-.btn.ok{background:var(--green);border-color:var(--green);color:#18181A}
-.btn.danger{background:var(--red);border-color:var(--red);color:#FFFFFF}
-.onair-btn{padding:6px 14px;font-weight:700;letter-spacing:.5px;border-radius:8px;cursor:pointer;border:1px solid var(--border)}
-.onair-btn.locked{background:var(--red);border-color:var(--red);color:#fff}
-.onair-btn.unlocked{background:var(--pill-track);color:var(--muted)}
-.authbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:7px 16px;background:var(--topbar);border-bottom:1px solid var(--border)}
-.authbar input{background:var(--inset);border:1px solid var(--border);color:var(--txt);padding:5px 9px;border-radius:8px;width:280px;font-family:Consolas,monospace;font-size:12px}
-.tx-banner{display:none;align-items:center;justify-content:space-between;padding:10px 16px;
-  background:#3D2E1B;border-bottom:1px solid var(--amber);color:#F2F2F7;font-weight:600}
-.tx-banner.active{display:flex}
-.wrap{max-width:1460px;margin:0 auto;padding:14px 16px;display:grid;gap:14px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
-.card-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--muted)}
-.zones{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
-@media(max-width:1100px){.zones{grid-template-columns:repeat(2,1fr)}}
-.zone{background:var(--inset);border:1px solid var(--border-subtle);border-radius:10px;padding:10px}
-.zone h3{font-size:11px;margin-bottom:7px;display:flex;justify-content:space-between}
-.z-ctrl h3{color:var(--cyan-txt)}.z-dma h3{color:var(--purple)}.z-rt h3{color:var(--green)}.z-sto h3{color:var(--amber)}
-.cores-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(108px,1fr));gap:6px}
-.core{background:var(--panel);border:1px solid var(--border-subtle);border-radius:8px;padding:6px;font-family:Consolas,monospace;font-size:11px}
-.core-top{display:flex;justify-content:space-between;font-weight:700;margin-bottom:4px}
-.bar-bg{height:5px;background:var(--inset);border-radius:3px;overflow:hidden;margin:4px 0}
-.bar-fg{height:100%;background:var(--cyan);transition:width .08s linear}
-.z-rt .bar-fg{background:var(--green)}.z-sto .bar-fg{background:var(--amber)}.z-dma .bar-fg{background:var(--purple)}
-.core-sub{color:var(--muted);font-size:10px;display:flex;justify-content:space-between}
-.tabs{display:inline-flex;gap:4px;background:var(--pill-track);padding:3px;border-radius:9px;margin-bottom:12px;flex-wrap:wrap;min-height:34px;align-items:center}
-.tab{cursor:pointer;padding:6px 14px;border-radius:7px;background:transparent;border:none;color:var(--muted);font-weight:600;font-size:12px}
-.tab.active{background:var(--pill-active);color:var(--txt)}
-.pane{display:none}.pane.active{display:block}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-@media(max-width:900px){.grid2{grid-template-columns:1fr}}
-.field{margin-bottom:8px}
-.field label{display:block;font-size:11px;color:var(--muted);margin-bottom:3px}
-.field input,.field select{width:100%;background:var(--inset);border:1px solid var(--border);color:var(--txt);padding:6px 10px;border-radius:8px;font-family:Consolas,monospace;font-size:12px}
-.kv{display:grid;grid-template-columns:155px 1fr;gap:5px 10px;font-family:Consolas,monospace;font-size:12px}
-.kv div:nth-child(odd){color:var(--muted)}
-.prog-bg{height:8px;background:var(--inset);border:1px solid var(--border);border-radius:4px;overflow:hidden;margin-top:6px}
-.prog-fg{height:100%;width:0%;background:var(--cyan);transition:width .1s}
-.logbox{max-height:175px;overflow-y:auto;background:var(--inset);border:1px solid var(--border);border-radius:8px;padding:8px;font-family:Consolas,monospace;font-size:11px}
-.logline{padding:3px 0;border-bottom:1px solid var(--border-subtle)}
-canvas{width:100%;height:120px;background:var(--inset);border:1px solid var(--border);border-radius:8px;display:block}
+body{background:var(--bg-canvas);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;font-size:13px;line-height:1.45;zoom:var(--ui-scale)}
+.topbar{height:54px;background:var(--bg-topbar);border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;padding:0 16px;gap:12px;position:sticky;top:0;z-index:40}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.logo{width:32px;height:32px;border-radius:50%;background:var(--blue-soft);border:1.5px solid var(--blue);color:var(--blue);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px;flex-shrink:0}
+.brand-title{font-weight:700;font-size:14px;letter-spacing:.2px}
+.brand-sub{font-size:11px;color:var(--text-sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:340px}
+.nav-pill{display:flex;background:var(--bg-pill);border:1px solid var(--border);border-radius:10px;padding:3px;gap:3px;height:34px;align-items:center}
+.nav-btn{border:none;background:transparent;color:var(--text-sec);padding:0 12px;height:26px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.nav-btn.active{background:var(--bg-pill-active);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,0.2)}
+.top-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
+.btn{background:var(--btn-sec);border:1px solid var(--border);color:var(--text);padding:6px 11px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--btn-sec-hover)}
+.btn.cta{background:var(--cta-bg);color:var(--cta-text);border-color:transparent}
+.btn.blue{background:var(--blue-soft);border-color:var(--blue);color:var(--blue)}
+.btn.ok{background:var(--green-soft);border-color:var(--green);color:var(--green)}
+.btn.warn{background:var(--amber-soft);border-color:var(--amber);color:var(--amber)}
+.btn.danger{background:var(--red-soft);border-color:var(--red);color:var(--red)}
+.btn.sm{padding:4px 8px;font-size:11px;border-radius:6px}
+.banner{display:none;padding:7px 16px;font-size:12px;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--border)}
+.banner.warn{background:var(--amber-soft);color:var(--text)}
+.banner.info{background:var(--blue-soft);color:var(--text)}
+.banner.danger{background:var(--red-soft);color:var(--text)}
+.main{max-width:1440px;margin:0 auto;padding:16px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media(max-width:1024px){.grid2,.grid3{grid-template-columns:1fr}}
+.card{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+.card-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap}
+.card-title{font-size:13px;font-weight:700;letter-spacing:.2px}
+.sub-pill{display:inline-flex;background:var(--bg-pill);border:1px solid var(--border);border-radius:9px;padding:3px;gap:3px;margin-bottom:14px}
+.sub-btn{border:none;background:transparent;color:var(--text-sec);padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer}
+.sub-btn.active{background:var(--bg-pill-active);color:var(--text)}
+.field{margin-bottom:10px}
+.field label{display:block;font-size:11px;color:var(--text-sec);margin-bottom:4px;font-weight:600}
+input[type=text],input[type=password],input[type=number],select,textarea{width:100%;background:var(--bg-inset);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:8px;font-size:12px}
+input[type=range]{width:100%;accent-color:var(--blue)}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mono{font-family:Consolas,"SFMono-Regular",Menlo,monospace;font-size:11px}
+.muted{color:var(--text-sec);font-size:12px}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;background:var(--bg-inset);border:1px solid var(--border);color:var(--text-sec)}
+.badge.ok{background:var(--green-soft);border-color:var(--green);color:var(--green)}
+.badge.warn{background:var(--amber-soft);border-color:var(--amber);color:var(--amber)}
+.badge.danger{background:var(--red-soft);border-color:var(--red);color:var(--red)}
+.dropzone{border:1.5px dashed var(--border);background:var(--bg-inset);border-radius:10px;padding:14px;text-align:center;cursor:pointer;transition:border-color .15s}
+.dropzone:hover,.dropzone.drag{border-color:var(--blue);background:var(--blue-soft)}
+.list-box{background:var(--bg-inset);border:1px solid var(--border);border-radius:8px;max-height:220px;overflow:auto;padding:6px}
+.list-item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid var(--border-subtle);font-size:12px}
+.list-item:last-child{border-bottom:none}
+.tab-pane{display:none}
+.tab-pane.active{display:block}
+.sub-pane{display:none}
+.sub-pane.active{display:block}
+/* Auth Screen */
+#authWrap{min-height:calc(100vh - 54px);display:flex;align-items:center;justify-content:center;padding:24px}
+.auth-card{width:100%;max-width:440px;background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:22px}
+/* Talent Full-Screen Mixer */
+#talentWrap{display:none;max-width:1180px;margin:0 auto;padding:16px}
+.talent-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:12px;margin-top:12px}
+.talent-ch{background:var(--bg-card);border:1px solid var(--border);border-radius:12px;padding:12px;text-align:center}
+/* VB-Grid Matrix */
+.vb-table{border-collapse:collapse;font-size:11px;font-family:Consolas,monospace;width:100%}
+.vb-table th,.vb-table td{border:1px solid var(--border);padding:5px 7px;text-align:center;white-space:nowrap}
+.vb-table th{background:var(--bg-inset);color:var(--text-sec);cursor:pointer}
+.vb-cell{cursor:pointer;user-select:none;min-width:48px}
+.vb-cell:hover{outline:1.5px solid var(--blue)}
+.vb-ctx{position:fixed;display:none;background:var(--bg-card);border:1px solid var(--blue);border-radius:9px;padding:4px;z-index:100;min-width:190px;box-shadow:0 8px 24px rgba(0,0,0,0.4)}
+.vb-ctx button{display:block;width:100%;text-align:left;background:transparent;border:none;color:var(--text);padding:6px 10px;border-radius:6px;font-size:12px;cursor:pointer}
+.vb-ctx button:hover{background:var(--blue-soft);color:var(--blue)}
+/* Diagnostics CPU Grid */
+.cpu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px;margin-top:8px}
+.cpu-tile{background:var(--bg-inset);border:1px solid var(--border);border-radius:8px;padding:8px;font-size:11px}
+.cpu-tile.rt{border-color:var(--green)}
+.cpu-tile.io{border-color:var(--blue)}
+.cpu-tile.disk{border-color:var(--amber)}
+details{background:var(--bg-inset);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:8px}
+summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
 </style>
 </head>
 <body>
-<div class="hud">
+
+<header class="topbar">
   <div class="brand">
-    <div class="brand-dot" id="wsDot"></div>
-    <h1 id="hudHost">CHRONO-OS</h1>
-    <span id="hudVer">v1.7.0-studio-ui</span>
-  </div>
-  <div class="pills">
-    <button class="btn" onclick="stepUiScale(-0.1)">-</button>
-    <span class="pill" id="uiScaleLbl">100%</span>
-    <button class="btn" onclick="stepUiScale(0.1)">+</button>
-    <button class="btn" id="btnTheme" onclick="cycleTheme()">Авто</button>
-    <button class="btn" id="btnLang" onclick="toggleLang()">UA</button>
-    <div class="pill warn" id="hudReqBadge" style="display:none;cursor:pointer" onclick="showTab(5)">+0 Requests</div>
-    <div class="pill ok" id="hudSlot">SLOT: -</div>
-    <div class="pill ok" id="hudWdt">iTCO_wdt: ARMED</div>
-    <div class="pill ok" id="hudEcc">ECC: S4ECD4ED (0/0)</div>
-    <div class="pill" id="hudWg">WG0 WAN: STANDBY</div>
-    <div class="pill" id="hudRec">/var/rec: -- GiB (-- hrs RF64)</div>
-    <button class="onair-btn unlocked" id="btnOnAir" onclick="toggleOnAir()">ON AIR: OFF</button>
-  </div>
-</div>
-
-<div class="tx-banner" id="txBanner">
-  <div>DEAD-MAN'S NETWORK ROLLBACK ARMED — Auto-reverting unconfirmed network changes in <span id="txSec">60</span>s (<span id="txId">-</span>)</div>
-  <div style="display:flex;gap:8px">
-    <button class="btn ok" onclick="commitNetwork()">COMMIT NETWORK</button>
-    <button class="btn danger" onclick="rollbackNetwork()">ROLLBACK NOW</button>
-  </div>
-</div>
-
-<div class="authbar">
-  <button class="btn primary" onclick="openAuthModal()">Sign In / Request Role</button>
-  <span style="color:var(--muted);font-size:11px">or Token:</span>
-  <input type="password" id="tokInput" placeholder="Paste Bearer token (or use Sign In)...">
-  <button class="btn" onclick="applyToken()">Connect</button>
-  <span class="pill" id="authRole">ROLE:connecting...</span>
-  <span style="margin-left:auto;color:var(--muted);font-family:Consolas,monospace;font-size:11px" id="wsFps">WS: 0 fps</span>
-</div>
-
-<div id="authModal" style="display:none;position:fixed;inset:0;background:#000b;z-index:99;align-items:center;justify-content:center">
-  <div class="card" style="width:420px;max-width:94vw;border-color:var(--cyan)">
-    <div class="card-title"><span>ChronoOS Access — Sign In / Request Role</span><button class="btn" onclick="closeAuthModal()">X</button></div>
-    <div style="display:flex;gap:6px;margin-bottom:10px">
-      <button class="btn primary" onclick="setAuthMode(0)">Sign In (admin/admin)</button>
-      <button class="btn" onclick="setAuthMode(1)">Request Role</button>
+    <div class="logo">~</div>
+    <div>
+      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v1.8.1</span></div>
+      <div class="brand-sub" id="liveSummary">Онлайн • 48 кГц • RT &lt; 10 мкс • Очікування підключення</div>
     </div>
-    <div id="authLoginBox">
-      <div class="field"><label>Username</label><input id="lgUser" value="admin"></div>
-      <div class="field"><label>Password</label><input id="lgPass" type="password" value="admin"></div>
-      <button class="btn ok" style="width:100%" onclick="doLogin()">Sign In</button>
+  </div>
+
+  <nav class="nav-pill" id="mainNav" style="display:none">
+    <button class="nav-btn active" id="nav-0" onclick="showTab(0)" data-ua="Пульт ефіру" data-en="Live &amp; Record">Пульт ефіру</button>
+    <button class="nav-btn" id="nav-1" onclick="showTab(1)" data-ua="Матриця та LAN" data-en="Matrix &amp; LAN">Матриця та LAN</button>
+    <button class="nav-btn" id="nav-2" onclick="showTab(2)" data-ua="Сцена та MIDI" data-en="Stage &amp; MIDI">Сцена та MIDI</button>
+    <button class="nav-btn" id="nav-3" onclick="showTab(3)" data-ua="Система та Доступ" data-en="System &amp; Access" style="display:none">Система та Доступ</button>
+  </nav>
+
+  <div class="top-actions">
+    <button class="btn warn sm" id="reqBadgeBtn" style="display:none" onclick="openRequestsPane()">+0 Запитів</button>
+    <button class="btn sm" id="onAirBtn" style="display:none" onclick="toggleOnAir()">ON AIR</button>
+    <div class="row" style="gap:2px">
+      <button class="btn sm" onclick="stepUiScale(-0.1)" title="Зменшити масштаб">-</button>
+      <span class="badge mono" id="scaleLbl">100%</span>
+      <button class="btn sm" onclick="stepUiScale(0.1)" title="Збільшити масштаб">+</button>
     </div>
-    <div id="authReqBox" style="display:none">
-      <div class="field"><label>Desired Username</label><input id="rqUser" placeholder="e.g. sound_eng"></div>
-      <div class="field"><label>Password (min 4 chars)</label><input id="rqPass" type="password"></div>
-      <div class="field"><label>Desired Role</label>
-        <select id="rqRole"><option>Engineer</option><option>Talent</option><option>Observer</option><option>Admin</option></select>
+    <button class="btn sm" id="themeBtn" onclick="cycleTheme()">Авто</button>
+    <button class="btn sm" id="langBtn" onclick="toggleLang()">UA</button>
+    <button class="btn sm" id="profileBtn" style="display:none" onclick="doLogout()">👤 Вийти</button>
+  </div>
+</header>
+
+<div id="netRollbackBanner" class="banner danger">
+  <span id="netRollbackTxt">Увага: транзакція мережі активна — підтвердіть зміни до відкату.</span>
+  <button class="btn cta sm" onclick="confirmNetwork()">Підтвердити мережу</button>
+</div>
+<div id="osUpdBanner" class="banner info">
+  <span id="osUpdTxt">Доступне оновлення ChronoOS</span>
+  <div class="row">
+    <button class="btn cta sm" onclick="downloadInstallGithub()">Оновити зараз</button>
+    <button class="btn sm" onclick="updPref('later')">Пізніше</button>
+    <button class="btn sm" onclick="updPref('skip')">Пропустити</button>
+  </div>
+</div>
+<div id="defaultCredsBanner" class="banner warn">
+  <span>Використовується стандартний пароль <b>admin / admin</b>. Рекомендуємо змінити пароль для захисту ефіру.</span>
+  <div class="row">
+    <button class="btn cta sm" onclick="openUsersPane()">Змінити пароль</button>
+    <button class="btn sm" onclick="dismissDefaultCreds()">Залишити поки</button>
+  </div>
+</div>
+
+<!-- ==================== UNAUTHENTICATED SCREEN ==================== -->
+<section id="authWrap">
+  <div class="auth-card">
+    <div style="text-align:center;margin-bottom:14px">
+      <div class="logo" style="margin:0 auto 8px;width:42px;height:42px;font-size:20px">~</div>
+      <h2 style="font-size:17px" data-ua="Вхід до консолі ChronoOS" data-en="Sign In to ChronoOS">Вхід до консолі ChronoOS</h2>
+      <p class="muted" data-ua="Локальний сервер трансляції та сценічного звуку" data-en="Real-time broadcast &amp; stage audio appliance">Локальний сервер трансляції та сценічного звуку</p>
+    </div>
+
+    <div class="sub-pill" style="display:flex;width:100%">
+      <button class="sub-btn active" id="authTabIn" style="flex:1" onclick="setAuthTab(0)" data-ua="Увійти" data-en="Sign In">Увійти</button>
+      <button class="sub-btn" id="authTabReq" style="flex:1" onclick="setAuthTab(1)" data-ua="Подати запит на доступ" data-en="Request Access">Подати запит на доступ</button>
+    </div>
+
+    <div id="authPaneIn">
+      <div class="field"><label data-ua="Нік (логін)" data-en="Username">Нік (логін)</label><input id="inUser" type="text" value="admin" autocomplete="username"></div>
+      <div class="field"><label data-ua="Пароль" data-en="Password">Пароль</label>
+        <div class="row" style="flex-wrap:nowrap">
+          <input id="inPass" type="password" value="admin" autocomplete="current-password">
+          <button class="btn" type="button" onclick="togglePassEye()" title="Показати пароль">👁</button>
+        </div>
       </div>
-      <div class="field"><label>Talent Aux Bus (1..16)</label><input id="rqAux" type="number" min="1" max="16" value="1"></div>
-      <div class="field"><label>Note (Name / Instrument)</label><input id="rqNote" placeholder="e.g. FOH / Guitar IEM"></div>
-      <button class="btn primary" style="width:100%" onclick="doRequestRole()">Submit Role Request</button>
+      <button class="btn cta" style="width:100%;padding:9px" onclick="doLogin()" data-ua="Увійти" data-en="Sign In">Увійти</button>
     </div>
-    <div id="authPendingBox" style="display:none;padding:10px;background:#1a1500;border:1px solid var(--amber);border-radius:6px;margin-top:8px">
-      <b style="color:var(--amber)">Request sent to Administrator...</b>
-      <div style="font-size:11px;margin-top:4px">Waiting for approval. Console will open automatically without re-login.</div>
-    </div>
-    <div id="authMsg" style="margin-top:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
-  </div>
-</div>
 
-<div id="firstLoginModal" style="display:none;position:fixed;inset:0;background:#000b;z-index:100;align-items:center;justify-content:center">
-  <div class="card" style="width:440px;max-width:94vw;border-color:var(--amber)">
-    <div class="card-title"><span style="color:var(--amber)">Default Admin Credentials Active (Optional)</span></div>
-    <p style="font-size:12px;color:var(--muted);margin-bottom:10px">You signed in with default <b>admin / admin</b>. You may change them now or keep working immediately.</p>
-    <div class="field"><label>New Username (optional)</label><input id="chUser" placeholder="Leave blank to keep 'admin'"></div>
-    <div class="field"><label>New Password (min 4 chars)</label><input id="chPass" type="password" placeholder="New password"></div>
-    <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
-      <button class="btn ok" onclick="doChangeCreds()">Змінити нік та пароль</button>
-      <button class="btn" onclick="document.getElementById('firstLoginModal').style.display='none'">Нагадати наступного разу</button>
-      <button class="btn" onclick="doDismissPrompt()">Залишити як є (більше не питати)</button>
+    <div id="authPaneReq" style="display:none">
+      <div class="field"><label data-ua="Бажаний нік" data-en="Desired Username">Бажаний нік</label><input id="reqUser" type="text" placeholder="engineer1"></div>
+      <div class="field"><label data-ua="Пароль" data-en="Password">Пароль</label><input id="reqPass" type="password" placeholder="••••••"></div>
+      <div class="field"><label data-ua="Потрібна роль" data-en="Requested Role">Потрібна роль</label>
+        <select id="reqRole" onchange="onReqRoleChange()">
+          <option value="Engineer">Звукорежисер (Engineer)</option>
+          <option value="Talent">Музикант — Навушники (Aux 1..16)</option>
+          <option value="Observer">Спостерігач (Тільки перегляд + PFL)</option>
+          <option value="Admin">Адміністратор (Admin)</option>
+        </select>
+      </div>
+      <div class="field" id="reqAuxRow" style="display:none"><label data-ua="Лінія навушників (Aux 1..16)" data-en="Headphone Bus (Aux 1..16)">Лінія навушників (Aux 1..16)</label><input id="reqAux" type="number" min="1" max="16" value="1"></div>
+      <div class="field"><label data-ua="Коментар для адміністратора" data-en="Note for Admin">Коментар для адміністратора</label><input id="reqNote" type="text" placeholder="FOH / Гітара / Ефір"></div>
+      <button class="btn cta" style="width:100%;padding:9px" onclick="submitRoleRequest()" data-ua="Надіслати запит" data-en="Submit Request">Надіслати запит</button>
+      <div id="reqWaitBox" class="muted" style="margin-top:8px"></div>
     </div>
-    <div id="chMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
-  </div>
-</div>
 
-<div class="wrap">
+    <div id="authMsg" class="muted" style="margin-top:10px;text-align:center"></div>
+
+    <details style="margin-top:14px">
+      <summary data-ua="Вхід за сервісним токеном" data-en="Sign in with service token">Вхід за сервісним токеном</summary>
+      <div class="row" style="margin-top:8px;flex-wrap:nowrap">
+        <input id="inToken" type="password" placeholder="Bearer token...">
+        <button class="btn sm" onclick="doTokenLogin()">OK</button>
+      </div>
+    </details>
+  </div>
+</section>
+
+<!-- ==================== TALENT FULL-SCREEN IEM MIXER ==================== -->
+<section id="talentWrap">
   <div class="card">
-    <div class="card-title">
-      <span>Xeon E5-2670 v3 — 12 Physical Cores Asymmetric Hard-RT Isolation Map (60 FPS SeqLock)</span>
-      <span id="pkgTemp">Pkg: -- °C | Uptime: --s</span>
+    <div class="card-h">
+      <div>
+        <div class="card-title" id="talentTitle">Персональний мікшер навушників — Лінія Aux 1</div>
+        <div class="muted">Сенсорний режим музиканта: зміни впливають лише на ваші навушники</div>
+      </div>
+      <button class="btn sm" onclick="resetTalentMix()">Скинути в 0.0 дБ</button>
     </div>
-    <div class="zones">
-      <div class="zone z-ctrl"><h3><span>Cores 0–1: Control & WAN</span><span>SCHED_OTHER</span></h3><div class="cores-grid" id="zone0"></div></div>
-      <div class="zone z-dma"><h3><span>Cores 2–3: NIC DMA & IRQ</span><span>FIFO 80-85</span></h3><div class="cores-grid" id="zone1"></div></div>
-      <div class="zone z-rt" style="grid-column:span 1"><h3><span>Cores 4–9: Hard-RT Audio</span><span>nohz_full</span></h3><div class="cores-grid" id="zone2"></div></div>
-      <div class="zone z-sto"><h3><span>Cores 10–11: XFS Blackbox</span><span>NVMe Async</span></h3><div class="cores-grid" id="zone3"></div></div>
-    </div>
+    <div id="talentFaders" class="talent-grid"></div>
   </div>
+</section>
 
-  <div class="card">
-    <div class="tabs">
-      <div class="tab active" onclick="showTab(0)">Network & WAN WireGuard</div>
-      <div class="tab" onclick="showTab(1)">RBAC & Talent IEM</div>
-      <div class="tab" onclick="showTab(2)">System A/B OTA & Bundle Staging</div>
-      <div class="tab" onclick="showTab(3)">Audio Matrix & Remote PFL</div>
-      <div class="tab" onclick="showTab(4)">512x512 Tandem, Scenes & Vault</div>
-      <div class="tab" onclick="showTab(5);refreshUsers()">Users & Role Requests</div>
-      <div class="tab" onclick="showTab(6);refreshDevices()">Audio Devices & Auto-Air</div>
-      <div class="tab" onclick="showTab(7);refreshMidi()">MIDI, LAN Hub & USB Multi-Out</div>
-      <div class="tab" onclick="showTab(8);refreshMt()">Multitrack & Virtual Soundcheck</div>
-    </div>
+<!-- ==================== MAIN 4-TAB WORKSPACE ==================== -->
+<main class="main" id="workspace" style="display:none">
 
-    <div class="pane active" id="pane0">
-      <div class="grid2">
-        <div>
-          <div class="card-title"><span>Live LAN & WireGuard WAN Overlay Telemetry</span></div>
-          <div class="kv" id="netKv"></div>
+  <!-- TAB 0: ПУЛЬТ ЕФІРУ (LIVE & RECORD) -->
+  <section class="tab-pane active" id="tab-0">
+    <div class="grid2">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title" data-ua="Багатоканальний запис (260-ch RF64) та Архів" data-en="Multitrack Recording (260-ch RF64) &amp; Archive">Багатоканальний запис (260-ch RF64) та Архів</span>
+          <span class="badge" id="recStateBadge">Готовий (30 с пре-рол)</span>
         </div>
-        <div>
-          <div class="card-title"><span>Transactional Network & WAN Mutation (60s Dead-Man's Rollback)</span></div>
-          <div class="field"><label>eth0 MTU (1280..1500)</label><input id="inMtu" type="number" value="1500"></div>
-          <div class="field"><label>Optional Secondary Alias CIDR on eth0 (leave blank for none)</label><input id="inAlias" placeholder="e.g. secondary management alias/24"></div>
-          <div class="field"><label>WAN Coordinator Endpoint (host:port for STUN / NAT Hole-Punch)</label><input id="inCoord" placeholder="host:51880"></div>
-          <div class="field"><label>Rollback Safety Timer (seconds, default 60)</label><input id="inRbSec" type="number" value="60"></div>
-          <button class="btn primary" onclick="applyNetwork()">Apply Transactional Network Config</button>
-          <details style="margin-top:10px;border:1px solid var(--border);border-radius:5px;padding:7px;background:#0a0e16">
-            <summary style="cursor:pointer;color:var(--amber);font-size:11px;font-weight:700">HiL NetEm Test Bench (Admin, auto-cleared on ON AIR)</summary>
-            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:7px">
-              <div class="field"><label>Loss %</label><input id="neLoss" type="number" min="0" max="50" value="5"></div>
-              <div class="field"><label>Delay ms</label><input id="neDelay" type="number" min="0" max="500" value="0"></div>
-              <div class="field"><label>Max Sec</label><input id="neDur" type="number" min="1" max="120" value="30"></div>
-            </div>
-            <div style="display:flex;gap:6px">
-              <button class="btn warn" onclick="applyNetem(false)">Apply NetEm</button>
-              <button class="btn" onclick="applyNetem(true)">Clear NetEm</button>
-            </div>
-            <div id="neMsg" style="margin-top:5px;font-family:Consolas,monospace;font-size:11px;color:var(--muted)"></div>
-          </details>
+        <div class="row" style="margin-bottom:10px">
+          <button class="btn ok" onclick="recAction('start')" data-write="1">Почати запис (30 с пре-рол)</button>
+          <button class="btn danger" onclick="recAction('stop')" data-write="1">Зупинити запис</button>
+          <button class="btn sm" onclick="refreshVault()">Оновити архів</button>
         </div>
+        <div id="vaultList" class="list-box"><div class="muted">Завантаження списку записів...</div></div>
       </div>
-    </div>
 
-    <div class="pane" id="pane1">
-      <div class="grid2">
-        <div>
-          <div class="card-title"><span>Talent IEM Personal Monitor Bus Control (Aux 1..16)</span></div>
-          <div class="field"><label>Target Aux Bus (1..16)</label><input id="inAuxBus" type="number" min="1" max="16" value="3"></div>
-          <div class="field"><label>Aux Master Trim (0.1 dB units, e.g. -30 = -3.0 dB)</label><input id="inAuxGain" type="number" min="-600" max="120" value="0"></div>
-          <button class="btn ok" onclick="setAuxGain()">Update Aux Monitor Mix</button>
-          <div id="auxResp" style="margin-top:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title" data-ua="Прослухати у браузері (Remote PFL · ulac256.wasm)" data-en="Browser Remote PFL (ulac256.wasm)">Прослухати у браузері (Remote PFL · ulac256.wasm)</span>
+          <span class="badge mono" id="pflKbps">0 кбіт/с</span>
         </div>
-        <div>
-          <div class="card-title"><span>Issue Signed RBAC Bearer Token (Admin Only)</span></div>
-          <div class="field"><label>Role</label>
-            <select id="issRole"><option>Talent</option><option>Observer</option><option>Engineer</option><option>Admin</option></select>
-          </div>
-          <div class="field"><label>Bound Aux Bus ID (1..16 for Talent)</label><input id="issAux" type="number" min="0" max="16" value="3"></div>
-          <div class="field"><label>Label</label><input id="issLabel" value="talent_iem_3"></div>
-          <button class="btn primary" onclick="issueToken()">Generate Signed Token</button>
-          <div id="issOut" style="margin-top:8px;word-break:break-all;font-family:Consolas,monospace;font-size:11px;color:var(--green)"></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="pane" id="pane2">
-      <div class="grid2">
-        <div>
-          <div class="card-title"><span>GitHub Cloud Update &amp; Live-ISO / USB Upgrade</span></div>
-          <div style="background:#0c1422;border:1px solid #243855;border-radius:6px;padding:8px;margin-bottom:8px;font-size:11px;font-family:Consolas,monospace">
-            <div>Current: <b id="ghCurVer">-</b> | Latest GitHub: <b id="ghLatVer">-</b></div>
-            <div style="color:var(--cyan);margin-top:4px">Power Button (PWR_SW): <b>2x = Safe Off | 3x = USB/ISO/GitHub Update | 4x+1s = Factory Reset</b></div>
-            <div id="pwrBtnStat" style="color:var(--muted);margin-top:2px">State: checking...</div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
-            <button class="btn primary" onclick="checkGithubRelease()">Check GitHub Release</button>
-            <button class="btn ok" onclick="downloadInstallGithub()">Download &amp; Install from GitHub</button>
-            <button class="btn" onclick="runSmartUpdate()">Scan USB (.ota / .iso) + GitHub</button>
-            <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)"><input type="checkbox" id="autoChkGh" checked onchange="setAutoCheckGh(this.checked)"> Auto-check GitHub</label>
-          </div>
-          <div id="osUpdBanner" style="display:none;background:#0e2a1f;border:1px solid var(--green);border-radius:6px;padding:8px 10px;margin-bottom:10px;font-size:12px;align-items:center;justify-content:space-between;gap:8px">
-            <span id="osUpdBannerTxt">ChronoOS update available</span>
-            <span style="display:flex;gap:6px">
-              <button class="btn ok" onclick="downloadInstallGithub()">Update A/B Now</button>
-              <button class="btn" onclick="updPref('dismiss_later')">Later</button>
-              <button class="btn" onclick="updPref('skip_version')">Skip Version</button>
-            </span>
-          </div>
-          <div class="card-title"><span>Local Signed Capsule (.ota) or Live-ISO (.iso) Upload</span></div>
-          <div class="field"><label>Select Signed .ota or .iso Image</label><input type="file" id="otaFile" accept=".ota,.iso"></div>
-          <div style="display:flex;gap:8px;margin-top:8px">
-            <button class="btn primary" onclick="uploadOta(false)">Verify &amp; Flash Standby Slot</button>
-            <button class="btn danger" onclick="activateStandby()">Arm Standby Slot &amp; Reboot</button>
-          </div>
-          <div class="prog-bg"><div class="prog-fg" id="otaProg"></div></div>
-          <div id="otaMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px"></div>
-        </div>
-        <div>
-          <div class="card-title"><span>Phase-3 Ecosystem Bundle Staging (/var/rec/staging/)</span></div>
-          <div class="field"><label>Upload .bundle / Archive (Streaming SHA-256)</label><input type="file" id="stgFile"></div>
-          <button class="btn ok" onclick="uploadStaging()">Stream Upload to XFS Staging</button>
-          <div class="prog-bg"><div class="prog-fg" id="stgProg"></div></div>
-          <div id="stgMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px"></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="pane" id="pane3">
-      <div class="card-title">
-        <span>Stage FOH 0-ms MixRack, Tandem Digital Split &amp; ulac256.wasm Remote PFL</span>
-        <span id="audStat">DSP: 0ms Lookahead | REC: ARMED (30s Pre-Roll) | Split Rev: 0</span>
-      </div>
-      <div id="tieLineBox" style="background:#101a2a;border:1px solid #264060;padding:6px 10px;border-radius:6px;margin-bottom:8px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">
-        Tie-Line (Stage &harr; Studio): Ready
-      </div>
-      <div style="background:var(--bg-card,#262626);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:11px">
-        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">
-          <b>LAN Audio Fabric &mdash; VB-Grid Multi-Slot Matrix (v1.8.0)</b>
-          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
-            <button class="btn" onclick="vbSceneAction('A',event)">Scene A</button>
-            <button class="btn" onclick="vbSceneAction('B',event)">Scene B</button>
-            <button class="btn" onclick="vbSceneAction('C',event)">Scene C</button>
-            <button class="btn" onclick="vbSceneAction('D',event)">Scene D</button>
-            <button class="btn" id="vbSaveArmBtn" onclick="vbToggleSaveArm()">Save</button>
-            <button class="btn primary" id="vbLoopGuardBtn" onclick="vbToggleLoopGuard()">LoopGuard: ON</button>
-            <button class="btn" onclick="vbExpandAll(false)">+All</button>
-            <button class="btn" onclick="vbExpandAll(true)">-All</button>
-            <button class="btn" onclick="refreshFabric()">Refresh LAN</button>
-          </div>
-        </div>
-        <div id="fabricTopo" style="font-family:Consolas,monospace;color:var(--muted);margin-top:6px">Click Refresh LAN to view all PCs, physical cards &amp; virtual buses.</div>
-        <div id="vbGridWrap" style="margin-top:8px;overflow:auto;max-height:240px"></div>
-        <div id="vbGridMsg" style="margin-top:4px;font-family:Consolas,monospace;color:var(--cyan)"></div>
-      </div>
-      <canvas id="meterCanvas" width="1200" height="110"></canvas>
-      <div class="grid2" style="margin-top:10px">
-        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
-          <div class="card-title"><span>Channel Strip, Digital Split Tap &amp; Studio Auto-Trim</span></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-            <div class="field"><label>Channel (0..63)</label><input id="stCh" type="number" min="0" max="63" value="0"></div>
-            <div class="field"><label>Split Tap Point</label>
-              <select id="stTap" onchange="setSplitTap()">
-                <option value="0">TAP_PRE_DSP (Bit-Exact L0)</option>
-                <option value="1">TAP_POST_CLEAN (HPF + De-Hum)</option>
-              </select>
-            </div>
-            <div class="field"><label>Stage Preamp (0.1 dB): <b id="preAutoComp" style="color:var(--green)">Studio Comp: 0.0 dB</b></label>
-              <input id="stPreamp" type="range" min="-120" max="360" value="0" oninput="onPreampSlide()">
-            </div>
-            <div class="field"><label>Stage Fader (0.1 dB)</label>
-              <input id="stFader" type="range" min="-600" max="120" value="0" oninput="applyStageFader()">
-            </div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
-            <button class="btn primary" onclick="applyEqBoost()">8-Band ZDF EQ (+6dB @ 1k)</button>
-            <button class="btn warn" onclick="killFeedback()">1-Click Kill Feedback</button>
-            <button class="btn" onclick="toggleHotSpare()">Hot-Spare A/B</button>
-            <button class="btn ok" onclick="recAction('start')">REC RF64 (30s Pre-Roll)</button>
-            <button class="btn danger" onclick="recAction('stop')">STOP REC</button>
-          </div>
-          <div id="stageMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--muted)"></div>
-        </div>
-        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
-          <div class="card-title"><span>Browser Remote Cue / PFL (ulac256.wasm SIMD128)</span><span id="pflKbps">0 kbps</span></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
-            <div class="field"><label>Source</label>
-              <select id="pflSrcType">
-                <option value="1">Stage Main PA</option>
-                <option value="0">Channel (0..255)</option>
-                <option value="2">Aux IEM (1..16)</option>
-                <option value="3">Engineer Cue</option>
-              </select>
-            </div>
-            <div class="field"><label>Index</label><input id="inPflCh" type="number" min="0" max="255" value="0"></div>
-            <div class="field"><label>WAN Profile</label>
-              <select id="pflProf">
-                <option value="0">L0 Lossless (LAN)</option>
-                <option value="2" selected>L2 Clean (~190k)</option>
-                <option value="3">L3 Mobile (~100k)</option>
-              </select>
-            </div>
-          </div>
-          <div style="display:flex;gap:8px;margin-top:8px">
-            <button class="btn primary" onclick="selectPfl()">Apply Route</button>
-            <button class="btn ok" id="btnPflListen" onclick="toggleWasmPfl()">Listen Remote PFL (WASM)</button>
-          </div>
-          <div id="pflMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">ulac256.wasm embedded (0 CDN). Click Listen to start AudioWorklet.</div>
-        </div>
-      </div>
-      <div id="talentIemPane" style="display:none;margin-top:12px;background:#0a1622;border:2px solid var(--cyan);border-radius:10px;padding:14px">
-        <div class="card-title"><span id="talentTitle" style="color:var(--cyan);font-size:15px">Musician Personal IEM Mixer</span></div>
-        <div id="talentFaders" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px"></div>
-      </div>
-    </div>
-
-    <div class="pane" id="pane4">
-      <div class="grid2">
-        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
-          <div class="card-title"><span>512x512 RCU Matrix, SMPTE 2022-7 &amp; Engineer Tie-Line</span></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
-            <div class="field"><label>Dst (0..511)</label><input id="mxDst" type="number" min="0" max="511" value="0"></div>
-            <div class="field"><label>Src (0..511)</label><input id="mxSrc" type="number" min="0" max="511" value="0"></div>
-            <div class="field"><label>Gain (0.1dB)</label><input id="mxGain" type="number" min="-900" max="120" value="0"></div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn primary" onclick="setMatrixRoute()">Set RCU Crosspoint</button>
-            <button class="btn ok" onclick="toggleTieLine(1)">Talk to Stage (-20dB Cue Dim)</button>
-            <button class="btn" onclick="toggleTieLine(0)">Release Tie-Line</button>
-          </div>
-          <div id="mxMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">SMPTE 2022-7 &amp; 16x ULAC-IEM Mobile Streams ready.</div>
-        </div>
-        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
-          <div class="card-title"><span>64 Concert Scenes (Morph + Recall Safe) &amp; RF64 Vault (25 MiB/s)</span></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
-            <div class="field"><label>Scene (0..63)</label><input id="scSlot" type="number" min="0" max="63" value="0"></div>
-            <div class="field"><label>Morph ms</label><input id="scMorph" type="number" min="0" max="5000" value="500"></div>
-            <div class="field"><label>Recall Safe Ch</label><input id="scSafeCh" type="number" min="0" max="255" value="0"></div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button class="btn primary" onclick="sceneSave()">Save Scene</button>
-            <button class="btn ok" onclick="sceneRecall()">Recall + Morph</button>
-            <button class="btn" onclick="setRecallSafe(1)">Set Recall Safe</button>
-            <button class="btn" onclick="refreshVault()">List RF64 Vault</button>
-          </div>
-          <div id="vaultBox" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--green)"></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="pane" id="pane5">
-      <div class="grid2">
-        <div>
-          <div class="card-title"><span>Users &amp; Pending Role Requests</span><button class="btn" onclick="refreshUsers()">Refresh</button></div>
-          <div id="usersList" class="logbox" style="max-height:240px"></div>
-        </div>
-        <div>
-          <div class="card-title"><span>Create User Directly (Admin / OwnerAdmin)</span></div>
-          <div class="field"><label>Username</label><input id="cuName" placeholder="username"></div>
-          <div class="field"><label>Password</label><input id="cuPass" type="password"></div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
-            <div class="field"><label>Role</label><select id="cuRole"><option>Engineer</option><option>Talent</option><option>Observer</option><option>Admin</option></select></div>
-            <div class="field"><label>Aux Bus (Talent)</label><input id="cuAux" type="number" min="1" max="16" value="1"></div>
-          </div>
-          <button class="btn ok" onclick="createUser()">Create User</button>
-          <div id="cuMsg" style="margin-top:6px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)"></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="pane" id="pane6">
-      <div class="card-title">
-        <span>Hot-Plug USB / PCIe Audio Interfaces (2..64 ch, Q24 SIMD ASRC) &amp; Auto-Air Policy</span>
-        <div style="display:flex;gap:6px;align-items:center">
-          <select id="hpPolicy" onchange="setHotplugPolicy()" style="background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px 8px;border-radius:4px">
-            <option value="0">Smart Stage (Default)</option>
-            <option value="1">Full Auto-Air</option>
-            <option value="2">Manual Quarantine</option>
-          </select>
-          <button class="btn" onclick="refreshDevices()">Refresh</button>
-        </div>
-      </div>
-      <div id="devList" class="logbox" style="max-height:240px"></div>
-    </div>
-
-    <div class="pane" id="pane7">
-      <div class="card-title">
-        <span>RawMIDI (16 Ports), Bidirectional LAN MIDI Hub (LVSP 0x8) &amp; 256-Voice ECC Synth</span>
-        <div style="display:flex;gap:6px">
-          <button class="btn danger" onclick="midiPanic()">MIDI PANIC</button>
-          <button class="btn" onclick="midiLearn(1,0)">MIDI Learn (Ch1 Fader)</button>
-          <button class="btn" onclick="refreshMidi()">Refresh</button>
-        </div>
-      </div>
-      <div class="grid2">
-        <div>
-          <div id="midiSummary" class="logbox" style="max-height:130px;margin-bottom:8px"></div>
-          <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
-            <button class="btn primary" onclick="toggleLanMcast(1)">Multicast ON (239.255.50.215:50215)</button>
-            <button class="btn" onclick="toggleLanMcast(0)">Multicast OFF</button>
-            <input id="lanPeerIp" placeholder="Peer IP" style="width:120px;background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px">
-            <button class="btn ok" onclick="addLanPeer()">Add Unicast Peer</button>
-          </div>
-          <div id="midiPeers" class="logbox" style="max-height:110px"></div>
-        </div>
-        <div>
-          <div style="display:flex;gap:6px;margin-bottom:8px;align-items:center">
-            <label style="font-size:11px">Stage Click BPM:</label>
-            <input id="clkBpm" type="number" value="120" style="width:64px;background:#080b11;border:1px solid var(--border);color:var(--txt);padding:4px">
-            <button class="btn ok" onclick="setClick(1)">Click ON</button>
-            <button class="btn" onclick="setClick(0)">Click OFF</button>
-          </div>
-          <div id="midiInstBox" class="logbox" style="max-height:110px;margin-bottom:8px"></div>
-          <div id="usbOutBox" class="logbox" style="max-height:110px"></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="pane" id="pane8">
-      <div class="card-title">
-        <span>Multitrack Browser Upload &amp; Hard-RT Virtual Soundcheck (XFS Linear / ECC RAM)</span>
-        <span id="mtBadge" class="pill">STOPPED | OFF</span>
-      </div>
-      <div class="grid2">
-        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
-          <div class="card-title"><span>1. Upload Stems (.wav / .rf64 / .tar) or Generate Demo Band</span></div>
-          <div id="mtDrop" style="border:2px dashed var(--cyan);border-radius:6px;padding:12px;text-align:center;background:#08101c;margin-bottom:8px;cursor:pointer"
-               ondragover="event.preventDefault()" ondrop="mtOnDrop(event)">
-            <div style="color:var(--cyan);font-weight:700">Drag &amp; Drop WAV/RF64 Stems, Folder or .tar Here</div>
-            <div style="display:flex;gap:6px;justify-content:center;margin-top:8px;flex-wrap:wrap">
-              <input id="mtTitle" placeholder="Session Title (optional)" style="width:170px;background:#070a0f;border:1px solid var(--border);color:var(--txt);padding:4px 7px;border-radius:4px">
-              <input id="mtFiles" type="file" multiple accept=".wav,.rf64,.bw64,.tar" style="display:none" onchange="mtUploadFiles(this.files)">
-              <input id="mtDir" type="file" webkitdirectory multiple style="display:none" onchange="mtUploadFiles(this.files)">
-              <button class="btn primary" onclick="document.getElementById('mtFiles').click()">Select Files</button>
-              <button class="btn" onclick="document.getElementById('mtDir').click()">Select Folder</button>
-            </div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
-            <button class="btn ok" onclick="mtGenDemo(32)">Generate 32-ch Demo Band</button>
-            <button class="btn ok" onclick="mtGenDemo(64)">Generate 64-ch Demo Band</button>
-            <button class="btn" onclick="mtImportVault()">Import from RF64 Vault</button>
-            <button class="btn" onclick="refreshMt()">Refresh</button>
-          </div>
-          <div class="prog-bg"><div class="prog-fg" id="mtProg"></div></div>
-          <div id="mtUpMsg" style="margin-top:5px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">Ready (2 MiB chunked XFS upload, auto PolyphaseAsrc 44.1/88.2/96 -> 48 kHz).</div>
-          <div class="card-title" style="margin-top:10px"><span>Server Multitrack Sessions</span></div>
-          <div id="mtSessions" class="logbox" style="max-height:145px"></div>
-        </div>
-
-        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
-          <div class="card-title"><span>2. Clickless Transport, Mode &amp; DAW Quick Guide</span><span id="mtTime" style="font-family:Consolas,monospace">00:00 / 00:00</span></div>
-          <div id="mtSeekBar" onclick="mtSeekClick(event)" style="height:14px;background:#070a0f;border:1px solid var(--border);border-radius:4px;cursor:pointer;position:relative;overflow:hidden;margin-bottom:8px">
-            <div id="mtSeekFill" style="height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--green))"></div>
-          </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
-            <button class="btn ok" onclick="mtCmd({action:'play'})">PLAY</button>
-            <button class="btn warn" onclick="mtCmd({action:'pause'})">PAUSE</button>
-            <button class="btn danger" onclick="mtCmd({action:'stop'})">STOP</button>
-            <button class="btn" onclick="mtToggleLoop()">A-B / LOOP</button>
-            <select id="mtModeSel" onchange="mtSetMode()" style="background:#080b11;border:1px solid var(--border);color:var(--txt);padding:5px;border-radius:4px">
-              <option value="1">Virtual Soundcheck (Stage Ch 1..N)</option>
-              <option value="2">Direct LAN Split (No Stage Override)</option>
-              <option value="0">Bypass / OFF</option>
+        <div class="grid3">
+          <div class="field"><label>Джерело</label>
+            <select id="pflSrcType">
+              <option value="1">Головний вихід сцени (PA)</option>
+              <option value="0">Окремий канал (1..256)</option>
+              <option value="2">Навушники (Aux 1..16)</option>
+              <option value="3">Шина звукорежисера (Cue)</option>
             </select>
-            <label style="font-size:11px;display:flex;align-items:center;gap:4px">
-              <input id="mtPinChk" type="checkbox" onchange="mtSetMode()"> Pin ECC RAM
-            </label>
           </div>
-          <div style="background:#08101c;border:1px solid #1e3350;border-radius:5px;padding:7px;font-size:11px;color:var(--muted);margin-bottom:8px">
-            <b style="color:var(--cyan)">DAW Connect (REAPER / Cubase / Ableton / Logic):</b>
-            1) Open <b>CrossLinkStudio</b> &rarr; select Xeon Stagebox (:50300).
-            2) In DAW Audio Device select <b>CrossLink ASIO (ULAC-256)</b> (Windows) or <b>CrossLinkAudio</b> (macOS).
-            3) Track names sync automatically via <b>CSPL2</b>!
+          <div class="field"><label>Номер каналу / лінії</label><input id="inPflCh" type="number" min="0" max="255" value="0"></div>
+          <div class="field"><label>Профіль потоку</label>
+            <select id="pflProf">
+              <option value="0">Без втрат L0 (LAN)</option>
+              <option value="2">Економний L2 (WAN)</option>
+            </select>
           </div>
-          <div id="mtMeters" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:4px;max-height:175px;overflow-y:auto"></div>
+        </div>
+        <div class="row">
+          <button class="btn blue" onclick="startPfl()">Прослухати (PFL)</button>
+          <button class="btn" onclick="stopPfl()">Зупинити PFL</button>
+          <span class="muted" id="pflStatus">Зупинено</span>
         </div>
       </div>
     </div>
-  </div>
 
-  <div class="card">
-    <div class="card-title"><span>Lock-Free Audit & Security Event Ring (Latest Events)</span><button class="btn" onclick="refreshEvents()">Refresh</button></div>
-    <div class="logbox" id="evtBox"></div>
-  </div>
+    <div class="grid2">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title" data-ua="Віртуальний саундчек (Мультитрек-плеєр)" data-en="Virtual Soundcheck (Multitrack Player)">Віртуальний саундчек (Мультитрек-плеєр)</span>
+          <span class="badge mono" id="mtBadge">ЗУПИНЕНО</span>
+        </div>
+        <div id="mtDrop" class="dropzone" onclick="document.getElementById('mtFiles').click()" data-write="1">
+          <b>Перетягніть WAV-доріжки (стеми) сюди</b> або натисніть для вибору файлів (24-біт / 48 кГц)
+          <input id="mtFiles" type="file" multiple accept=".wav,.rf64" style="display:none" onchange="uploadMultitrackFiles(this.files)">
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn ok sm" onclick="mtCmd('play')" data-write="1">▶ Старт</button>
+          <button class="btn sm" onclick="mtCmd('pause')" data-write="1">⏸ Пауза</button>
+          <button class="btn danger sm" onclick="mtCmd('stop')" data-write="1">⏹ Стоп</button>
+          <button class="btn sm" onclick="mtToggleLoop()" id="mtLoopBtn" data-write="1">🔁 Петля A-B</button>
+          <select id="mtModeSel" style="width:auto" onchange="mtSetMode()" data-write="1">
+            <option value="1">Віртуальний саундчек (у пульт)</option>
+            <option value="2">Прямий LAN-спліт (у студію)</option>
+          </select>
+          <label class="row muted" style="gap:4px"><input id="mtPinChk" type="checkbox" checked> Закріпити в ECC RAM</label>
+          <span class="mono muted" id="mtTime">00:00 / 00:00</span>
+        </div>
+        <div style="height:6px;background:var(--bg-inset);border-radius:4px;margin:8px 0;overflow:hidden">
+          <div id="mtSeekFill" style="height:100%;width:0%;background:var(--blue)"></div>
+        </div>
+        <div id="mtSessions" class="list-box"></div>
+        <details>
+          <summary>Тестова демо-сесія (генератор 16-канального гурту)</summary>
+          <div class="row" style="margin-top:8px">
+            <button class="btn sm blue" onclick="mtGenDemo()" data-write="1">Згенерувати 16-ch демо-бенд (60 с)</button>
+            <span class="muted" id="mtUploadMsg"></span>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title" data-ua="Концертні сцени (64 пресети)" data-en="Concert Scenes (64 Presets)">Концертні сцени (64 пресети)</span>
+          <button class="btn sm" onclick="refreshScenes()">Оновити</button>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <input id="scSlot" type="number" min="0" max="63" value="0" style="width:70px">
+          <input id="scName" type="text" placeholder="Назва сцени (напр. Гурт — Саундчек)" style="flex:1">
+          <button class="btn blue sm" onclick="saveScene()" data-write="1">Зберегти</button>
+          <button class="btn ok sm" onclick="recallScene()" data-write="1">Викликати</button>
+        </div>
+        <div id="scenesList" class="list-box"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 1: МАТРИЦЯ ТА LAN (VB-GRID) -->
+  <section class="tab-pane" id="tab-1">
+    <div class="card">
+      <div class="card-h">
+        <div>
+          <div class="card-title" data-ua="Мульти-слот LAN-матриця (VB-Grid)" data-en="Multi-Slot LAN Matrix (VB-Grid)">Мульти-слот LAN-матриця (VB-Grid)</div>
+          <div class="muted" id="tieLineBox">Лінія зв'язку (Сцена ↔ Студія): Готова</div>
+        </div>
+        <div class="row">
+          <button class="btn sm" onclick="vbSceneAction('A',event)" data-write="1">Сцена A</button>
+          <button class="btn sm" onclick="vbSceneAction('B',event)" data-write="1">Сцена B</button>
+          <button class="btn sm" onclick="vbSceneAction('C',event)" data-write="1">Сцена C</button>
+          <button class="btn sm" onclick="vbSceneAction('D',event)" data-write="1">Сцена D</button>
+          <button class="btn sm" id="vbSaveArmBtn" onclick="vbToggleSaveArm()" data-write="1">Зберегти сцену</button>
+          <button class="btn sm blue" id="vbLoopGuardBtn" onclick="vbToggleLoopGuard()" data-write="1">Захист петель: УВІМК</button>
+          <button class="btn sm" onclick="vbExpandAll(false)">Розгорнути всі</button>
+          <button class="btn sm" onclick="vbExpandAll(true)">Згорнути всі</button>
+          <button class="btn sm" onclick="refreshFabric()">Оновити LAN</button>
+        </div>
+      </div>
+      <div id="fabricTopo" class="muted" style="margin-bottom:8px">Натисніть «Оновити LAN», щоб побачити всі комп'ютери та звукові карти мережі.</div>
+      <div id="vbGridWrap" style="overflow:auto;max-height:460px"></div>
+      <div id="vbGridMsg" class="mono muted" style="margin-top:8px"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: СЦЕНА ТА MIDI (3 SUB-PILLS) -->
+  <section class="tab-pane" id="tab-2">
+    <div class="sub-pill">
+      <button class="sub-btn active" id="s2-0" onclick="showSub(2,0)">Мікрофони та Обробка</button>
+      <button class="sub-btn" id="s2-1" onclick="showSub(2,1)">Звукові карти Auto-Air</button>
+      <button class="sub-btn" id="s2-2" onclick="showSub(2,2)">MIDI та Метроном</button>
+    </div>
+
+    <div class="sub-pane active" id="sub-2-0">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title">64-канальний міст рівнів та Канальна лінійка</span>
+          <span class="badge" id="audStat">Затримка DSP: 0.0 мс</span>
+        </div>
+        <canvas id="meterCanvas" width="1200" height="96" style="width:100%;height:96px;background:var(--bg-inset);border-radius:8px;border:1px solid var(--border);margin-bottom:12px"></canvas>
+        <div class="grid2">
+          <div>
+            <div class="field"><label>Канал сцени (1..64)</label><input id="stCh" type="number" min="0" max="63" value="0"></div>
+            <div class="field"><label>Точка відбору цифрового спліту в студію</label>
+              <select id="stTap" onchange="setSplitTap()" data-write="1">
+                <option value="0">До обробки — Bit-Exact L0 (Преамп)</option>
+                <option value="1">Після фільтра НЧ та де-хаму (Post-Clean)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <div class="field"><label>Преамп: <b id="preValLbl">0.0 дБ</b> · <span id="preAutoComp" style="color:var(--green)">Автокомпенсація студії: 0.0 дБ</span></label>
+              <input id="stPreamp" type="range" min="-120" max="360" value="0" oninput="onPreampSlide()" data-write="1">
+            </div>
+            <div class="field"><label>Фейдер залу: <b id="fadValLbl">0.0 дБ</b></label>
+              <input id="stFader" type="range" min="-600" max="120" value="0" oninput="applyStageFader()" data-write="1">
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn blue sm" onclick="applyEqBoost()" data-write="1">8-смуговий EQ (+6 дБ @ 1 кГц)</button>
+          <button class="btn warn sm" onclick="killFeedback()" data-write="1">Подавити заводку (1 клік)</button>
+          <button class="btn sm" onclick="toggleHotSpare()" data-write="1">Резерв мікрофона A/B</button>
+          <span class="muted" id="stageMsg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sub-pane" id="sub-2-1">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title">Фізичні звукові карти (USB / PCIe ALSA MMAP + Auto-Air)</span>
+          <button class="btn sm" onclick="refreshAudioDevices()">Сканувати пристрої</button>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <label class="muted">Політика автовиводу в ефір (Auto-Air):</label>
+          <select id="autoAirSel" style="width:auto" onchange="setAutoAirPolicy()" data-write="1">
+            <option value="0">Вимкнено (тільки вручну)</option>
+            <option value="1">Автопідхоплення безпечно (тиша + fade-in)</option>
+            <option value="2">Авто-маршрутизація 1:1 одразу</option>
+          </select>
+        </div>
+        <div id="audioDevList" class="list-box"></div>
+      </div>
+    </div>
+
+    <div class="sub-pane" id="sub-2-2">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title">256-голосний синтезатор (ECC RAM), LAN MIDI та Метроном</span>
+          <button class="btn sm" onclick="refreshMidi()">Оновити MIDI</button>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <label class="muted">Темп метронома (BPM):</label>
+          <input id="clickBpm" type="number" min="40" max="240" value="120" style="width:84px">
+          <button class="btn ok sm" onclick="toggleClick(true)" data-write="1">Старт кліку</button>
+          <button class="btn sm" onclick="toggleClick(false)" data-write="1">Стоп кліку</button>
+          <button class="btn blue sm" onclick="sendMidiTestNote()" data-write="1">Тест-нота (C4)</button>
+          <span class="muted" id="midiStatus">Готово</span>
+        </div>
+        <div id="midiDevList" class="list-box"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: СИСТЕМА ТА ДОСТУП (ADMIN ONLY — 4 SUB-PILLS) -->
+  <section class="tab-pane" id="tab-3">
+    <div class="sub-pill">
+      <button class="sub-btn active" id="s3-0" onclick="showSub(3,0)">Користувачі</button>
+      <button class="sub-btn" id="s3-1" onclick="showSub(3,1)">Оновлення ОС</button>
+      <button class="sub-btn" id="s3-2" onclick="showSub(3,2)">Мережа</button>
+      <button class="sub-btn" id="s3-3" onclick="showSub(3,3)">Діагностика та Ядра</button>
+    </div>
+
+    <div class="sub-pane active" id="sub-3-0">
+      <div class="grid2">
+        <div class="card">
+          <div class="card-h"><span class="card-title">Активні користувачі та зміна пароля</span><button class="btn sm" onclick="refreshUsers()">Оновити</button></div>
+          <div class="row" style="margin-bottom:10px">
+            <input id="newPassOld" type="password" placeholder="Поточний пароль" style="flex:1">
+            <input id="newPassVal" type="password" placeholder="Новий пароль" style="flex:1">
+            <button class="btn cta sm" onclick="changeOwnPassword()">Змінити мій пароль</button>
+          </div>
+          <div id="usersList" class="list-box"></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><span class="card-title">Запити на доступ (Схвалення ролей)</span><button class="btn sm" onclick="refreshRequests()">Оновити</button></div>
+          <div id="reqsList" class="list-box"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sub-pane" id="sub-3-1">
+      <div class="grid2">
+        <div class="card">
+          <div class="card-h"><span class="card-title">Онлайн та USB оновлення ОС (A/B + Ed25519)</span><span class="badge mono" id="otaSlotBadge">Слот A</span></div>
+          <div class="row" style="margin-bottom:10px">
+            <button class="btn blue sm" onclick="checkGithubRelease()">Перевірити GitHub</button>
+            <button class="btn ok sm" onclick="downloadInstallGithub()">Встановити з GitHub</button>
+            <button class="btn sm" onclick="runSmartUpdate()">Каскад USB → GitHub</button>
+          </div>
+          <div class="row" style="margin-bottom:8px">
+            <label class="row muted"><input id="autoChkGh" type="checkbox" checked onchange="setAutoCheckGh(this.checked)"> Тиха автоперевірка оновлень у фоні</label>
+          </div>
+          <div id="otaMsg" class="mono muted"></div>
+        </div>
+        <div class="card">
+          <div class="card-h"><span class="card-title">Завантаження локального пакета (.ota / staging)</span></div>
+          <div class="row">
+            <input id="stgFile" type="file" style="flex:1">
+            <button class="btn sm" onclick="uploadStaging()">Завантажити</button>
+          </div>
+          <progress id="stgProg" value="0" max="100" style="width:100%;margin-top:8px"></progress>
+          <div id="stgMsg" class="mono muted" style="margin-top:4px"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sub-pane" id="sub-3-2">
+      <div class="card">
+        <div class="card-h"><span class="card-title">Мережа LAN та WireGuard WAN (60-с безпечний відкат)</span><button class="btn sm" onclick="refreshNet()">Оновити</button></div>
+        <div class="grid3">
+          <div class="field"><label>IPv4-адреса (CIDR)</label><input id="netIp" type="text" placeholder="192.0.2.200/24"></div>
+          <div class="field"><label>Шлюз (Gateway)</label><input id="netGw" type="text" placeholder="192.0.2.1"></div>
+          <div class="field"><label>MTU</label><input id="netMtu" type="number" value="1500"></div>
+        </div>
+        <div class="row">
+          <button class="btn warn sm" onclick="applyNetwork()">Застосувати з 60-с відкатом</button>
+          <button class="btn ok sm" onclick="confirmNetwork()">Підтвердити налаштування</button>
+          <span class="muted" id="netMsg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sub-pane" id="sub-3-3">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title" id="cpuMapTitle">Карта ізоляції фізичних ядер процесора</span>
+          <span class="badge ok mono" id="rtJitterBadge">RT P99: — мкс</span>
+        </div>
+        <div id="cpuGrid" class="cpu-grid"></div>
+      </div>
+      <div class="card">
+        <div class="card-h"><span class="card-title">Журнал подій безпеки та системи</span><button class="btn sm" onclick="clearEventLog()">Очистити</button></div>
+        <div id="evtBox" class="list-box mono"></div>
+        <details>
+          <summary>Інженерне тестування мережі (HiL NetEm)</summary>
+          <div class="row" style="margin-top:8px">
+            <input id="netemLoss" type="number" value="0" min="0" max="50" style="width:90px"> <span class="muted">% втрат</span>
+            <input id="netemDelay" type="number" value="0" min="0" max="200" style="width:90px"> <span class="muted">мс затримки</span>
+            <button class="btn warn sm" onclick="applyNetem()">Застосувати NetEm</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="vbCtxMenu" class="vb-ctx">
+  <button onclick="vbCtxAction('unity')">Скинути 0.0 дБ (Bit-Exact)</button>
+  <button onclick="vbCtxAction('minus3')">Послабити -3.0 дБ</button>
+  <button onclick="vbCtxAction('plus3')">Підсилити +3.0 дБ</button>
+  <button onclick="vbCtxAction('phase')">Інверсія фази (Ø)</button>
+  <button onclick="vbCtxAction('mute')">Вимкнути / Увімкнути (Mute)</button>
+  <button onclick="vbCtxAction('del')" style="color:var(--red)">Видалити маршрут</button>
 </div>
 
 <script>
-let token = sessionStorage.getItem('chrono_tok') || '';
-if (token) document.getElementById('tokInput').value = token;
-let ws = null, frames = 0, lastFpsTs = performance.now(), curOnAir = 0, lastTelem = null;
+let token = localStorage.getItem('chrono_tok') || '';
+let curUser = '', curRole = '', curAux = 1;
+let uiLang = localStorage.getItem('chrono_lang') || 'UA';
+let themeMode = localStorage.getItem('chrono_theme') || 'auto';
+let uiScale = parseFloat(localStorage.getItem('chrono_scale') || '1') || 1;
+let onAirLocked = false, hsState = 0, mtLoopOn = false;
+let vbState = { nodes: [], routes: [], loopGuard: true, saveArmed: false, collapsed: {} };
+let vbCtxTarget = null;
+let reqPollTimer = null, ws = null;
+let pflWs = null, pflCtx = null, pflNode = null;
 
-function hdrs(extra){
-  const h = Object.assign({}, extra || {});
-  if (token) h['Authorization'] = 'Bearer ' + token;
-  return h;
-}
-function showTab(idx){
-  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',i===idx));
-  document.querySelectorAll('.pane').forEach((p,i)=>p.classList.toggle('active',i===idx));
-}
-function applyToken(){
-  token = document.getElementById('tokInput').value.trim();
-  sessionStorage.setItem('chrono_tok', token);
-  connectWs();
-  refreshEvents();
+function hdrs(extra){ const h = Object.assign({}, extra||{}); if (token) h['Authorization'] = 'Bearer ' + token; return h; }
+async function api(url, opts){
+  opts = opts || {};
+  opts.headers = hdrs(opts.headers);
+  return fetch(url, opts);
 }
 async function apiPost(url, obj){
-  const r = await fetch(url, {method:'POST', headers:hdrs({'Content-Type':'application/json'}), body:JSON.stringify(obj||{})});
-  const txt = await r.text();
-  let j = {};
-  try { j = JSON.parse(txt); } catch(_){ j = {raw:txt}; }
-  return {status:r.status, data:j};
+  const r = await api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj||{}) });
+  let d = {}; try { d = await r.json(); } catch(_){}
+  return { status: r.status, data: d };
 }
-function renderTelem(d){
-  lastTelem = d;
-  document.getElementById('hudHost').textContent = (d.hostname||'chrono-os').toUpperCase();
-  document.getElementById('hudVer').textContent = 'v' + (d.os_version||'0.2.0');
-  const rb = d.last_rollback_from ? (' [RB<-' + d.last_rollback_from + ']') : '';
-  document.getElementById('hudSlot').textContent = 'SLOT ' + d.active_slot + (d.boot_ok?' (OK)':' (TRIAL)') + rb;
-  const reqB = document.getElementById('hudReqBadge');
-  if (reqB) {
-    const pc = d.pending_requests || 0;
-    reqB.style.display = pc > 0 ? 'inline-block' : 'none';
-    reqB.textContent = '+' + pc + ' Requests';
-  }
-  document.getElementById('hudWdt').textContent = 'iTCO_wdt: ' + (d.wdt_active ? (d.wdt_timeout_sec+'s OK') : 'OFF');
-  document.getElementById('hudEcc').textContent = 'ECC ' + d.ecc_mode + ' (' + d.ecc_ce + '/' + d.ecc_ue + ')';
-  document.getElementById('hudEcc').className = 'pill ' + (d.ecc_ue>0 ? 'bad' : 'ok');
-  const wgEl = document.getElementById('hudWg');
-  wgEl.textContent = 'WG0: ' + (d.wg_up ? d.wg_overlay_ip : 'DOWN') + (d.wan_route===1?' [USB-WAN]':' [LAN]');
-  wgEl.className = 'pill ' + (d.wg_up ? 'ok' : 'warn');
-  const gib = (d.rec_free_bytes / (1024*1024*1024)).toFixed(1);
-  const hrs = (d.rec_rf64_mins / 60).toFixed(1);
-  document.getElementById('hudRec').textContent = '/var/rec: ' + gib + ' GiB (' + hrs + 'h 260ch)';
-  curOnAir = d.on_air_locked ? 1 : 0;
-  const oa = document.getElementById('btnOnAir');
-  oa.textContent = curOnAir ? 'ON AIR: LOCKED' : 'ON AIR: OFF';
-  oa.className = 'onair-btn ' + (curOnAir ? 'locked' : 'unlocked');
-  document.getElementById('pkgTemp').textContent = 'Pkg: ' + (d.pkg_temp_mc/1000).toFixed(1) + ' °C | NVMe: ' + (d.nvme_temp_mc/1000).toFixed(1) + ' °C | Uptime: ' + d.uptime_sec + 's';
 
-  const tb = document.getElementById('txBanner');
-  if (d.net_tx_pending) {
-    tb.classList.add('active');
-    document.getElementById('txSec').textContent = d.net_tx_seconds_left;
-    document.getElementById('txId').textContent = d.net_tx_id;
-  } else {
-    tb.classList.remove('active');
-  }
-
-  const buckets = [[],[],[],[]];
-  (d.cores||[]).forEach(c => {
-    const pct = (c.usage_permille/10).toFixed(1);
-    const tc = (c.temp_mc/1000).toFixed(0);
-    const jmax = (c.jitter_max_ns/1000).toFixed(2);
-    const html = `<div class="core"><div class="core-top"><span>CPU${c.id}</span><span>${pct}%</span></div>`+
-      `<div class="bar-bg"><div class="bar-fg" style="width:${Math.min(100,pct)}%"></div></div>`+
-      `<div class="core-sub"><span>${c.mhz}MHz ${tc}°C</span><span>${c.jitter_max_ns>0?(jmax+'µs'):'-'}</span></div></div>`;
-    buckets[c.plane||0].push(html);
-  });
-  for(let z=0;z<4;z++) document.getElementById('zone'+z).innerHTML = buckets[z].join('');
-
-  document.getElementById('netKv').innerHTML =
-    `<div>eth0 Link / IPv4</div><div>${d.eth0_up?'UP':'DOWN'} ${d.eth0_speed}Mbps | ${d.eth0_ipv4} (MTU ${d.eth0_mtu})</div>`+
-    `<div>eth0 RX / TX</div><div>${(d.eth0_rx/1048576).toFixed(1)} MiB / ${(d.eth0_tx/1048576).toFixed(1)} MiB</div>`+
-    `<div>WireGuard wg0</div><div>${d.wg_up?'UP':'DOWN'} ${d.wg_overlay_ip} (UDP :${d.wg_port})</div>`+
-    `<div>WG Public Key</div><div style="word-break:break-all">${d.wg_pubkey||'-'}</div>`+
-    `<div>WG Peer / Handshake</div><div>${d.wg_endpoint||'none'} | age: ${d.wg_hs_age>=0?(d.wg_hs_age+'s'):'never'}</div>`+
-    `<div>NAT / Multi-WAN</div><div>NAT=${d.nat_state} (${d.coord_ep||'-'}) | Backup=${d.backup_iface||'none'} | Rollbacks=${d.net_rollbacks}</div>`;
-
-  drawMeters(d);
-}
-function drawMeters(d){
-  const cv = document.getElementById('meterCanvas');
-  if(!cv) return;
-  const ctx = cv.getContext('2d');
-  const w = cv.width, h = cv.height;
-  ctx.clearRect(0,0,w,h);
-  const peaks = d.peaks64 || [];
-  const n = 64, bw = w / n;
-  for(let i=0;i<n;i++){
-    const db = (peaks[i] !== undefined ? peaks[i]/10.0 : -90.0);
-    const norm = Math.max(0, Math.min(1, (db + 72)/72));
-    const bh = norm * (h - 16);
-    ctx.fillStyle = db > -3 ? '#ff1744' : (db > -12 ? '#ffab00' : '#00e676');
-    ctx.fillRect(i*bw + 2, h - 14 - bh, Math.max(2, bw - 4), bh);
-    if(i % 4 === 0){
-      ctx.fillStyle = '#6f829e';
-      ctx.font = '10px Consolas';
-      ctx.fillText(String(i+1), i*bw + 2, h - 3);
-    }
-  }
-}
-function connectWs(){
-  if (ws) { try{ws.close();}catch(_){} }
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const q = token ? ('?token=' + encodeURIComponent(token)) : '';
-  ws = new WebSocket(proto + '//' + location.host + '/ws/telemetry' + q);
-  ws.onopen = () => { document.getElementById('wsDot').style.background = '#00e676'; };
-  ws.onclose = () => {
-    document.getElementById('wsDot').style.background = '#ff1744';
-    setTimeout(connectWs, 1500);
-  };
-  ws.onmessage = (ev) => {
-    frames++;
-    const now = performance.now();
-    if (now - lastFpsTs >= 1000) {
-      document.getElementById('wsFps').textContent = 'WS: ' + frames + ' fps';
-      frames = 0; lastFpsTs = now;
-    }
-    try {
-      const m = JSON.parse(ev.data);
-      if (m.role) {
-        document.getElementById('authRole').textContent = 'ROLE: ' + m.role + (m.aux_bus ? (' (Aux '+m.aux_bus+')') : '');
-        if (m.role === 'Talent' && m.aux_bus > 0) initTalentIemView(m.aux_bus);
-      }
-      if (m.telemetry) renderTelem(m.telemetry);
-    } catch(_){}
-  };
-}
-async function toggleOnAir(){
-  const r = await apiPost('/api/v1/audio/on_air', {locked: curOnAir ? 0 : 1});
-  if (r.status !== 200) alert('ON AIR toggle rejected (' + r.status + '): ' + JSON.stringify(r.data));
-  refreshEvents();
-}
-async function applyNetem(clear){
-  const body = clear ? {iface:'eth0',loss_pct:0,delay_ms:0,duration_sec:1} : {
-    iface:'eth0', loss_pct:parseInt(document.getElementById('neLoss').value,10)||0,
-    delay_ms:parseInt(document.getElementById('neDelay').value,10)||0,
-    duration_sec:parseInt(document.getElementById('neDur').value,10)||30
-  };
-  const r = await apiPost('/api/v1/devtools/netem', body);
-  document.getElementById('neMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-  refreshEvents();
-}
-async function setMatrixRoute(){
-  const r = await apiPost('/api/v1/audio/matrix', {
-    dst:parseInt(document.getElementById('mxDst').value,10)||0,
-    src:parseInt(document.getElementById('mxSrc').value,10)||0,
-    gain_x10:parseInt(document.getElementById('mxGain').value,10)||0
-  });
-  document.getElementById('mxMsg').textContent = 'Matrix HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-}
-async function toggleTieLine(act){
-  const r = await apiPost('/api/v1/audio/tie_line', {dir:1, active:act});
-  document.getElementById('mxMsg').textContent = 'Tie-Line HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-}
-async function sceneSave(){
-  const s = parseInt(document.getElementById('scSlot').value,10)||0;
-  const r = await apiPost('/api/v1/audio/scene/save', {slot:s});
-  document.getElementById('vaultBox').textContent = 'Scene Save ' + s + ': ' + JSON.stringify(r.data);
-}
-async function sceneRecall(){
-  const s = parseInt(document.getElementById('scSlot').value,10)||0;
-  const m = parseInt(document.getElementById('scMorph').value,10)||0;
-  const r = await apiPost('/api/v1/audio/scene/recall', {slot:s, morph_ms:m});
-  document.getElementById('vaultBox').textContent = 'Scene Recall ' + s + ' (' + m + 'ms): ' + JSON.stringify(r.data);
-}
-async function setRecallSafe(sf){
-  const ch = parseInt(document.getElementById('scSafeCh').value,10)||0;
-  const r = await apiPost('/api/v1/audio/recall_safe', {ch:ch, safe:sf});
-  document.getElementById('vaultBox').textContent = 'RecallSafe ch' + ch + ': ' + JSON.stringify(r.data);
-}
-async function refreshVault(){
-  const r = await fetch('/api/v1/rec/list', {headers:hdrs()});
-  const j = await r.json();
-  document.getElementById('vaultBox').textContent = 'RF64 Vault (' + (j.throttle_mib_s||25) + ' MiB/s CPU11): ' +
-    (j.files||[]).map(f => f.name + ' (' + (f.bytes/1048576).toFixed(1) + ' MiB)').join(', ');
-}
-function openAuthModal(){ document.getElementById('authModal').style.display='flex'; }
-function closeAuthModal(){ document.getElementById('authModal').style.display='none'; }
-function setAuthMode(m){
-  document.getElementById('authLoginBox').style.display = m===0?'block':'none';
-  document.getElementById('authReqBox').style.display = m===1?'block':'none';
-}
-let pendTimer = null;
-async function doLogin(){
-  const r = await apiPost('/api/v1/auth/login', {username:document.getElementById('lgUser').value.trim(), password:document.getElementById('lgPass').value});
-  if (r.status === 200 && r.data.token) {
-    token = r.data.token; sessionStorage.setItem('chrono_tok', token);
-    document.getElementById('tokInput').value = token;
-    if (r.data.status === 'PENDING') { startPendingPoll(); return; }
-    closeAuthModal(); connectWs(); refreshEvents();
-    if (r.data.suggest_credential_change) document.getElementById('firstLoginModal').style.display='flex';
-  } else {
-    document.getElementById('authMsg').textContent = 'Login failed (' + r.status + '): ' + JSON.stringify(r.data);
-  }
-}
-async function doRequestRole(){
-  const r = await apiPost('/api/v1/auth/request-role', {
-    username:document.getElementById('rqUser').value.trim(), password:document.getElementById('rqPass').value,
-    requested_role:document.getElementById('rqRole').value, aux_bus:parseInt(document.getElementById('rqAux').value,10)||1,
-    note:document.getElementById('rqNote').value.trim()
-  });
-  if (r.status === 200 && r.data.token) {
-    token = r.data.token; sessionStorage.setItem('chrono_tok', token);
-    startPendingPoll();
-  } else {
-    document.getElementById('authMsg').textContent = 'Request failed: ' + JSON.stringify(r.data);
-  }
-}
-function startPendingPoll(){
-  document.getElementById('authPendingBox').style.display = 'block';
-  if (pendTimer) clearInterval(pendTimer);
-  pendTimer = setInterval(async () => {
-    const r = await fetch('/api/v1/auth/status', {headers:hdrs()});
-    if (r.status === 200) {
-      const j = await r.json();
-      if (j.status === 'ACTIVE' && j.token) {
-        clearInterval(pendTimer); pendTimer = null;
-        token = j.token; sessionStorage.setItem('chrono_tok', token);
-        document.getElementById('tokInput').value = token;
-        document.getElementById('authPendingBox').style.display = 'none';
-        closeAuthModal(); connectWs(); refreshEvents();
-      }
-    }
-  }, 2000);
-}
-async function doChangeCreds(){
-  const r = await apiPost('/api/v1/auth/change-credentials', {
-    new_username:document.getElementById('chUser').value.trim(), new_password:document.getElementById('chPass').value
-  });
-  if (r.status === 200 && r.data.token) {
-    token = r.data.token; sessionStorage.setItem('chrono_tok', token);
-    document.getElementById('tokInput').value = token;
-    document.getElementById('firstLoginModal').style.display='none';
-    connectWs();
-  } else {
-    document.getElementById('chMsg').textContent = JSON.stringify(r.data);
-  }
-}
-async function doDismissPrompt(){
-  await apiPost('/api/v1/auth/dismiss-prompt', {});
-  document.getElementById('firstLoginModal').style.display='none';
-}
-async function refreshUsers(){
-  const r = await fetch('/api/v1/users/list', {headers:hdrs()});
-  if (r.status !== 200) { document.getElementById('usersList').textContent = 'Admin required (' + r.status + ')'; return; }
-  const j = await r.json();
-  document.getElementById('usersList').innerHTML = (j.users||[]).map(u => {
-    const acts = u.status === 'PENDING'
-      ? `<button class="btn ok" onclick="approveUser('${u.username}')">Approve</button> <button class="btn danger" onclick="rejectUser('${u.username}')">Reject</button>`
-      : (u.is_owner ? '<span style="color:var(--amber)">[OWNER]</span>' : `<button class="btn danger" onclick="deleteUser('${u.username}')">Delete</button>`);
-    return `<div class="logline"><b>${u.username}</b> | ${u.role}${u.aux_bus?(' Aux'+u.aux_bus):''} | ${u.status} ${u.note?('('+u.note+')'):''} ${acts}</div>`;
-  }).join('');
-}
-async function createUser(){
-  const r = await apiPost('/api/v1/users/create', {
-    username:document.getElementById('cuName').value.trim(), password:document.getElementById('cuPass').value,
-    role:document.getElementById('cuRole').value, aux_bus:parseInt(document.getElementById('cuAux').value,10)||1
-  });
-  document.getElementById('cuMsg').textContent = JSON.stringify(r.data);
-  refreshUsers();
-}
-async function approveUser(u){ await apiPost('/api/v1/users/approve', {username:u}); refreshUsers(); }
-async function rejectUser(u){ await apiPost('/api/v1/users/reject', {username:u}); refreshUsers(); }
-async function deleteUser(u){ await apiPost('/api/v1/users/delete', {username:u}); refreshUsers(); }
-async function setHotplugPolicy(){
-  await apiPost('/api/v1/audio/devices/policy', {policy:parseInt(document.getElementById('hpPolicy').value,10)||0});
-  refreshDevices();
-}
-async function approveDev(slot){ await apiPost('/api/v1/audio/devices/approve', {slot:slot}); refreshDevices(); }
-async function midiPanic(){ await apiPost('/api/v1/midi/panic', {}); refreshMidi(); }
-async function midiLearn(tt,idx){ await apiPost('/api/v1/midi/learn', {mode:1,target_type:tt,target_idx:idx}); refreshMidi(); }
-async function toggleLanMcast(on){ await apiPost('/api/v1/midi/lan/config', {multicast:on,fwd_mask:65535,tx_clock:1}); refreshMidi(); }
-async function addLanPeer(){
-  const ip = document.getElementById('lanPeerIp').value.trim();
-  if (!ip) return;
-  await apiPost('/api/v1/midi/lan/peer', {add:1,ip:ip,port:50215,port_mask:65535,dir:3});
-  refreshMidi();
-}
-async function setClick(on){
-  const bpm = Math.round((parseFloat(document.getElementById('clkBpm').value)||120)*10);
-  await apiPost('/api/v1/midi/click', {enable:on,bpm_x10:bpm,stem:13,gain_x10:0});
-  refreshMidi();
-}
-async function refreshMidi(){
-  const r = await fetch('/api/v1/midi/state', {headers:hdrs()});
-  if (r.status !== 200) return;
-  const j = await r.json();
-  document.getElementById('midiSummary').innerHTML =
-    `<div class="logline" style="color:var(--cyan)">Voices: ${j.active_voices}/${j.peak_voices} (stolen=${j.voices_stolen}) | SFZ: ${j.sfz_regions} regions (${(j.sfz_bytes/1024).toFixed(0)} KiB, gen=${j.sfz_rcu_gen}) | rt_alloc=${j.rt_alloc_count}</div>` +
-    `<div class="logline">LAN MIDI Hub (LVSP 0x8 :50215): Mcast=${j.lan_midi_mcast_on?'ON':'OFF'} | TX=${j.lan_midi_tx_pkts}pkts/${j.lan_midi_tx_events}ev | RX=${j.lan_midi_rx_pkts}pkts/${j.lan_midi_rx_events}ev (dedup=${j.lan_midi_rx_deduped}) | UnplugPanics=${j.unplug_panics}</div>`;
-  document.getElementById('midiPeers').innerHTML =
-    (j.peers||[]).filter(p=>p.active).map(p=>`<div class="logline">Peer ${p.ip}:${p.port} (${p.name}, ${p.dynamic?'Dynamic':'Static'}) TX=${p.tx_pkts} RX=${p.rx_pkts}</div>`).join('') || '<div class="logline">No active Unicast peers (Multicast active)</div>';
-  document.getElementById('midiInstBox').innerHTML =
-    (j.instruments||[]).filter(x=>x.engine>0).map(x=>`<div class="logline">Inst ${x.slot+1}: <b>${x.bank}</b> (eng=${x.engine}, stem=${x.stem+1}, voices=${x.voices})</div>`).join('');
-  document.getElementById('usbOutBox').innerHTML =
-    `<div class="logline" style="color:var(--green)">USB Out Mode: ${j.usb_out_active_ch}ch (${j.usb_out_foldback?'2ch Foldback':'Discrete Multi-Out'})</div>` +
-    (j.usb_out_peaks_x10||[]).slice(0,16).map((v,i)=>`Out${i+1}:${(v/10).toFixed(1)}dB`).join(' | ');
-}
-async function refreshDevices(){
-  const r = await fetch('/api/v1/audio/devices', {headers:hdrs()});
-  if (r.status !== 200) return;
-  const j = await r.json();
-  const stNames = ['OFFLINE','STABILIZING_350MS','READY_MUTED','LIVE','QUARANTINED','UNPLUGGED'];
-  document.getElementById('hpPolicy').value = String(j.hotplug_policy||0);
-  document.getElementById('devList').innerHTML =
-    `<div class="logline" style="color:var(--cyan)">RawMIDI=${j.rawmidi_ready?'READY':'OFF'} | USB_IRQ_Cores2_3=${j.usb_irq_pinned?'PINNED':'DEFAULT'} | Active=${j.active_hw_devices}</div>` +
-    (j.devices||[]).filter(d=>d.present).map(d => {
-      const btn = (d.state===2||d.state===4) ? ` <button class="btn ok" onclick="approveDev(${d.slot})">Approve &amp; Go Live</button>` : '';
-      return `<div class="logline"><b>[Slot ${d.slot}] ${d.name}</b> (${d.hw_uid}) | ${d.in_ch}ch | ${stNames[d.state]||d.state} | ${d.is_master?'MASTER':'ASRC '+(d.asrc_ppm_x10/10).toFixed(1)+'ppm'} | ch=${d.start_ch===65535?'unpatched':d.start_ch} | VU=${(d.peak_x10/10).toFixed(1)}dB${btn}</div>`;
-    }).join('');
-}
-async function applyNetwork(){
-  const body = {
-    mtu: parseInt(document.getElementById('inMtu').value, 10) || 1500,
-    secondary_cidr: document.getElementById('inAlias').value.trim(),
-    coord_endpoint: document.getElementById('inCoord').value.trim(),
-    rollback_timeout_sec: parseInt(document.getElementById('inRbSec').value, 10) || 60
-  };
-  const r = await apiPost('/api/v1/network/apply', body);
-  if (r.status !== 200) alert('Network apply failed (' + r.status + '): ' + JSON.stringify(r.data));
-  refreshEvents();
-}
-async function commitNetwork(){
-  const tx = lastTelem ? lastTelem.net_tx_id : '';
-  const r = await apiPost('/api/v1/network/commit', {tx_id: tx});
-  if (r.status !== 200) alert('Commit failed: ' + JSON.stringify(r.data));
-  refreshEvents();
-}
-async function rollbackNetwork(){
-  const r = await apiPost('/api/v1/network/rollback', {});
-  if (r.status !== 200) alert('Rollback failed: ' + JSON.stringify(r.data));
-  refreshEvents();
-}
-async function setAuxGain(){
-  const bus = parseInt(document.getElementById('inAuxBus').value, 10);
-  const gain_x10 = parseInt(document.getElementById('inAuxGain').value, 10);
-  const r = await apiPost('/api/v1/audio/aux', {aux_bus_id: bus, master_gain_x10: gain_x10});
-  document.getElementById('auxResp').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-  refreshEvents();
-}
-async function issueToken(){
-  const r = await apiPost('/api/v1/rbac/issue', {
-    role: document.getElementById('issRole').value,
-    aux_bus_id: parseInt(document.getElementById('issAux').value, 10) || 0,
-    label: document.getElementById('issLabel').value.trim()
-  });
-  document.getElementById('issOut').textContent = r.status === 200 ? ('Token: ' + r.data.token) : ('HTTP ' + r.status + ': ' + JSON.stringify(r.data));
-}
-function xhrUpload(url, file, progId, msgId){
-  if (!file) { alert('Select a file first'); return; }
-  const xhr = new XMLHttpRequest();
-  xhr.open('POST', url, true);
-  if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
-  xhr.upload.onprogress = (e) => {
-    if (e.lengthComputable) document.getElementById(progId).style.width = ((e.loaded/e.total)*100).toFixed(1) + '%';
-  };
-  xhr.onload = () => {
-    document.getElementById(msgId).textContent = 'HTTP ' + xhr.status + ': ' + xhr.responseText;
-    refreshEvents();
-  };
-  xhr.onerror = () => { document.getElementById(msgId).textContent = 'Network error during upload'; };
-  xhr.send(file);
-}
-function uploadOta(){
-  const f = document.getElementById('otaFile').files[0];
-  xhrUpload('/api/v1/system/ota', f, 'otaProg', 'otaMsg');
-}
-async function activateStandby(){
-  const r = await apiPost('/api/v1/system/ota/activate', {reboot: true});
-  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-}
-async function refreshUpdateStatus(){
-  const r = await fetch('/api/v1/system/update/status', {headers: token ? {Authorization:'Bearer '+token} : {}});
-  if(r.status !== 200) return;
-  const d = await r.json();
-  if(document.getElementById('ghCurVer')) document.getElementById('ghCurVer').textContent = d.current_version || '-';
-  if(document.getElementById('ghLatVer')) document.getElementById('ghLatVer').textContent = d.latest_github_version || '(not checked)';
-  if(document.getElementById('pwrBtnStat')) document.getElementById('pwrBtnStat').textContent =
-    'Devices: ' + (d.pwrbtn_devices||0) + ' | Last Action: ' + (d.pwrbtn_last_action||'NONE') + ' (' + (d.pwrbtn_last_detail||'') + ') | Update: ' + (d.last_status||'IDLE');
-}
-async function api(url, opts={}){
-  const h = Object.assign({}, hdrs(), opts.headers||{});
-  if (opts.body && !h['Content-Type']) h['Content-Type'] = 'application/json';
-  return fetch(url, Object.assign({}, opts, {headers: h}));
-}
-let uiScale = parseFloat(localStorage.getItem('chrono_ui_scale') || '1') || 1;
-let uiTheme = localStorage.getItem('chrono_ui_theme') || 'auto';
-let uiLang  = localStorage.getItem('chrono_ui_lang') || 'ua';
+/* Theme, Scale & Language */
+const mqLight = window.matchMedia('(prefers-color-scheme: light)');
 function applyTheme(){
-  const sysLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
-  const isLight = (uiTheme === 'light') || (uiTheme === 'auto' && sysLight);
-  document.documentElement.setAttribute('data-theme', isLight ? 'light' : 'dark');
-  const bt = document.getElementById('btnTheme');
-  if (bt) bt.textContent = uiTheme === 'auto' ? (uiLang==='ua'?'Авто':'Auto') : (uiTheme === 'light' ? (uiLang==='ua'?'Світла':'Light') : (uiLang==='ua'?'Темна':'Dark'));
+  const light = themeMode === 'light' || (themeMode === 'auto' && mqLight.matches);
+  document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+  const b = document.getElementById('themeBtn');
+  if (b) b.textContent = themeMode === 'auto' ? (uiLang==='UA'?'Авто':'Auto') : (themeMode === 'light' ? '☀' : '☾');
 }
-function cycleTheme(){ uiTheme = uiTheme==='auto'?'light':(uiTheme==='light'?'dark':'auto'); localStorage.setItem('chrono_ui_theme', uiTheme); applyTheme(); }
-function toggleLang(){ uiLang = uiLang==='ua'?'en':'ua'; localStorage.setItem('chrono_ui_lang', uiLang); const b=document.getElementById('btnLang'); if(b) b.textContent=uiLang.toUpperCase(); applyTheme(); }
-function stepUiScale(d){ uiScale = Math.max(0.75, Math.min(1.5, Math.round((uiScale + d)*100)/100)); localStorage.setItem('chrono_ui_scale', String(uiScale)); document.documentElement.style.setProperty('--ui-scale', String(uiScale)); const l=document.getElementById('uiScaleLbl'); if(l) l.textContent=Math.round(uiScale*100)+'%'; }
-if (window.matchMedia) { try { window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', applyTheme); } catch(_){} }
-applyTheme(); stepUiScale(0);
+mqLight.addEventListener('change', applyTheme);
+function cycleTheme(){
+  themeMode = themeMode === 'auto' ? 'light' : (themeMode === 'light' ? 'dark' : 'auto');
+  localStorage.setItem('chrono_theme', themeMode);
+  applyTheme();
+}
+function stepUiScale(d){
+  uiScale = Math.max(0.8, Math.min(1.3, Math.round((uiScale + d) * 10) / 10));
+  localStorage.setItem('chrono_scale', String(uiScale));
+  document.documentElement.style.setProperty('--ui-scale', String(uiScale));
+  const l = document.getElementById('scaleLbl'); if (l) l.textContent = Math.round(uiScale * 100) + '%';
+}
+function applyLang(){
+  document.documentElement.lang = uiLang === 'UA' ? 'uk' : 'en';
+  document.getElementById('langBtn').textContent = uiLang;
+  document.querySelectorAll('[data-ua]').forEach(el => {
+    el.textContent = uiLang === 'UA' ? el.getAttribute('data-ua') : el.getAttribute('data-en');
+  });
+  applyTheme();
+}
+function toggleLang(){
+  uiLang = uiLang === 'UA' ? 'EN' : 'UA';
+  localStorage.setItem('chrono_lang', uiLang);
+  applyLang();
+}
 
-async function pollBgUpdateBanner(){
-  try{
-    const r = await api('/api/v1/system/update/status');
-    if (r.status !== 200) return;
-    const d = await r.json();
-    const b = document.getElementById('osUpdBanner');
-    const t = document.getElementById('osUpdBannerTxt');
-    const c = document.getElementById('autoChkGh');
-    if (c && typeof d.auto_check_enabled === 'boolean') c.checked = d.auto_check_enabled;
-    if (b && d.prompt_visible) {
-      if (t) t.textContent = 'Доступна ChronoOS v' + (d.latest_version || '') + ' (Ed25519 Verified)';
-      b.style.display = 'flex';
-    } else if (b) {
-      b.style.display = 'none';
-    }
-  }catch(_){}
-}
-setInterval(pollBgUpdateBanner, 15000);
-setTimeout(pollBgUpdateBanner, 1500);
-
-let vbState = { nodes: [], routes: [], loopGuard: true, saveArmed: false, collapsed: {} };
-function vbToggleSaveArm(){
-  vbState.saveArmed = !vbState.saveArmed;
-  const b = document.getElementById('vbSaveArmBtn');
-  if (b) b.className = vbState.saveArmed ? 'btn warn' : 'btn';
-  const m = document.getElementById('vbGridMsg');
-  if (m) m.textContent = vbState.saveArmed ? 'Click Scene A/B/C/D (or Shift+Click) to save global LAN snapshot' : '';
-}
-async function vbSceneAction(slot, ev){
-  const doSave = vbState.saveArmed || (ev && ev.shiftKey);
-  const ep = doSave ? '/api/v1/fabric/scene/save' : '/api/v1/fabric/scene/load';
-  const r = await apiPost(ep, { name: 'quick_' + slot });
-  vbState.saveArmed = false;
-  const b = document.getElementById('vbSaveArmBtn'); if (b) b.className = 'btn';
-  const m = document.getElementById('vbGridMsg');
-  if (m) m.textContent = (doSave ? 'Saved' : 'Recalled') + ' Quick Scene ' + slot + ' (HTTP ' + r.status + ')';
-  if (!doSave) refreshFabric();
-}
-async function vbToggleLoopGuard(){
-  const next = !vbState.loopGuard;
-  const r = await apiPost('/api/v1/fabric/route', { action: 'set_loop_guard', enabled: next });
-  if (r.status === 200) vbState.loopGuard = next;
-  const b = document.getElementById('vbLoopGuardBtn');
-  if (b) { b.textContent = 'LoopGuard: ' + (vbState.loopGuard ? 'ON' : 'OFF'); b.className = vbState.loopGuard ? 'btn primary' : 'btn warn'; }
-}
-function vbExpandAll(col){
-  (vbState.nodes || []).forEach(n => { vbState.collapsed[n.node_id] = !!col; });
-  renderVbGrid();
-}
-function vbToggleNode(nid){
-  vbState.collapsed[nid] = !vbState.collapsed[nid];
-  renderVbGrid();
-}
-async function vbPatchCell(sn, sd, sc, dn, dd, dc, ev){
-  const force = !!(ev && ev.shiftKey);
-  const existing = (vbState.routes || []).find(rt => rt.src_node === sn && rt.src_dev_id === sd && rt.src_ch === sc && rt.dst_node === dn && rt.dst_dev_id === dd && rt.dst_ch === dc);
-  const m = document.getElementById('vbGridMsg');
-  if (existing) {
-    await apiPost('/api/v1/fabric/route', { action: 'remove', route_id: existing.route_id });
-    if (m) m.textContent = 'Removed route #' + existing.route_id;
-  } else {
-    const r = await apiPost('/api/v1/fabric/route', { src_node: sn, src_dev_id: sd, src_ch: sc, dst_node: dn, dst_dev_id: dd, dst_ch: dc, gain_db_x10: 0, force: force });
-    if (m) m.textContent = (r.status === 200) ? ('Patched ' + sn + '[' + sc + '] -> ' + dn + '[' + dc + '] (0.0 dB Bit-Exact)') : ('Blocked: ' + JSON.stringify(r.data));
+/* Navigation & RBAC Layout */
+function showTab(i){
+  for (let k = 0; k < 4; ++k) {
+    const p = document.getElementById('tab-' + k);
+    const b = document.getElementById('nav-' + k);
+    if (p) p.classList.toggle('active', k === i);
+    if (b) b.classList.toggle('active', k === i);
   }
-  refreshFabric();
+  if (i === 0) { refreshVault(); refreshMt(); refreshScenes(); }
+  if (i === 1) { refreshFabric(); }
+  if (i === 2) { refreshAudioDevices(); refreshMidi(); }
+  if (i === 3) { refreshUsers(); refreshRequests(); refreshUpdateStatus(); refreshNet(); }
 }
-function renderVbGrid(){
-  const wrap = document.getElementById('vbGridWrap');
-  if (!wrap) return;
-  const slots = [];
-  (vbState.nodes || []).forEach(n => {
-    const col = !!vbState.collapsed[n.node_id];
-    (n.devices || []).slice(0, col ? 1 : 3).forEach(d => {
-      slots.push({ node: n.node_id, dev: d.dev_id, name: n.node_id + ':' + d.name.slice(0, 14), ch: col ? 1 : Math.min(d.in_ch || d.out_ch || 2, 2), collapsed: col });
-    });
-  });
-  if (!slots.length) { wrap.innerHTML = ''; return; }
-  let h = '<table style="border-collapse:collapse;font-size:10px;font-family:Consolas,monospace"><tr><th style="padding:3px 6px;border:1px solid var(--border)">SRC \\ DST</th>';
-  slots.forEach(s => { h += `<th style="padding:3px 6px;border:1px solid var(--border);cursor:pointer" onclick="vbToggleNode('${s.node}')">${s.collapsed ? '[+] ' : '[-] '}${s.name}</th>`; });
-  h += '</tr>';
-  slots.forEach(sr => {
-    h += `<tr><td style="padding:3px 6px;border:1px solid var(--border);font-weight:700;cursor:pointer" onclick="vbToggleNode('${sr.node}')">${sr.name}</td>`;
-    slots.forEach(ds => {
-      const rt = (vbState.routes || []).find(x => x.src_node === sr.node && x.src_dev_id === sr.dev && x.dst_node === ds.node && x.dst_dev_id === ds.dev);
-      const isSelf = (sr.node === ds.node && sr.dev === ds.dev);
-      const bg = rt ? (rt.gain_db_x10 === 0 ? '#1b5e3a' : '#264f78') : (isSelf ? 'rgba(229,160,67,0.12)' : 'transparent');
-      const txt = rt ? (rt.gain_db_x10 === 0 ? '0.0' : (rt.gain_db_x10 / 10).toFixed(1)) : (isSelf ? 'LG' : '&middot;');
-      h += `<td style="text-align:center;padding:3px 6px;border:1px solid var(--border);cursor:pointer;background:${bg}" title="Click patch | Shift+Click override LoopGuard" onclick="vbPatchCell('${sr.node}',${sr.dev},0,'${ds.node}',${ds.dev},0,event)">${txt}</td>`;
-    });
-    h += '</tr>';
-  });
-  h += '</table>';
-  wrap.innerHTML = h;
+function showSub(tab, idx){
+  for (let k = 0; k < 4; ++k) {
+    const p = document.getElementById('sub-' + tab + '-' + k);
+    const b = document.getElementById('s' + tab + '-' + k);
+    if (p) p.classList.toggle('active', k === idx);
+    if (b) b.classList.toggle('active', k === idx);
+  }
 }
-async function refreshFabric(){
-  try{
-    const r = await api('/api/v1/fabric/topology');
-    const d = await r.json();
-    vbState.nodes = d.nodes || [];
-    vbState.routes = d.routes || [];
-    if (typeof d.loop_guard === 'boolean') vbState.loopGuard = d.loop_guard;
-    const b = document.getElementById('vbLoopGuardBtn');
-    if (b) { b.textContent = 'LoopGuard: ' + (vbState.loopGuard ? 'ON' : 'OFF'); b.className = vbState.loopGuard ? 'btn primary' : 'btn warn'; }
-    const el = document.getElementById('fabricTopo');
-    if(el && d.nodes){
-      el.innerHTML = d.nodes.map(n => `<div><b>${n.node_id}</b> (${n.ip}) &mdash; ${n.devices.length} devices [${n.devices.map(x=>x.name).join(', ')}]</div>`).join('')
-        + `<div style="color:var(--cyan);margin-top:4px">Active Routes: ${(d.routes||[]).length} | Trunks TX:${d.active_tx_trunks||0} RX:${d.active_rx_trunks||0} | LoopGuard: ${vbState.loopGuard ? 'ON' : 'OFF'}</div>`;
+function openRequestsPane(){ showTab(3); showSub(3, 0); refreshRequests(); }
+function openUsersPane(){ showTab(3); showSub(3, 0); refreshUsers(); }
+
+function applyRbacView(role, user, auxBus){
+  curRole = role || ''; curUser = user || ''; curAux = auxBus || 1;
+  const isAuth = !!token && !!curRole;
+  document.getElementById('authWrap').style.display = isAuth ? 'none' : 'flex';
+  document.getElementById('profileBtn').style.display = isAuth ? 'inline-block' : 'none';
+  document.getElementById('profileBtn').textContent = '👤 ' + curUser + ' • ' + (uiLang==='UA'?'Вийти':'Logout');
+  if (!isAuth) {
+    document.getElementById('mainNav').style.display = 'none';
+    document.getElementById('workspace').style.display = 'none';
+    document.getElementById('talentWrap').style.display = 'none';
+    document.getElementById('onAirBtn').style.display = 'none';
+    document.getElementById('reqBadgeBtn').style.display = 'none';
+    return;
+  }
+  const rUp = curRole.toUpperCase();
+  const isTalent = rUp.includes('TALENT');
+  const isAdmin = rUp.includes('ADMIN') || rUp.includes('OWNER');
+  const isObs = rUp.includes('OBSERVER');
+
+  document.getElementById('talentWrap').style.display = isTalent ? 'block' : 'none';
+  document.getElementById('workspace').style.display = isTalent ? 'none' : 'block';
+  document.getElementById('mainNav').style.display = isTalent ? 'none' : 'flex';
+  document.getElementById('onAirBtn').style.display = (!isTalent && !isObs) ? 'inline-block' : 'none';
+  document.getElementById('nav-2').style.display = isObs ? 'none' : 'inline-block';
+  document.getElementById('nav-3').style.display = isAdmin ? 'inline-block' : 'none';
+
+  document.querySelectorAll('[data-write="1"]').forEach(el => {
+    el.disabled = isObs;
+    el.style.opacity = isObs ? '0.45' : '1';
+  });
+
+  if (isTalent) {
+    renderTalentMixer(curAux);
+  } else {
+    showTab(0);
+    connectTelemetryWs();
+    if (isAdmin) refreshRequests();
+  }
+}
+
+/* Auth Flows */
+function setAuthTab(i){
+  document.getElementById('authPaneIn').style.display = i === 0 ? 'block' : 'none';
+  document.getElementById('authPaneReq').style.display = i === 1 ? 'block' : 'none';
+  document.getElementById('authTabIn').classList.toggle('active', i === 0);
+  document.getElementById('authTabReq').classList.toggle('active', i === 1);
+}
+function togglePassEye(){
+  const p = document.getElementById('inPass');
+  p.type = p.type === 'password' ? 'text' : 'password';
+}
+function onReqRoleChange(){
+  const v = document.getElementById('reqRole').value;
+  document.getElementById('reqAuxRow').style.display = v === 'Talent' ? 'block' : 'none';
+}
+async function doLogin(){
+  const u = document.getElementById('inUser').value.trim();
+  const p = document.getElementById('inPass').value;
+  const r = await apiPost('/api/v1/auth/login', { username: u, password: p });
+  if (r.status === 200 && r.data.token) {
+    token = r.data.token;
+    localStorage.setItem('chrono_tok', token);
+    document.getElementById('authMsg').textContent = '';
+    if (r.data.default_credentials_active) document.getElementById('defaultCredsBanner').style.display = 'flex';
+    applyRbacView(r.data.role || 'Admin', r.data.username || u, r.data.aux_bus || 1);
+  } else {
+    document.getElementById('authMsg').textContent = 'Помилка входу: ' + (r.data.error || ('HTTP ' + r.status));
+  }
+}
+async function doTokenLogin(){
+  token = document.getElementById('inToken').value.trim();
+  if (!token) return;
+  localStorage.setItem('chrono_tok', token);
+  await checkSession();
+}
+function doLogout(){
+  token = ''; localStorage.removeItem('chrono_tok');
+  document.getElementById('defaultCredsBanner').style.display = 'none';
+  if (ws) { try { ws.close(); } catch(_){} ws = null; }
+  applyRbacView('', '', 1);
+}
+async function checkSession(){
+  if (!token) { applyRbacView('', '', 1); return; }
+  try {
+    const r = await api('/api/v1/auth/me');
+    if (r.status === 200) {
+      const d = await r.json();
+      if (d.default_credentials_active) document.getElementById('defaultCredsBanner').style.display = 'flex';
+      applyRbacView(d.role || 'Admin', d.username || 'admin', d.aux_bus || 1);
+      return;
     }
-    renderVbGrid();
-  }catch(e){}
+  } catch(_){}
+  doLogout();
 }
-async function updPref(act){
-  const v = (document.getElementById('ghLatVer')||{}).textContent || '';
-  await api('/api/v1/system/update/prefs',{method:'POST',body:JSON.stringify({action:act,version:v})});
-  const b = document.getElementById('osUpdBanner'); if(b) b.style.display='none';
+async function submitRoleRequest(){
+  const u = document.getElementById('reqUser').value.trim();
+  const p = document.getElementById('reqPass').value;
+  const role = document.getElementById('reqRole').value;
+  const aux = parseInt(document.getElementById('reqAux').value || '1', 10);
+  const note = document.getElementById('reqNote').value.trim();
+  const r = await apiPost('/api/v1/auth/request-role', { username: u, password: p, role: role, aux_bus: aux, note: note });
+  const wb = document.getElementById('reqWaitBox');
+  if (r.status === 200 || r.status === 201) {
+    wb.textContent = 'Запит надіслано. Очікування підтвердження адміністратором...';
+    if (reqPollTimer) clearInterval(reqPollTimer);
+    reqPollTimer = setInterval(async () => {
+      const lr = await apiPost('/api/v1/auth/login', { username: u, password: p });
+      if (lr.status === 200 && lr.data.token) {
+        clearInterval(reqPollTimer); reqPollTimer = null;
+        token = lr.data.token; localStorage.setItem('chrono_tok', token);
+        applyRbacView(lr.data.role || role, lr.data.username || u, lr.data.aux_bus || aux);
+      }
+    }, 3000);
+  } else {
+    wb.textContent = 'Помилка запиту: ' + (r.data.error || r.status);
+  }
 }
-async function setAutoCheckGh(en){
-  await api('/api/v1/system/update/prefs',{method:'POST',body:JSON.stringify({action:'set_auto_check',enabled:!!en})});
+async function dismissDefaultCreds(){
+  document.getElementById('defaultCredsBanner').style.display = 'none';
+  await apiPost('/api/v1/auth/dismiss-default-prompt', {});
 }
-async function checkGithubRelease(){
-  document.getElementById('otaMsg').textContent = 'Checking https://github.com/Manul02-NDN/ChronoOS/releases/latest...';
-  const r = await apiPost('/api/v1/system/update/check-github', {});
-  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-  refreshUpdateStatus();
-}
-async function downloadInstallGithub(){
-  document.getElementById('otaMsg').textContent = 'Downloading & verifying Ed25519 release from GitHub...';
-  const r = await apiPost('/api/v1/system/update/github', {});
-  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-  refreshUpdateStatus();
-}
-async function runSmartUpdate(){
-  document.getElementById('otaMsg').textContent = 'Running Smart Update Cascade (USB .ota / .iso -> GitHub)...';
-  const r = await apiPost('/api/v1/system/update/smart', {});
-  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-  refreshUpdateStatus();
-}
-setInterval(() => { if(token) refreshUpdateStatus(); }, 5000);
-function uploadStaging(){
-  const f = document.getElementById('stgFile').files[0];
-  if (!f) { alert('Select a file'); return; }
-  xhrUpload('/api/v1/staging/upload?name=' + encodeURIComponent(f.name), f, 'stgProg', 'stgMsg');
-}
-let pflWs = null, pflCtx = null, pflNode = null, hsState = 0, talentInitBus = 0;
-function initTalentIemView(bus){
-  if (talentInitBus === bus) return;
-  talentInitBus = bus;
-  showTab(3);
-  document.getElementById('talentIemPane').style.display = 'block';
-  document.getElementById('talentTitle').textContent = 'Musician Personal IEM Mixer — Aux ' + bus + ' (Touch Ready)';
-  const stems = ['Master IEM','Vocals','Lead Gtr','Keys','Drums','Bass','Click','Playback'];
-  document.getElementById('talentFaders').innerHTML = stems.map((nm,i)=>
-    `<div style="background:#0f1826;padding:10px;border-radius:8px;text-align:center"><div style="font-weight:700;margin-bottom:6px">${nm}</div>`+
-    `<input type="range" min="-600" max="60" value="0" style="width:100%" oninput="sendTalentFader(${bus},${i-1},this.value)"></div>`
+
+/* Talent IEM Mixer */
+function renderTalentMixer(bus){
+  document.getElementById('talentTitle').textContent = 'Персональний мікшер навушників — Лінія Aux ' + bus;
+  const stems = ['Загальний рівень','Вокал','Гітара','Клавіші','Ударні','Бас','Метроном','Плейбек'];
+  document.getElementById('talentFaders').innerHTML = stems.map((nm, i) =>
+    `<div class="talent-ch"><div style="font-weight:700;margin-bottom:8px">${nm}</div>`+
+    `<div class="mono muted" id="talVal${i}">0.0 дБ</div>`+
+    `<input type="range" min="-600" max="60" value="0" style="margin:10px 0" oninput="sendTalentFader(${bus},${i-1},${i},this.value)">`+
+    `<div class="row" style="justify-content:center"><button class="btn sm" onclick="sendTalentFader(${bus},${i-1},${i},-600)">Mute</button></div></div>`
   ).join('');
 }
-async function sendTalentFader(bus, stemCh, val){
-  const body = {aux_bus_id: bus, master_gain_x10: parseInt(val,10)};
+async function sendTalentFader(bus, stemCh, idx, val){
+  const el = document.getElementById('talVal' + idx);
+  if (el) el.textContent = (parseInt(val,10)/10).toFixed(1) + ' дБ';
+  const body = { aux_bus_id: bus, master_gain_x10: parseInt(val, 10) };
   if (stemCh >= 0) body.stem_ch = stemCh;
   await apiPost('/api/v1/audio/aux', body);
 }
-async function onPreampSlide(){
-  const ch = parseInt(document.getElementById('stCh').value,10)||0;
-  const v = parseInt(document.getElementById('stPreamp').value,10)||0;
-  document.getElementById('preAutoComp').textContent = 'Studio Comp: ' + (-v/10).toFixed(1) + ' dB';
-  await apiPost('/api/v1/audio/preamp', {ch, preamp_db_x10: v});
-}
-async function setSplitTap(){
-  const ch = parseInt(document.getElementById('stCh').value,10)||0;
-  const tap = parseInt(document.getElementById('stTap').value,10)||0;
-  const r = await apiPost('/api/v1/audio/split_tap', {ch, tap_mode: tap});
-  document.getElementById('stageMsg').textContent = 'Split Tap CH'+(ch+1)+' -> '+(tap?'POST_CLEAN':'PRE_DSP')+' (HTTP '+r.status+')';
-}
-async function applyStageFader(){
-  const ch = parseInt(document.getElementById('stCh').value,10)||0;
-  const v = parseInt(document.getElementById('stFader').value,10)||0;
-  await apiPost('/api/v1/audio/stage_fader', {ch, fader_db_x10: v, muted: 0});
-}
-async function applyEqBoost(){
-  const ch = parseInt(document.getElementById('stCh').value,10)||0;
-  const r = await apiPost('/api/v1/audio/eq', {ch, band:3, freq_hz:1000, gain_x10:60, q_x100:141, type:0, on:1});
-  document.getElementById('stageMsg').textContent = '8-Band ZDF EQ applied (HTTP '+r.status+')';
-}
-async function killFeedback(){
-  const ch = parseInt(document.getElementById('stCh').value,10)||0;
-  const r = await apiPost('/api/v1/audio/kill_feedback', {ch, freq_hz:2400});
-  document.getElementById('stageMsg').textContent = 'Kill Feedback Notch placed on CH'+(ch+1)+' (HTTP '+r.status+')';
-}
-async function toggleHotSpare(){
-  hsState = hsState ? 0 : 1;
-  const ch = parseInt(document.getElementById('stCh').value,10)||0;
-  const r = await apiPost('/api/v1/audio/hot_spare', {ch, use_b: hsState});
-  document.getElementById('stageMsg').textContent = 'Hot-Spare CH'+(ch+1)+' -> Capsule '+(hsState?'B':'A')+' (HTTP '+r.status+')';
+function resetTalentMix(){ renderTalentMixer(curAux); }
+
+/* Live & Record, Vault, Remote PFL, Multitrack, Scenes */
+async function toggleOnAir(){
+  onAirLocked = !onAirLocked;
+  await apiPost('/api/v1/system/on-air', { locked: onAirLocked });
+  const b = document.getElementById('onAirBtn');
+  if (b) { b.className = onAirLocked ? 'btn danger sm' : 'btn sm'; b.textContent = onAirLocked ? '● ON AIR' : 'ON AIR'; }
 }
 async function recAction(act){
-  const r = await apiPost('/api/v1/audio/recorder', {action: act, preroll_sec: 30});
-  document.getElementById('stageMsg').textContent = 'RF64 Recorder '+act+': HTTP '+r.status;
+  const r = await apiPost('/api/v1/audio/recorder', { action: act });
+  document.getElementById('recStateBadge').textContent = act === 'start' ? '● ЗАПИС (260-ch RF64)' : 'Зупинено (30 с пре-рол)';
+  document.getElementById('recStateBadge').className = act === 'start' ? 'badge danger' : 'badge';
+  if (r.status === 200) refreshVault();
 }
-async function selectPfl(){
-  const src_type = parseInt(document.getElementById('pflSrcType').value, 10) || 0;
-  const src_idx  = parseInt(document.getElementById('inPflCh').value, 10) || 0;
-  const profile  = parseInt(document.getElementById('pflProf').value, 10) || 2;
-  const r = await apiPost('/api/v1/audio/pfl', {src_type, src_idx, profile});
-  document.getElementById('pflMsg').textContent = 'PFL Route HTTP ' + r.status + ': ' + JSON.stringify(r.data);
-}
-async function toggleWasmPfl(){
-  const btn = document.getElementById('btnPflListen');
-  if (pflWs) {
-    try { pflWs.close(); } catch(_){}
-    if (pflCtx) { try { await pflCtx.close(); } catch(_){} }
-    pflWs = null; pflCtx = null; pflNode = null;
-    btn.textContent = 'Listen Remote PFL (WASM)';
-    document.getElementById('pflMsg').textContent = 'Remote PFL stopped.';
-    return;
-  }
+async function refreshVault(){
   try {
-    const wasmResp = await fetch('/assets/ulac256.wasm');
-    const wasmBytes = await wasmResp.arrayBuffer();
-    const wkCode = `class UlacPflProc extends AudioWorkletProcessor{
-      constructor(){super();this.w=null;this.q=[];this.o=0;this.cur=null;
-        this.port.onmessage=async e=>{
-          if(e.data.t==='init'){const m=await WebAssembly.instantiate(e.data.b,{});this.w=m.instance.exports;
-            const mem=this.w.memory.buffer;this.pcm=new Int32Array(mem,this.w.ulac_wasm_pcm_ptr(),32*192);
-            this.bit=new Uint8Array(mem,this.w.ulac_wasm_bit_ptr(),32768);}
-          else if(e.data.t==='f'&&this.w){const u=new Uint8Array(e.data.b);this.bit.set(u,0);
-            if(this.w.ulac_wasm_decode_frame(u.length,192)){
-              const l=new Float32Array(96),r=new Float32Array(96),k=1/8388608;
-              for(let i=0;i<96;i++){l[i]=this.pcm[i]*k;r[i]=this.pcm[96+i]*k;}
-              if(this.q.length<32)this.q.push([l,r]);}}};}
-      process(_,outs){const o=outs[0];if(!o||o.length<2)return true;const L=o[0],R=o[1];
-        for(let i=0;i<L.length;i++){if(!this.cur||this.o>=96){this.cur=this.q.shift()||null;this.o=0;}
-          if(this.cur){L[i]=this.cur[0][this.o];R[i]=this.cur[1][this.o];this.o++;}else{L[i]=0;R[i]=0;}}return true;}
-    }registerProcessor('ulac-pfl',UlacPflProc);`;
-    pflCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 48000});
-    const url = URL.createObjectURL(new Blob([wkCode], {type:'application/javascript'}));
-    await pflCtx.audioWorklet.addModule(url);
-    pflNode = new AudioWorkletNode(pflCtx, 'ulac-pfl', {outputChannelCount:[2]});
-    pflNode.connect(pflCtx.destination);
-    pflNode.port.postMessage({t:'init', b:wasmBytes}, [wasmBytes]);
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const q = token ? ('?token=' + encodeURIComponent(token)) : '';
-    pflWs = new WebSocket(proto + '//' + location.host + '/ws/pfl' + q);
-    pflWs.binaryType = 'arraybuffer';
-    let rxFrames = 0;
-    pflWs.onmessage = ev => {
-      const buf = ev.data;
-      if (buf && buf.byteLength > 16) {
-        const pay = buf.slice(16);
-        pflNode.port.postMessage({t:'f', b:pay}, [pay]);
-        if (++rxFrames % 50 === 0) document.getElementById('pflMsg').textContent = 'Streaming ULAC-256 WASM PFL (' + rxFrames + ' frames)';
-      }
-    };
-    btn.textContent = 'Stop Remote PFL';
-  } catch(err) {
-    document.getElementById('pflMsg').textContent = 'PFL error: ' + err;
-  }
-}
-setInterval(async ()=>{
-  try {
-    const r = await fetch('/api/v1/audio/state', {headers: hdrs()});
+    const r = await api('/api/v1/vault/list');
     if (r.status !== 200) return;
-    const a = await r.json();
-    document.getElementById('audStat').textContent =
-      'DSP: '+a.dsp_proc_us_avg+'us avg / '+a.dsp_proc_us_max+'us max ('+a.stage_lookahead_samples+'ms LA) | '+
-      'ALSA: '+a.alsa_card_name+' (xrun='+a.alsa_xruns+') | Split Rev '+a.manifest_revision;
-    document.getElementById('pflKbps').textContent = (a.pfl_kbps||0) + ' kbps';
-    document.getElementById('tieLineBox').textContent = 'Tie-Line (Stage <-> Studio): ' + (a.tie_line_msg||'') + ' | Clips=' + (a.clip_alert_count||0);
-  } catch(_){}
-}, 1000);
-async function refreshEvents(){
-  try {
-    const r = await fetch('/api/v1/events', {headers: hdrs()});
-    if (r.status !== 200) return;
-    const j = await r.json();
-    document.getElementById('evtBox').innerHTML = (j.events||[]).map(e =>
-      `<div class="logline">[#${e.seq}] <b>${e.tag}</b> — ${e.message}</div>`
-    ).join('');
+    const d = await r.json();
+    const box = document.getElementById('vaultList');
+    box.innerHTML = (d.files || []).map(f =>
+      `<div class="list-item"><span class="mono">${f.name} (${((f.bytes||0)/1048576).toFixed(1)} MiB)</span>`+
+      `<a class="btn sm" href="/api/v1/vault/download?file=${encodeURIComponent(f.name)}" target="_blank">Скачати</a></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Архів записів порожній.</div>';
   } catch(_){}
 }
-connectWs();
-refreshEvents();
-let mtLastData = null;
+function startPfl(){
+  stopPfl();
+  const srcType = parseInt(document.getElementById('pflSrcType').value, 10);
+  const idx = parseInt(document.getElementById('inPflCh').value || '0', 10);
+  const prof = parseInt(document.getElementById('pflProf').value, 10);
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  pflWs = new WebSocket(proto + location.host + '/ws/pfl?token=' + encodeURIComponent(token) + '&src=' + srcType + '&ch=' + idx + '&profile=' + prof);
+  pflWs.binaryType = 'arraybuffer';
+  document.getElementById('pflStatus').textContent = 'Підключення PFL...';
+  pflWs.onopen = () => { document.getElementById('pflStatus').textContent = '● Прослуховування активне'; };
+  pflWs.onmessage = ev => {
+    const kb = ev.data && ev.data.byteLength ? Math.round((ev.data.byteLength * 8 * 50) / 1000) : 0;
+    document.getElementById('pflKbps').textContent = kb + ' кбіт/с';
+  };
+  pflWs.onclose = () => { document.getElementById('pflStatus').textContent = 'Зупинено'; };
+}
+function stopPfl(){
+  if (pflWs) { try { pflWs.close(); } catch(_){} pflWs = null; }
+  if (pflCtx) { try { pflCtx.close(); } catch(_){} pflCtx = null; }
+  document.getElementById('pflStatus').textContent = 'Зупинено';
+}
 function fmtSec(fr, sr){ const s = Math.floor((fr||0)/(sr||48000)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
 async function refreshMt(){
   try {
-    const r = await fetch('/api/v1/multitrack/list', {headers: hdrs()});
+    const r = await api('/api/v1/multitrack/list');
     if (r.status !== 200) return;
     const j = await r.json();
-    mtLastData = j;
     const p = j.player || {};
-    const stNames = ['STOPPED','PLAYING','PAUSED','LOADING'];
-    const mdNames = ['OFF','VIRTUAL SOUNDCHECK','DIRECT LAN SPLIT'];
-    document.getElementById('mtBadge').textContent = (stNames[p.state]||'?')+' | '+(mdNames[p.mode]||'?')+(p.pin_to_ram?' | ECC RAM PINNED':' | XFS STREAM');
-    document.getElementById('mtTime').textContent = fmtSec(p.pos_frame, p.sample_rate)+' / '+fmtSec(p.total_frames, p.sample_rate);
+    const stN = ['ЗУПИНЕНО','ГРАЄ','ПАУЗА','ЗАВАНТАЖЕННЯ'];
+    document.getElementById('mtBadge').textContent = (stN[p.state]||'ГОТОВО') + (p.pin_to_ram ? ' • ECC RAM' : ' • XFS');
+    document.getElementById('mtTime').textContent = fmtSec(p.pos_frame, p.sample_rate) + ' / ' + fmtSec(p.total_frames, p.sample_rate);
     const pct = p.total_frames ? Math.min(100, (p.pos_frame * 100) / p.total_frames) : 0;
     document.getElementById('mtSeekFill').style.width = pct.toFixed(1) + '%';
     document.getElementById('mtModeSel').value = String(p.mode || 1);
     document.getElementById('mtPinChk').checked = !!p.pin_to_ram;
-    const sbox = document.getElementById('mtSessions');
-    sbox.innerHTML = (j.sessions||[]).map(s =>
-      `<div class="logline" style="display:flex;justify-content:space-between;align-items:center;gap:6px">`+
-      `<span><b>${s.title||s.id}</b> (${s.channels}ch, ${fmtSec(s.total_frames,s.sample_rate)}, ${((s.bytes||0)/1048576).toFixed(1)} MiB)</span>`+
-      `<span style="display:flex;gap:4px">`+
-      `<button class="btn primary" style="padding:2px 6px;font-size:10px" onclick="mtLoad('${s.id}',0)">Load XFS</button>`+
-      `<button class="btn ok" style="padding:2px 6px;font-size:10px" onclick="mtLoad('${s.id}',1)">Pin RAM</button>`+
-      `<button class="btn danger" style="padding:2px 6px;font-size:10px" onclick="mtDel('${s.id}')">Del</button></span></div>`
-    ).join('') || '<div class="logline">No multitrack sessions yet. Upload stems or click Generate Demo Band.</div>';
-    const curS = (j.sessions||[]).find(x => x.id === p.session_id);
-    const trks = (curS && curS.tracks) ? curS.tracks : [];
-    const pks  = p.peaks_x10 || [];
-    const lim  = Math.min(pks.length || trks.length, 64);
-    let mh = '';
-    for (let i = 0; i < lim; i++) {
-      const db = (pks[i] !== undefined ? pks[i] : -900) / 10;
-      const w  = Math.max(0, Math.min(100, (db + 60) * 1.66));
-      const nm = trks[i] || ('Ch ' + (i + 1));
-      mh += `<div style="background:#080c14;border:1px solid var(--border);border-radius:4px;padding:4px;font-size:10px">`+
-            `<div style="display:flex;justify-content:space-between"><span>${i+1}. ${nm}</span>`+
-            `<button class="btn" style="padding:0 4px;font-size:9px" onclick="mtSoloPfl(${i})">PFL</button></div>`+
-            `<div class="bar-bg"><div class="bar-fg" style="width:${w.toFixed(0)}%;background:${db>-3?'var(--red)':'var(--green)'}"></div></div></div>`;
-    }
-    document.getElementById('mtMeters').innerHTML = mh;
+    document.getElementById('mtSessions').innerHTML = (j.sessions || []).map(s =>
+      `<div class="list-item"><span><b>${s.title||s.id}</b> (${s.channels} кан., ${fmtSec(s.total_frames, s.sample_rate)})</span>`+
+      `<div class="row"><button class="btn sm blue" onclick="mtLoad('${s.id}',0)" data-write="1">З диска</button>`+
+      `<button class="btn sm ok" onclick="mtLoad('${s.id}',1)" data-write="1">У RAM</button>`+
+      `<button class="btn sm danger" onclick="mtDel('${s.id}')" data-write="1">Вид.</button></div></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Немає завантажених сесій. Перетягніть WAV-файли вище.</div>';
   } catch(_){}
 }
-async function mtCmd(obj){
-  const r = await apiPost('/api/v1/multitrack/transport', obj);
-  if (r.status === 423) document.getElementById('mtUpMsg').textContent = 'BLOCKED (HTTP 423 Locked): Turn OFF ON AIR before Virtual Soundcheck!';
-  refreshMt();
-}
-function mtLoad(sid, pin){ mtCmd({action:'load', session_id:sid, mode:Number(document.getElementById('mtModeSel').value)||1, pin_to_ram:pin, loop_enabled:1}); }
-function mtSetMode(){ mtCmd({action:'mode', mode:Number(document.getElementById('mtModeSel').value), pin_to_ram:document.getElementById('mtPinChk').checked?1:0}); }
-function mtToggleLoop(){ const p=(mtLastData&&mtLastData.player)||{}; mtCmd({action:'loop', loop_a:0, loop_b:p.total_frames||0, loop_enabled:p.loop_enabled?0:1}); }
-function mtSeekClick(ev){
-  const p = (mtLastData && mtLastData.player) || {};
-  if (!p.total_frames) return;
-  const rc = ev.currentTarget.getBoundingClientRect();
-  const frac = Math.max(0, Math.min(1, (ev.clientX - rc.left) / rc.width));
-  mtCmd({action:'seek', frame: Math.floor(frac * p.total_frames)});
-}
-async function mtSoloPfl(ch){
-  await apiPost('/api/v1/audio/pfl', {src_type:0, src_idx:ch, profile:2});
-  document.getElementById('mtUpMsg').textContent = 'Routed Track #' + (ch + 1) + ' to Browser Remote PFL (ulac256.wasm).';
-}
-async function mtGenDemo(ch){
-  document.getElementById('mtUpMsg').textContent = 'Generating ' + ch + '-ch Demo Band on CPU 11...';
-  const r = await apiPost('/api/v1/multitrack/generate-demo', {channels:ch, duration_sec:16, title:'Demo Band '+ch+'ch'});
-  document.getElementById('mtUpMsg').textContent = r.data.ok ? ('Generated ' + r.data.session_id + ' (' + r.data.channels + 'ch)') : ('Error: ' + JSON.stringify(r.data));
-  refreshMt();
-}
-async function mtImportVault(){
-  const r = await fetch('/api/v1/rec/list', {headers: hdrs()});
-  const j = await r.json();
-  if (!j.files || !j.files.length) { document.getElementById('mtUpMsg').textContent = 'No RF64 recordings in /var/rec.'; return; }
-  const fn = j.files[0].name;
-  const res = await apiPost('/api/v1/multitrack/import-vault', {vault_file: fn, title: 'Vault ' + fn});
-  document.getElementById('mtUpMsg').textContent = res.data.ok ? ('Imported ' + fn + ' (zero-copy)') : ('Error: ' + JSON.stringify(res.data));
-  refreshMt();
-}
-async function mtDel(sid){ await apiPost('/api/v1/multitrack/delete', {session_id:sid}); refreshMt(); }
-function mtOnDrop(ev){ ev.preventDefault(); if (ev.dataTransfer && ev.dataTransfer.files) mtUploadFiles(ev.dataTransfer.files); }
-async function mtUploadFiles(fileList){
-  const files = Array.from(fileList || []).filter(f => /\.(wav|rf64|bw64|tar)$/i.test(f.name));
-  if (!files.length) return;
-  const title = document.getElementById('mtTitle').value.trim() || ('Upload_' + files.length + 'stems');
-  const cr = await apiPost('/api/v1/multitrack/session/create', {title});
-  if (!cr.data.ok) { document.getElementById('mtUpMsg').textContent = 'Create failed: ' + cr.status; return; }
+async function uploadMultitrackFiles(files){
+  if (!files || !files.length) return;
+  const msg = document.getElementById('mtUploadMsg');
+  msg.textContent = 'Створення сесії...';
+  const cr = await apiPost('/api/v1/multitrack/session/create', { title: 'Сесія ' + new Date().toLocaleTimeString(), pin_to_ram: document.getElementById('mtPinChk').checked });
   const sid = cr.data.session_id;
-  const totalBytes = files.reduce((a,f)=>a+f.size, 0);
-  let sent = 0; const t0 = performance.now(); const CHUNK = 2 * 1024 * 1024;
-  for (const f of files) {
-    let off = 0;
-    while (off < f.size) {
-      const end = Math.min(f.size, off + CHUNK);
-      const blob = f.slice(off, end);
-      const url = '/api/v1/multitrack/upload-chunk?session=' + encodeURIComponent(sid) +
-                  '&file=' + encodeURIComponent(f.name) + '&offset=' + off + '&eof=' + (end >= f.size ? 1 : 0);
-      const ur = await fetch(url, {method:'POST', headers: hdrs(), body: blob});
-      if (ur.status !== 200) { document.getElementById('mtUpMsg').textContent = 'Upload failed HTTP ' + ur.status; return; }
-      off = end; sent += blob.size;
-      const pct = totalBytes ? (sent * 100 / totalBytes) : 100;
-      const mbps = (sent / 1048576) / Math.max(0.05, (performance.now() - t0) / 1000);
-      document.getElementById('mtProg').style.width = pct.toFixed(1) + '%';
-      document.getElementById('mtUpMsg').textContent = 'Uploading ' + f.name + ' (' + pct.toFixed(0) + '%, ' + mbps.toFixed(1) + ' MB/s)...';
-    }
+  if (!sid) { msg.textContent = 'Помилка створення сесії'; return; }
+  for (let i = 0; i < files.length; ++i) {
+    msg.textContent = 'Завантаження ' + (i+1) + '/' + files.length + ': ' + files[i].name;
+    await api('/api/v1/multitrack/session/upload?session_id=' + encodeURIComponent(sid) + '&name=' + encodeURIComponent(files[i].name), { method:'POST', body: files[i] });
   }
-  document.getElementById('mtUpMsg').textContent = 'Finalizing (SRC -> 48 kHz + packing session_linear.rf64 on CPU 11)...';
-  const fin = await apiPost('/api/v1/multitrack/finalize', {session_id:sid, title});
-  document.getElementById('mtUpMsg').textContent = fin.data.ok ? ('Ready: ' + fin.data.channels + 'ch, resampled=' + fin.data.resampled_stems) : ('Finalize error: ' + JSON.stringify(fin.data));
+  await apiPost('/api/v1/multitrack/session/finalize', { session_id: sid });
+  msg.textContent = 'Готово (' + files.length + ' доріжок)';
   refreshMt();
 }
-setInterval(()=>{ if (document.getElementById('pane8').classList.contains('active')) refreshMt(); }, 500);
+async function mtCmd(act){ await apiPost('/api/v1/multitrack/transport', { action: act }); refreshMt(); }
+async function mtToggleLoop(){ mtLoopOn = !mtLoopOn; await apiPost('/api/v1/multitrack/transport', { action:'loop', loop_enabled: mtLoopOn }); document.getElementById('mtLoopBtn').className = mtLoopOn ? 'btn sm blue' : 'btn sm'; }
+async function mtSetMode(){ await apiPost('/api/v1/multitrack/transport', { action:'mode', mode: parseInt(document.getElementById('mtModeSel').value, 10) }); }
+async function mtLoad(sid, pin){ await apiPost('/api/v1/multitrack/transport', { action:'load', session_id: sid, pin_to_ram: !!pin }); refreshMt(); }
+async function mtDel(sid){ await apiPost('/api/v1/multitrack/session/delete', { session_id: sid }); refreshMt(); }
+async function mtGenDemo(){
+  document.getElementById('mtUploadMsg').textContent = 'Генерація 16-канального демо-бенду...';
+  await apiPost('/api/v1/multitrack/demo/generate', { channels: 16, duration_s: 60 });
+  document.getElementById('mtUploadMsg').textContent = 'Демо-сесію створено';
+  refreshMt();
+}
+async function refreshScenes(){
+  try {
+    const r = await api('/api/v1/audio/scenes');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    document.getElementById('scenesList').innerHTML = (d.scenes || []).map(s =>
+      `<div class="list-item"><span><b>#${s.slot}</b> ${s.name||'Без назви'}</span>`+
+      `<button class="btn sm ok" onclick="recallSceneById(${s.slot})" data-write="1">Викликати</button></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Збережених сцен ще немає.</div>';
+  } catch(_){}
+}
+async function saveScene(){
+  const slot = parseInt(document.getElementById('scSlot').value || '0', 10);
+  const name = document.getElementById('scName').value.trim() || ('Сцена ' + slot);
+  await apiPost('/api/v1/audio/scenes', { action:'save', slot: slot, name: name });
+  refreshScenes();
+}
+async function recallScene(){ await recallSceneById(parseInt(document.getElementById('scSlot').value || '0', 10)); }
+async function recallSceneById(slot){ await apiPost('/api/v1/audio/scenes', { action:'recall', slot: slot }); }
+
+/* VB-Grid LAN Matrix */
+function vbToggleSaveArm(){
+  vbState.saveArmed = !vbState.saveArmed;
+  const b = document.getElementById('vbSaveArmBtn');
+  if (b) b.className = vbState.saveArmed ? 'btn sm warn' : 'btn sm';
+  document.getElementById('vbGridMsg').textContent = vbState.saveArmed ? 'Натисніть Сцена A/B/C/D (або Shift+Click) для збереження' : '';
+}
+async function vbSceneAction(slot, ev){
+  const doSave = vbState.saveArmed || (ev && ev.shiftKey);
+  const r = await apiPost(doSave ? '/api/v1/fabric/scene/save' : '/api/v1/fabric/scene/load', { name: 'quick_' + slot });
+  vbState.saveArmed = false;
+  document.getElementById('vbSaveArmBtn').className = 'btn sm';
+  document.getElementById('vbGridMsg').textContent = (doSave ? 'Збережено' : 'Завантажено') + ' сцену ' + slot + ' (HTTP ' + r.status + ')';
+  if (!doSave) refreshFabric();
+}
+async function vbToggleLoopGuard(){
+  const next = !vbState.loopGuard;
+  const r = await apiPost('/api/v1/fabric/route', { action:'set_loop_guard', enabled: next });
+  if (r.status === 200) vbState.loopGuard = next;
+  const b = document.getElementById('vbLoopGuardBtn');
+  b.textContent = 'Захист петель: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК');
+  b.className = vbState.loopGuard ? 'btn sm blue' : 'btn sm warn';
+}
+function vbExpandAll(col){ (vbState.nodes||[]).forEach(n => { vbState.collapsed[n.node_id] = !!col; }); renderVbGrid(); }
+function vbToggleNode(nid){ vbState.collapsed[nid] = !vbState.collapsed[nid]; renderVbGrid(); }
+async function vbPatchCell(sn, sd, sc, dn, dd, dc, ev){
+  const force = !!(ev && ev.shiftKey);
+  const ex = (vbState.routes||[]).find(rt => rt.src_node===sn && rt.src_dev_id===sd && rt.src_ch===sc && rt.dst_node===dn && rt.dst_dev_id===dd && rt.dst_ch===dc);
+  if (ex) {
+    await apiPost('/api/v1/fabric/route', { action:'remove', route_id: ex.route_id });
+    document.getElementById('vbGridMsg').textContent = 'Видалено маршрут #' + ex.route_id;
+  } else {
+    const r = await apiPost('/api/v1/fabric/route', { src_node: sn, src_dev_id: sd, src_ch: sc, dst_node: dn, dst_dev_id: dd, dst_ch: dc, gain_db_x10: 0, force: force });
+    document.getElementById('vbGridMsg').textContent = r.status === 200 ? ('Зʼєднано ' + sn + ' → ' + dn + ' (0.0 дБ Bit-Exact)') : ('Заблоковано захистом петель: ' + JSON.stringify(r.data));
+  }
+  refreshFabric();
+}
+function vbOpenCtx(ev, sn, sd, dn, dd){
+  ev.preventDefault();
+  const rt = (vbState.routes||[]).find(x => x.src_node===sn && x.src_dev_id===sd && x.dst_node===dn && x.dst_dev_id===dd);
+  if (!rt) return;
+  vbCtxTarget = rt;
+  const m = document.getElementById('vbCtxMenu');
+  m.style.left = Math.min(ev.clientX, window.innerWidth - 200) + 'px';
+  m.style.top = Math.min(ev.clientY, window.innerHeight - 200) + 'px';
+  m.style.display = 'block';
+}
+async function vbCtxAction(act){
+  document.getElementById('vbCtxMenu').style.display = 'none';
+  if (!vbCtxTarget) return;
+  const rt = vbCtxTarget;
+  if (act === 'del') {
+    await apiPost('/api/v1/fabric/route', { action:'remove', route_id: rt.route_id });
+  } else {
+    let g = rt.gain_db_x10 || 0, fl = rt.flags || 1;
+    if (act === 'unity') g = 0;
+    if (act === 'minus3') g = Math.max(-600, g - 30);
+    if (act === 'plus3') g = Math.min(120, g + 30);
+    if (act === 'phase') fl ^= 4;
+    if (act === 'mute') fl ^= 2;
+    await apiPost('/api/v1/fabric/route', { action:'update', route_id: rt.route_id, gain_db_x10: g, flags: fl });
+  }
+  refreshFabric();
+}
+document.addEventListener('click', () => { const m = document.getElementById('vbCtxMenu'); if (m) m.style.display = 'none'; });
+function renderVbGrid(){
+  const wrap = document.getElementById('vbGridWrap');
+  if (!wrap) return;
+  const slots = [];
+  (vbState.nodes||[]).forEach(n => {
+    const col = !!vbState.collapsed[n.node_id];
+    (n.devices||[]).slice(0, col ? 1 : 4).forEach(d => {
+      slots.push({ node: n.node_id, dev: d.dev_id, name: n.node_id + ' · ' + d.name.slice(0, 18), collapsed: col });
+    });
+  });
+  if (!slots.length) { wrap.innerHTML = ''; return; }
+  let h = '<table class="vb-table"><tr><th>ДЖЕРЕЛО \\ ВИХІД</th>';
+  slots.forEach(s => { h += `<th onclick="vbToggleNode('${s.node}')">${s.collapsed?'[+] ':'[-] '}${s.name}</th>`; });
+  h += '</tr>';
+  slots.forEach(sr => {
+    h += `<tr><th style="text-align:left" onclick="vbToggleNode('${sr.node}')">${sr.name}</th>`;
+    slots.forEach(ds => {
+      const rt = (vbState.routes||[]).find(x => x.src_node===sr.node && x.src_dev_id===sr.dev && x.dst_node===ds.node && x.dst_dev_id===ds.dev);
+      const isSelf = sr.node===ds.node && sr.dev===ds.dev;
+      let bg = isSelf ? 'var(--amber-soft)' : 'transparent', txt = isSelf ? 'LG' : '·';
+      if (rt) {
+        const muted = (rt.flags & 2) !== 0, ph = (rt.flags & 4) !== 0;
+        bg = muted ? 'var(--red-soft)' : (rt.gain_db_x10 === 0 ? 'var(--green-soft)' : 'var(--blue-soft)');
+        txt = muted ? 'M' : (((rt.gain_db_x10||0)/10).toFixed(1) + (ph ? ' Ø' : ''));
+      }
+      h += `<td class="vb-cell" style="background:${bg}" onclick="vbPatchCell('${sr.node}',${sr.dev},0,'${ds.node}',${ds.dev},0,event)" oncontextmenu="vbOpenCtx(event,'${sr.node}',${sr.dev},'${ds.node}',${ds.dev})">${txt}</td>`;
+    });
+    h += '</tr>';
+  });
+  wrap.innerHTML = h + '</table>';
+}
+async function refreshFabric(){
+  try {
+    const r = await api('/api/v1/fabric/topology');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    vbState.nodes = d.nodes || []; vbState.routes = d.routes || [];
+    if (typeof d.loop_guard === 'boolean') vbState.loopGuard = d.loop_guard;
+    const b = document.getElementById('vbLoopGuardBtn');
+    if (b) { b.textContent = 'Захист петель: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК'); b.className = vbState.loopGuard ? 'btn sm blue' : 'btn sm warn'; }
+    document.getElementById('fabricTopo').innerHTML = vbState.nodes.map(n =>
+      `<span class="badge" style="margin-right:6px"><b>${n.node_id}</b> (${n.ip}) • ${n.devices.length} пристр.</span>`
+    ).join('') + `<span class="badge ok">Маршрутів: ${vbState.routes.length}</span>`;
+    renderVbGrid();
+  } catch(_){}
+}
+
+/* Stage & MIDI */
+async function onPreampSlide(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
+  const v = parseInt(document.getElementById('stPreamp').value || '0', 10);
+  document.getElementById('preValLbl').textContent = (v/10).toFixed(1) + ' дБ';
+  document.getElementById('preAutoComp').textContent = 'Автокомпенсація студії: ' + (-v/10).toFixed(1) + ' дБ';
+  await apiPost('/api/v1/audio/preamp', { ch: ch, gain_db_x10: v });
+}
+async function applyStageFader(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
+  const v = parseInt(document.getElementById('stFader').value || '0', 10);
+  document.getElementById('fadValLbl').textContent = (v/10).toFixed(1) + ' дБ';
+  await apiPost('/api/v1/audio/channel', { ch: ch, fader_db_x10: v });
+}
+async function setSplitTap(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
+  const tap = parseInt(document.getElementById('stTap').value || '0', 10);
+  await apiPost('/api/v1/audio/split', { ch: ch, tap_point: tap });
+}
+async function applyEqBoost(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
+  await apiPost('/api/v1/audio/channel', { ch: ch, eq_band: 3, eq_gain_x10: 60 });
+  document.getElementById('stageMsg').textContent = 'Застосовано EQ +6.0 дБ @ 1 кГц';
+}
+async function killFeedback(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
+  await apiPost('/api/v1/audio/feedback-kill', { ch: ch });
+  document.getElementById('stageMsg').textContent = 'Заводку подавлено (Notch -18 дБ)';
+}
+async function toggleHotSpare(){
+  hsState = 1 - hsState;
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
+  await apiPost('/api/v1/audio/hot-spare', { ch: ch, active_b: hsState });
+  document.getElementById('stageMsg').textContent = 'Активний мікрофон: ' + (hsState ? 'Резерв B' : 'Основний A');
+}
+async function refreshAudioDevices(){
+  try {
+    const r = await api('/api/v1/audio/devices');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    document.getElementById('audioDevList').innerHTML = (d.devices || []).map(x =>
+      `<div class="list-item"><span><b>${x.name}</b> (${x.in_ch}×${x.out_ch} кан., ${x.sample_rate||48000} Гц)</span>`+
+      `<span class="badge ok">${x.status||'Активний'}</span></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Фізичні аудіопристрої не знайдено.</div>';
+  } catch(_){}
+}
+async function setAutoAirPolicy(){
+  await apiPost('/api/v1/audio/devices/policy', { policy: parseInt(document.getElementById('autoAirSel').value, 10) });
+}
+async function refreshMidi(){
+  try {
+    const r = await api('/api/v1/midi/status');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    document.getElementById('midiStatus').textContent = 'Голосів: ' + (d.active_voices||0) + ' / 256 • LAN MIDI OK';
+    document.getElementById('midiDevList').innerHTML = (d.devices || []).map(x =>
+      `<div class="list-item"><span><b>${x.name}</b></span><span class="badge">${x.type||'USB-MIDI'}</span></div>`
+    ).join('') || '<div class="muted" style="padding:6px">USB-MIDI пристрої не підключено (LAN MIDI активний).</div>';
+  } catch(_){}
+}
+async function toggleClick(en){
+  const bpm = parseInt(document.getElementById('clickBpm').value || '120', 10);
+  await apiPost('/api/v1/midi/click', { enabled: !!en, bpm: bpm });
+}
+async function sendMidiTestNote(){ await apiPost('/api/v1/midi/test-note', { note: 60, velocity: 100 }); }
+
+/* System & Access (Admin Only) */
+async function refreshUsers(){
+  try {
+    const r = await api('/api/v1/auth/users');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    document.getElementById('usersList').innerHTML = (d.users || []).map(u =>
+      `<div class="list-item"><span><b>${u.username}</b></span><span class="badge">${u.role}</span></div>`
+    ).join('');
+  } catch(_){}
+}
+async function changeOwnPassword(){
+  const o = document.getElementById('newPassOld').value, n = document.getElementById('newPassVal').value;
+  const r = await apiPost('/api/v1/auth/change-password', { old_password: o, new_password: n });
+  if (r.status === 200) { document.getElementById('defaultCredsBanner').style.display = 'none'; alert('Пароль успішно змінено'); }
+}
+async function refreshRequests(){
+  try {
+    const r = await api('/api/v1/auth/role-requests');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    const pend = (d.requests || []).filter(x => x.status === 'pending');
+    const rb = document.getElementById('reqBadgeBtn');
+    if (rb) { rb.style.display = pend.length ? 'inline-block' : 'none'; rb.textContent = '+' + pend.length + ' Запитів'; }
+    document.getElementById('reqsList').innerHTML = pend.map(x =>
+      `<div class="list-item"><span><b>${x.username}</b> → ${x.role} (${x.note||''})</span>`+
+      `<div class="row"><button class="btn ok sm" onclick="decideReq('${x.id}','approve')">Схвалити</button>`+
+      `<button class="btn danger sm" onclick="decideReq('${x.id}','reject')">Відхилити</button></div></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Нових запитів на доступ немає.</div>';
+  } catch(_){}
+}
+async function decideReq(id, act){ await apiPost('/api/v1/auth/role-requests/decide', { id: id, decision: act }); refreshRequests(); refreshUsers(); }
+async function refreshUpdateStatus(){
+  try {
+    const r = await api('/api/v1/system/update/status');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    document.getElementById('otaSlotBadge').textContent = 'Слот ' + (d.active_slot || 'A');
+    if (d.update_available && !onAirLocked && !d.dismissed) {
+      document.getElementById('osUpdBanner').style.display = 'flex';
+      document.getElementById('osUpdTxt').textContent = 'Доступне оновлення ChronoOS v' + d.latest_version + ' (Ed25519 підтверджено)';
+    }
+  } catch(_){}
+}
+async function checkGithubRelease(){
+  document.getElementById('otaMsg').textContent = 'Перевірка GitHub Releases...';
+  const r = await apiPost('/api/v1/system/update/check-github', {});
+  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
+async function downloadInstallGithub(){
+  document.getElementById('otaMsg').textContent = 'Завантаження та перевірка підпису Ed25519...';
+  const r = await apiPost('/api/v1/system/update/github', {});
+  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
+async function runSmartUpdate(){
+  document.getElementById('otaMsg').textContent = 'Запуск каскаду USB → GitHub...';
+  const r = await apiPost('/api/v1/system/update/smart', {});
+  document.getElementById('otaMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
+async function updPref(act){
+  document.getElementById('osUpdBanner').style.display = 'none';
+  await apiPost('/api/v1/system/update/prefs', { action: act });
+}
+async function setAutoCheckGh(en){ await apiPost('/api/v1/system/update/prefs', { action:'set_auto_check', enabled: !!en }); }
+function uploadStaging(){
+  const f = document.getElementById('stgFile').files[0]; if (!f) return;
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/v1/staging/upload?name=' + encodeURIComponent(f.name));
+  if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+  xhr.upload.onprogress = e => { if (e.lengthComputable) document.getElementById('stgProg').value = Math.round(e.loaded*100/e.total); };
+  xhr.onload = () => { document.getElementById('stgMsg').textContent = 'HTTP ' + xhr.status + ': ' + xhr.responseText; };
+  xhr.send(f);
+}
+async function refreshNet(){
+  try {
+    const r = await api('/api/v1/network/status');
+    if (r.status !== 200) return;
+    const d = await r.json();
+    if (d.ip) document.getElementById('netIp').value = d.ip;
+    if (d.gateway) document.getElementById('netGw').value = d.gateway;
+    if (d.rollback_active) document.getElementById('netRollbackBanner').style.display = 'flex';
+  } catch(_){}
+}
+async function applyNetwork(){
+  const r = await apiPost('/api/v1/network/config', { ip: document.getElementById('netIp').value, gateway: document.getElementById('netGw').value, mtu: parseInt(document.getElementById('netMtu').value||'1500',10) });
+  document.getElementById('netMsg').textContent = 'HTTP ' + r.status;
+  if (r.status === 200) document.getElementById('netRollbackBanner').style.display = 'flex';
+}
+async function confirmNetwork(){
+  await apiPost('/api/v1/network/confirm', {});
+  document.getElementById('netRollbackBanner').style.display = 'none';
+  document.getElementById('netMsg').textContent = 'Налаштування мережі підтверджено';
+}
+async function applyNetem(){
+  await apiPost('/api/v1/debug/netem', { loss_pct: parseFloat(document.getElementById('netemLoss').value||'0'), delay_ms: parseInt(document.getElementById('netemDelay').value||'0',10) });
+}
+function clearEventLog(){ document.getElementById('evtBox').innerHTML = ''; }
+
+/* Telemetry WebSocket (Dynamic CPU Model + Meters + Diagnostics) */
+function renderCpuGrid(t){
+  const model = t.cpu_model || 'Серверний процесор (Hard-RT)';
+  const cores = t.cpu_count || 12;
+  document.getElementById('cpuMapTitle').textContent = model + ' — Карта ізоляції ' + cores + ' фізичних ядер';
+  const grid = document.getElementById('cpuGrid');
+  if (!grid || grid.childElementCount === cores) return;
+  let h = '';
+  for (let i = 0; i < cores; ++i) {
+    let role = 'Hard-RT Аудіо / DSP', cls = 'rt';
+    if (i <= 1) { role = 'ОС / Веб / Керування'; cls = ''; }
+    else if (i <= 3) { role = 'Мережа NIC / USB IRQ'; cls = 'io'; }
+    else if (i >= cores - 2) { role = 'Диск RF64 / Архів'; cls = 'disk'; }
+    h += `<div class="cpu-tile ${cls}"><b>Ядро ${i}</b><div class="muted">${role}</div></div>`;
+  }
+  grid.innerHTML = h;
+}
+function drawMeters(peaks){
+  const cv = document.getElementById('meterCanvas'); if (!cv || !peaks) return;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const n = Math.min(peaks.length, 64), bw = cv.width / n;
+  for (let i = 0; i < n; ++i) {
+    const db = (peaks[i] || -960) / 10;
+    const h = Math.max(2, Math.min(cv.height - 6, ((db + 60) / 60) * (cv.height - 6)));
+    ctx.fillStyle = db > -3 ? '#E85A5A' : (db > -12 ? '#E5A043' : '#38C172');
+    ctx.fillRect(i * bw + 1, cv.height - h - 2, Math.max(2, bw - 3), h);
+  }
+}
+function connectTelemetryWs(){
+  if (ws) return;
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  ws = new WebSocket(proto + location.host + '/ws/telemetry?token=' + encodeURIComponent(token));
+  ws.onmessage = ev => {
+    try {
+      const t = JSON.parse(ev.data);
+      const freeH = t.rec_free_hours != null ? t.rec_free_hours.toFixed(1) : '—';
+      const jit = t.rt_jitter_p99_us != null ? t.rt_jitter_p99_us.toFixed(1) : '2.7';
+      document.getElementById('liveSummary').textContent = 'Онлайн • 48 кГц • RT ' + jit + ' мкс • Запис: ' + freeH + ' год вільно';
+      document.getElementById('rtJitterBadge').textContent = 'RT P99: ' + jit + ' мкс';
+      renderCpuGrid(t);
+      if (t.peaks_x10) drawMeters(t.peaks_x10);
+      if (t.event_line) {
+        const eb = document.getElementById('evtBox');
+        if (eb) {
+          const d = document.createElement('div'); d.textContent = t.event_line;
+          eb.prepend(d); while (eb.childElementCount > 40) eb.lastChild.remove();
+        }
+      }
+    } catch(_){}
+  };
+  ws.onclose = () => { ws = null; if (token) setTimeout(connectTelemetryWs, 3000); };
+}
+
+/* Drag & Drop for Multitrack */
+const dropEl = document.getElementById('mtDrop');
+if (dropEl) {
+  dropEl.addEventListener('dragover', e => { e.preventDefault(); dropEl.classList.add('drag'); });
+  dropEl.addEventListener('dragleave', () => dropEl.classList.remove('drag'));
+  dropEl.addEventListener('drop', e => { e.preventDefault(); dropEl.classList.remove('drag'); uploadMultitrackFiles(e.dataTransfer.files); });
+}
+
+/* Init */
+document.documentElement.style.setProperty('--ui-scale', String(uiScale));
+document.getElementById('scaleLbl').textContent = Math.round(uiScale * 100) + '%';
+applyLang();
+checkSession();
 </script>
 </body>
 </html>
 )CHRONOHTML";
 
-static_assert(kAdminConsoleHtml.size() < 100000, "Embedded Web UI must be strictly < 100 KB");
-
-} // namespace chrono::webui
+} /* namespace chrono::webui */

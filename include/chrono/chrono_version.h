@@ -7,9 +7,9 @@
 
 #define CHRONO_VERSION_MAJOR 1
 #define CHRONO_VERSION_MINOR 8
-#define CHRONO_VERSION_PATCH 0
+#define CHRONO_VERSION_PATCH 1
 
-#define CHRONO_VERSION_SHORT "1.8.0"
-#define CHRONO_VERSION_FULL  "1.8.0-vb-matrix"
+#define CHRONO_VERSION_SHORT "1.8.1"
+#define CHRONO_VERSION_FULL  "1.8.1-clean-webui"
 
 #endif /* CHRONO_VERSION_H */
