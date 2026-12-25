@@ -377,7 +377,9 @@ enum class ConnMode : uint8_t {
     HTTP_HEADERS = 0,
     HTTP_SMALL_BODY,
     HTTP_STREAM_STAGING,
+    HTTP_STREAM_MT_CHUNK,
     HTTP_STREAM_OTA,
+    HTTP_WAIT_MT_JOB,
     WEBSOCKET,
     WEBSOCKET_PFL,
     CLOSING
@@ -399,6 +401,11 @@ struct ClientConn {
     int                   stream_fd      = -1;
     std::string           stream_tmp_path;
     std::string           stream_final_name;
+    std::string           mt_session_id;
+    uint64_t              mt_chunk_offset = 0;
+    uint8_t               mt_chunk_eof    = 0;
+    uint32_t              mt_wait_job_id  = 0;
+    uint64_t              mt_wait_since_ns = 0;
     chrono::crypto::Sha256 stream_sha;
     bool                  close_after_tx = false;
     bool                  activate_ota   = false;
@@ -522,9 +529,11 @@ private:
 
     void clear_netem_qdisc(std::string_view reason);
     void check_netem_expiry();
+    void check_mt_waiting_jobs();
     void reap_slowloris_connections();
     bool start_vault_throttled_download(ClientConn &c);
 
+    uint32_t next_mt_job_id_ = 1;
     std::unordered_map<int, ClientConn> conns_;
 };
 
@@ -1319,6 +1328,7 @@ void ChronoRemoted::tick_60hz() {
     /* 3. Check 60-Second Dead-Man's Network Rollback timer, HiL NetEm expiry & Slowloris reaper */
     check_deadman_network_rollback();
     check_netem_expiry();
+    check_mt_waiting_jobs();
     if ((tick_counter_ % 15ULL) == 0ULL) {
         reap_slowloris_connections();
         std::string rsp = read_text_file("/run/chrono_respawns", 32);
@@ -2058,17 +2068,19 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         return;
     }
 
-    /* 2. Streaming large uploads: /api/v1/staging/upload, /api/v1/system/ota, /api/v1/midi/instruments/upload */
+    /* 2. Streaming large uploads: /api/v1/staging/upload, /api/v1/system/ota, /api/v1/midi/instruments/upload, /api/v1/multitrack/upload-chunk */
     if (c.method == "POST" && (c.path == "/api/v1/staging/upload" ||
                                c.path == "/api/v1/system/ota" ||
-                               c.path == "/api/v1/midi/instruments/upload")) {
+                               c.path == "/api/v1/midi/instruments/upload" ||
+                               c.path == "/api/v1/multitrack/upload-chunk")) {
         if (c.claims.role == Role::NONE) {
             queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"AUTH_REQUIRED\"}");
             return;
         }
         bool is_inst_up = (c.path == "/api/v1/midi/instruments/upload");
-        if ((!is_inst_up && c.claims.role != Role::ADMIN) ||
-            (is_inst_up && c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER)) {
+        bool is_mt_up   = (c.path == "/api/v1/multitrack/upload-chunk");
+        if ((!is_inst_up && !is_mt_up && c.claims.role != Role::ADMIN) ||
+            ((is_inst_up || is_mt_up) && c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER)) {
             log_event(CHRONO_EVT_SECURITY, "RBAC_DENIED",
                       std::string("Role ") + role_to_str(c.claims.role) + " denied on " + c.path);
             queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN\"}");
@@ -2083,6 +2095,83 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         }
         if (c.content_length == 0) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"EMPTY_BODY\"}");
+            return;
+        }
+
+        if (is_mt_up) {
+            /* Enforce 1 GiB XFS free-space reserve on /var/rec (HTTP 507 Insufficient Storage) */
+            struct statvfs sv{};
+            if (::statvfs("/var/rec", &sv) == 0) {
+                uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+                constexpr uint64_t kReserve = 1024ULL * 1024ULL * 1024ULL;
+                if (avail < kReserve + static_cast<uint64_t>(c.content_length)) {
+                    queue_http_response(c, 507, "Insufficient Storage", "application/json",
+                                        "{\"error\":\"INSUFFICIENT_STORAGE\",\"min_reserve_gib\":1}");
+                    return;
+                }
+            }
+            auto qparam = [&](const std::string &key, const std::string &def) {
+                std::string k = key + "=";
+                size_t p = c.query.find(k);
+                if (p == std::string::npos) return def;
+                std::string sub = c.query.substr(p + k.size());
+                size_t amp = sub.find('&');
+                if (amp != std::string::npos) sub = sub.substr(0, amp);
+                return sub;
+            };
+            std::string sid   = sanitize_filename(qparam("session", "default"));
+            std::string fname = sanitize_filename(qparam("file", "track.wav"));
+            uint64_t off      = std::strtoull(qparam("offset", "0").c_str(), nullptr, 10);
+            uint8_t eof_f     = (qparam("eof", "0") == "1") ? 1U : 0U;
+            if (sid.empty() || fname.empty()) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_MT_PARAMS\"}");
+                return;
+            }
+            ::mkdir("/var/rec/multitracks", 0755);
+            std::string sdir = "/var/rec/multitracks/" + sid;
+            std::string rdir = sdir + "/raw";
+            ::mkdir(sdir.c_str(), 0755);
+            ::mkdir(rdir.c_str(), 0755);
+
+            c.mt_session_id     = sid;
+            c.stream_final_name = fname;
+            c.stream_tmp_path   = rdir + "/" + fname;
+            c.mt_chunk_offset   = off;
+            c.mt_chunk_eof      = eof_f;
+            c.mode              = ConnMode::HTTP_STREAM_MT_CHUNK;
+
+            int flags = O_WRONLY | O_CREAT | O_CLOEXEC;
+            if (off == 0ULL) flags |= O_TRUNC;
+            c.stream_fd = ::open(c.stream_tmp_path.c_str(), flags, 0644);
+            if (c.stream_fd < 0) {
+                queue_http_response(c, 500, "Internal Server Error", "application/json",
+                                    "{\"error\":\"MT_CHUNK_OPEN_FAILED\"}");
+                return;
+            }
+            if (off > 0ULL && ::lseek(c.stream_fd, static_cast<off_t>(off), SEEK_SET) < 0) {
+                ::close(c.stream_fd);
+                c.stream_fd = -1;
+                queue_http_response(c, 500, "Internal Server Error", "application/json",
+                                    "{\"error\":\"MT_CHUNK_SEEK_FAILED\"}");
+                return;
+            }
+            c.stream_sha.reset();
+            c.body_received = 0;
+            c.last_flushed  = 0;
+            if (!c.rx_buf.empty()) {
+                size_t take = std::min(c.rx_buf.size(), c.content_length);
+                if (::write(c.stream_fd, c.rx_buf.data(), take) != static_cast<ssize_t>(take)) {
+                    queue_http_response(c, 500, "Internal Server Error", "application/json",
+                                        "{\"error\":\"MT_CHUNK_WRITE_FAILED\"}");
+                    return;
+                }
+                c.stream_sha.update(c.rx_buf.data(), take);
+                c.body_received += take;
+                c.rx_buf.erase(0, take);
+            }
+            if (c.body_received >= c.content_length) {
+                finish_streaming_body(c);
+            }
             return;
         }
 
@@ -2177,6 +2266,19 @@ void ChronoRemoted::finish_streaming_body(ClientConn &c) {
     c.stream_fd = -1;
     auto dig = c.stream_sha.finalize();
     std::string sha_hex = chrono::crypto::to_hex(dig.data(), dig.size());
+
+    if (c.mode == ConnMode::HTTP_STREAM_MT_CHUNK) {
+        c.stream_tmp_path.clear();
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"session\":\"" << json_escape(c.mt_session_id)
+           << "\",\"file\":\"" << json_escape(c.stream_final_name)
+           << "\",\"offset\":" << c.mt_chunk_offset
+           << ",\"bytes\":" << c.content_length
+           << ",\"eof\":" << static_cast<unsigned>(c.mt_chunk_eof)
+           << ",\"sha256\":\"" << sha_hex << "\"}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), true);
+        return;
+    }
 
     if (c.mode == ConnMode::HTTP_STREAM_STAGING) {
         bool is_inst = (c.stream_final_name.rfind("/var/rec/instruments/", 0) == 0);
@@ -3599,6 +3701,232 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
+    /* ===================== Phase-U5 Multitrack & Virtual Soundcheck API ===================== */
+    if (c.method == "GET" && c.path == "/api/v1/multitrack/list") {
+        ChronoAudioState aud{};
+        if (bus_) (void)chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"player\":{"
+           << "\"state\":" << static_cast<unsigned>(aud.mt_state)
+           << ",\"mode\":" << static_cast<unsigned>(aud.mt_mode)
+           << ",\"pin_to_ram\":" << static_cast<unsigned>(aud.mt_pin_to_ram)
+           << ",\"loop_enabled\":" << static_cast<unsigned>(aud.mt_loop_enabled)
+           << ",\"channels\":" << aud.mt_channels
+           << ",\"lan_offset\":" << aud.mt_lan_offset
+           << ",\"trim_db_x10\":" << aud.mt_trim_db_x10
+           << ",\"sample_rate\":" << aud.mt_sample_rate
+           << ",\"underruns\":" << aud.mt_underruns
+           << ",\"pos_frame\":" << aud.mt_pos_frame
+           << ",\"total_frames\":" << aud.mt_total_frames
+           << ",\"loop_a_frame\":" << aud.mt_loop_a_frame
+           << ",\"loop_b_frame\":" << aud.mt_loop_b_frame
+           << ",\"ram_bytes\":" << aud.mt_ram_bytes
+           << ",\"session_id\":\"" << json_escape(aud.mt_session_id)
+           << "\",\"title\":\"" << json_escape(aud.mt_title)
+           << "\",\"peaks_x10\":[";
+        uint32_t pk_lim = std::min<uint32_t>(aud.mt_channels ? aud.mt_channels : 64U, CHRONO_MAX_AUDIO_CH);
+        for (uint32_t i = 0; i < pk_lim; ++i) {
+            if (i) js << ",";
+            uint32_t ch_i = (aud.mt_mode == 2U) ? std::min<uint32_t>(aud.mt_lan_offset + i, 255U) : i;
+            js << aud.split_peak_dbfs_x10[ch_i];
+        }
+        js << "]},\"sessions\":[";
+        DIR *d = ::opendir("/var/rec/multitracks");
+        bool first = true;
+        if (d) {
+            struct dirent *de;
+            while ((de = ::readdir(d)) != nullptr) {
+                std::string sid(de->d_name);
+                if (sid.empty() || sid[0] == '.') continue;
+                std::string sp = "/var/rec/multitracks/" + sid + "/session.json";
+                std::string content = read_text_file(sp.c_str(), 131072);
+                if (!content.empty() && content.front() == '{') {
+                    if (!first) js << ",";
+                    first = false;
+                    js << content;
+                }
+            }
+            ::closedir(d);
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path.rfind("/api/v1/multitrack/", 0) == 0) {
+        if (c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ENGINEER_REQUIRED\"}", keep_alive);
+            return;
+        }
+        if (c.path == "/api/v1/multitrack/session/create") {
+            struct statvfs sv{};
+            if (::statvfs("/var/rec", &sv) == 0) {
+                uint64_t avail = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+                if (avail < 1024ULL * 1024ULL * 1024ULL) {
+                    queue_http_response(c, 507, "Insufficient Storage", "application/json",
+                                        "{\"error\":\"INSUFFICIENT_STORAGE\"}", keep_alive);
+                    return;
+                }
+            }
+            std::string title, sid;
+            json_get_string(body, "title", title);
+            json_get_string(body, "session_id", sid);
+            if (sid.empty()) sid = "mt_" + std::to_string(unix_ms());
+            sid = sanitize_filename(sid);
+            if (title.empty()) title = sid;
+            ::mkdir("/var/rec/multitracks", 0755);
+            std::string sdir = "/var/rec/multitracks/" + sid;
+            std::string rdir = sdir + "/raw";
+            ::mkdir(sdir.c_str(), 0755);
+            ::mkdir(rdir.c_str(), 0755);
+            std::ostringstream ok;
+            ok << "{\"ok\":true,\"session_id\":\"" << json_escape(sid)
+               << "\",\"title\":\"" << json_escape(title) << "\"}";
+            queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+            return;
+        }
+
+        if (c.path == "/api/v1/multitrack/finalize" ||
+            c.path == "/api/v1/multitrack/generate-demo" ||
+            c.path == "/api/v1/multitrack/import-vault") {
+            if (!bus_) {
+                queue_http_response(c, 503, "Service Unavailable", "application/json", "{\"error\":\"BUS_OFFLINE\"}", keep_alive);
+                return;
+            }
+            std::string sid, title, vfile;
+            json_get_string(body, "session_id", sid);
+            json_get_string(body, "title", title);
+            json_get_string(body, "vault_file", vfile);
+            if (sid.empty()) {
+                size_t p = c.query.find("session=");
+                if (p != std::string::npos) {
+                    sid = c.query.substr(p + 8);
+                    size_t a = sid.find('&');
+                    if (a != std::string::npos) sid = sid.substr(0, a);
+                }
+            }
+            if (sid.empty()) sid = "mt_" + std::to_string(unix_ms());
+            sid = sanitize_filename(sid);
+            vfile = sanitize_filename(vfile);
+
+            int64_t ch = 32, dur = 16;
+            json_get_int(body, "channels", ch);
+            json_get_int(body, "duration_sec", dur);
+            uint32_t op = (c.path == "/api/v1/multitrack/finalize") ? 1U
+                        : (c.path == "/api/v1/multitrack/generate-demo") ? 2U : 3U;
+
+            std::ostringstream rj;
+            rj << "{\"session_id\":\"" << json_escape(sid)
+               << "\",\"title\":\"" << json_escape(title)
+               << "\",\"vault_file\":\"" << json_escape(vfile) << "\"}";
+            write_text_file("/run/chrono_mt_job_req.json", rj.str(), 0644);
+
+            uint32_t jid = next_mt_job_id_++;
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_MT_JOB;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = jid;
+            cmd.param_u32[1]   = op;
+            cmd.param_u32[2]   = static_cast<uint32_t>(std::clamp<int64_t>(ch, 2, 64));
+            cmd.param_u32[3]   = static_cast<uint32_t>(std::clamp<int64_t>(dur, 4, 120));
+            chrono_cmd_enqueue(bus_, cmd);
+
+            c.mode            = ConnMode::HTTP_WAIT_MT_JOB;
+            c.mt_wait_job_id  = jid;
+            c.mt_wait_since_ns= mono_ns();
+            return;
+        }
+
+        if (c.path == "/api/v1/multitrack/transport") {
+            std::string action, sid;
+            json_get_string(body, "action", action);
+            json_get_string(body, "session_id", sid);
+            int64_t mode = -1, pin = 0, lan_off = 0, loop_en = 1, frame = 0, la = 0, lb = 0, trim_x10 = 0;
+            bool has_mode = json_get_int(body, "mode", mode);
+            json_get_int(body, "pin_to_ram", pin);
+            json_get_int(body, "lan_offset", lan_off);
+            json_get_int(body, "loop_enabled", loop_en);
+            json_get_int(body, "frame", frame);
+            json_get_int(body, "loop_a", la);
+            json_get_int(body, "loop_b", lb);
+            json_get_int(body, "trim_db_x10", trim_x10);
+
+            /* Hard ON AIR broadcast interlock: block VIRTUAL_SOUNDCHECK (mode == 1) with HTTP 423 Locked! */
+            ChronoAudioState cur_aud{};
+            if (bus_) (void)chrono_audio_read(bus_, cur_aud);
+            const bool wants_vsc = (has_mode && mode == 1) ||
+                                   (action == "load" && (!has_mode || mode == 1)) ||
+                                   (action == "play" && cur_aud.mt_mode == 1U);
+            if (frame_.on_air_locked && wants_vsc) {
+                log_event(CHRONO_EVT_SECURITY, "ON_AIR_INTERLOCK",
+                          "Blocked Virtual Soundcheck with HTTP 423 Locked while ON AIR is active!");
+                queue_http_response(c, 423, "Locked", "application/json",
+                                    "{\"error\":\"ON_AIR_INTERLOCK\",\"message\":\"Virtual Soundcheck blocked while ON AIR is locked\"}",
+                                    keep_alive);
+                return;
+            }
+
+            if (bus_) {
+                ChronoCommandSlot cmd{};
+                cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+                cmd.issued_mono_ns = mono_ns();
+                if (action == "load" && !sid.empty()) {
+                    sid = sanitize_filename(sid);
+                    write_text_file("/run/chrono_mt_load_req.txt", sid + "\n", 0644);
+                    cmd.opcode       = CHRONO_CMD_MT_LOAD;
+                    cmd.param_u32[0] = static_cast<uint32_t>(has_mode ? std::clamp<int64_t>(mode, 0, 2) : 1);
+                    cmd.param_u32[1] = pin ? 1U : 0U;
+                    cmd.param_u32[2] = static_cast<uint32_t>(std::clamp<int64_t>(lan_off, 0, 255));
+                    cmd.param_u32[3] = loop_en ? 1U : 0U;
+                    chrono_cmd_enqueue(bus_, cmd);
+                } else {
+                    cmd.opcode = CHRONO_CMD_MT_TRANSPORT;
+                    if (action == "stop")       cmd.param_u32[0] = 0U;
+                    else if (action == "play")  cmd.param_u32[0] = 1U;
+                    else if (action == "pause") cmd.param_u32[0] = 2U;
+                    else if (action == "seek") {
+                        cmd.param_u32[0] = 3U;
+                        uint64_t f64 = static_cast<uint64_t>(std::max<int64_t>(0, frame));
+                        cmd.param_u32[1] = static_cast<uint32_t>(f64 & 0xFFFFFFFFULL);
+                        cmd.param_u32[2] = static_cast<uint32_t>((f64 >> 32) & 0xFFFFFFFFULL);
+                    } else if (action == "loop") {
+                        cmd.param_u32[0] = 4U;
+                        cmd.param_u32[1] = static_cast<uint32_t>(std::max<int64_t>(0, la));
+                        cmd.param_u32[2] = static_cast<uint32_t>(std::max<int64_t>(0, lb));
+                        cmd.param_u32[3] = loop_en ? 1U : 0U;
+                    } else if (action == "trim") {
+                        cmd.param_u32[0] = 5U;
+                        cmd.param_i32[0] = static_cast<int32_t>(std::clamp<int64_t>(trim_x10, -240, 120));
+                    } else if (action == "mode") {
+                        cmd.param_u32[0] = 6U;
+                        cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(has_mode ? mode : 0, 0, 2));
+                        cmd.param_u32[2] = static_cast<uint32_t>(std::clamp<int64_t>(lan_off, 0, 255));
+                        cmd.param_u32[3] = (body.find("pin_to_ram") != std::string::npos) ? (pin ? 1U : 0U) : 2U;
+                    }
+                    chrono_cmd_enqueue(bus_, cmd);
+                }
+            }
+            queue_http_response(c, 200, "OK", "application/json",
+                                "{\"ok\":true,\"action\":\"" + json_escape(action) + "\"}", keep_alive);
+            return;
+        }
+
+        if (c.path == "/api/v1/multitrack/delete") {
+            std::string sid;
+            json_get_string(body, "session_id", sid);
+            sid = sanitize_filename(sid);
+            if (sid.empty()) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_SESSION_ID\"}", keep_alive);
+                return;
+            }
+            std::string sdir = "/var/rec/multitracks/" + sid;
+            (void)run_proc({"/bin/rm", "-rf", sdir});
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"deleted\":\"" + json_escape(sid) + "\"}", keep_alive);
+            return;
+        }
+    }
+
     /* All remaining System, Network, WireGuard, RBAC & OTA endpoints require Admin */
     if (c.claims.role != Role::ADMIN) {
         log_event(CHRONO_EVT_SECURITY, "RBAC_DENIED",
@@ -4327,7 +4655,9 @@ void ChronoRemoted::on_client_readable(int fd) {
         if (cur_it == conns_.end()) return;
         ClientConn &c = cur_it->second;
         c.last_rx_ns = mono_ns();
-        if (c.mode == ConnMode::HTTP_STREAM_STAGING || c.mode == ConnMode::HTTP_STREAM_OTA) {
+        if (c.mode == ConnMode::HTTP_STREAM_STAGING ||
+            c.mode == ConnMode::HTTP_STREAM_MT_CHUNK ||
+            c.mode == ConnMode::HTTP_STREAM_OTA) {
             size_t rem  = c.content_length - c.body_received;
             size_t take = std::min(static_cast<size_t>(n), rem);
             if (take > 0) {
@@ -4673,6 +5003,31 @@ bool ChronoRemoted::start_vault_throttled_download(ClientConn &c) {
     /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
     (void)users_.load_or_bootstrap("/etc/chrono/users.json");
     return true;
+}
+
+void ChronoRemoted::check_mt_waiting_jobs() {
+    if (!bus_) return;
+    ChronoAudioState aud{};
+    if (!chrono_audio_read(bus_, aud)) return;
+    const uint64_t now = mono_ns();
+    for (auto &kv : conns_) {
+        ClientConn &c = kv.second;
+        if (c.mode != ConnMode::HTTP_WAIT_MT_JOB) continue;
+        if (aud.mt_job_done_id >= c.mt_wait_job_id) {
+            std::string res = read_text_file("/run/chrono_mt_job_res.json", 131072);
+            if (res.empty()) res = "{\"ok\":false,\"error\":\"JOB_RESULT_MISSING\"}";
+            int code = (aud.mt_job_err == 0U) ? 200 : 500;
+            c.mode = ConnMode::HTTP_HEADERS;
+            c.mt_wait_job_id = 0;
+            queue_http_response(c, code, (code == 200) ? "OK" : "Internal Server Error",
+                                "application/json", res, true);
+        } else if (now - c.mt_wait_since_ns > 90000000000ULL) {
+            c.mode = ConnMode::HTTP_HEADERS;
+            c.mt_wait_job_id = 0;
+            queue_http_response(c, 504, "Gateway Timeout", "application/json",
+                                "{\"ok\":false,\"error\":\"MT_JOB_TIMEOUT\"}", false);
+        }
+    }
 }
 
 void ChronoRemoted::shutdown_clean() {

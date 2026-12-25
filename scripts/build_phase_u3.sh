@@ -78,7 +78,7 @@ if ! command -v mksquashfs >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 |
     apk add --no-cache \
         bash binutils gcc g++ make bc bison flex perl patch diffutils findutils \
         musl-dev elfutils-dev openssl-dev linux-headers libdrm-dev xz zstd tar gzip cpio \
-        squashfs-tools grub grub-efi xorriso mtools dosfstools e2fsprogs e2fsprogs-extra xfsprogs \
+        squashfs-tools grub grub-efi grub-bios xorriso mtools dosfstools e2fsprogs e2fsprogs-extra xfsprogs \
         util-linux util-linux-misc sfdisk blkid intel-ucode amd-ucode \
         wireguard-tools iproute2 ethtool busybox-static curl \
         openssh dmidecode pciutils nvme-cli lm-sensors pax-utils || [ -x /usr/bin/g++ ]
@@ -157,8 +157,13 @@ gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static \
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread \
     "${SRC_BUNDLE_DIR}/src/phase0_beacon/chrono_cyclictest.c" -o "${BUILD_ROOT}/bin/chrono_cyclictest"
 
+VERSION_SHORT="$(grep '^#define CHRONO_VERSION_SHORT' "${SRC_BUNDLE_DIR}/include/chrono/chrono_version.h" | awk -F'"' '{print $2}')"
+VERSION_FULL="$(grep '^#define CHRONO_VERSION_FULL' "${SRC_BUNDLE_DIR}/include/chrono/chrono_version.h" | awk -F'"' '{print $2}')"
+[ -n "$VERSION_SHORT" ] || VERSION_SHORT="1.5.0"
+[ -n "$VERSION_FULL" ]  || VERSION_FULL="1.5.0-unified"
+
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-    -DCHRONO_OS_VERSION_STR=\"1.4.0-unified\" \
+    -DCHRONO_OS_VERSION_STR=\"${VERSION_FULL}\" \
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     "${SRC_BUNDLE_DIR}/src/remoted/chrono_remoted.cpp" \
     "${SRC_BUNDLE_DIR}/src/remoted/crypto_primitives.cpp" \
@@ -409,6 +414,40 @@ cp -f "$OUT_KCFG" "${RELEASE_DIR}/chrono_x99_rt.resolved.config"
 cp -f "${BUILD_ROOT}/out/kernel.release" "${RELEASE_DIR}/kernel.release"
 (cd "$RELEASE_DIR" && sha256sum vmlinuz-chrono-rt initramfs-chrono.img rootfs.squashfs > manifest.sha256)
 
-echo "=== [6/6] ChronoOS v1.4.0-unified Release Artifacts Ready ==="
+echo "=== [6/6] Building Hybrid UEFI + BIOS Installer ISO (chrono_os_v${VERSION_SHORT}_installer.iso) ==="
+ISO_ROOT="${BUILD_ROOT}/iso_root"
+PAY_ROOT="${BUILD_ROOT}/iso_payload"
+rm -rf "$ISO_ROOT" "$PAY_ROOT"
+mkdir -p "${ISO_ROOT}/boot/grub" "${PAY_ROOT}/chrono_factory_media"
+grub-mkstandalone -O x86_64-efi \
+    -o "${PAY_ROOT}/chrono_factory_media/BOOTX64.EFI" \
+    "boot/grub/grub.cfg=/dev/null" 2>/dev/null || true
+cp -f "${RELEASE_DIR}/vmlinuz-chrono-rt"    "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${RELEASE_DIR}/initramfs-chrono.img" "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${RELEASE_DIR}/rootfs.squashfs"      "${PAY_ROOT}/chrono_factory_media/"
+cp -f "${RELEASE_DIR}/manifest.sha256"      "${PAY_ROOT}/chrono_factory_media/"
+(cd "$PAY_ROOT" && find chrono_factory_media -print0 | cpio --null -ov --format=newc 2>/dev/null > "${BUILD_ROOT}/iso_payload.cpio")
+cat "${RELEASE_DIR}/initramfs-chrono.img" "${BUILD_ROOT}/iso_payload.cpio" > "${ISO_ROOT}/boot/initramfs-installer.img"
+cp -f "${RELEASE_DIR}/vmlinuz-chrono-rt" "${ISO_ROOT}/boot/vmlinuz-chrono-rt"
+cat << ISOGRUB > "${ISO_ROOT}/boot/grub/grub.cfg"
+set timeout=5
+set default=0
+
+menuentry "ChronoOS v${VERSION_SHORT} - Visual Installer (Local GUI + LAN Web :8080)" {
+    linux /boot/vmlinuz-chrono-rt chrono.mode=installer chrono.live=1 pcie_aspm=off console=tty0
+    initrd /boot/initramfs-installer.img
+}
+
+menuentry "ChronoOS v${VERSION_SHORT} - Live RAM Stagebox Trial (No Disk Changes)" {
+    linux /boot/vmlinuz-chrono-rt chrono.live=1 nosmt pcie_aspm=off processor.max_cstate=1 intel_idle.max_cstate=0 tsc=reliable clocksource=tsc nomodeset quiet loglevel=3 console=tty0
+    initrd /boot/initramfs-installer.img
+}
+ISOGRUB
+VOL_ID="CHRONO_OS_V$(echo "${VERSION_SHORT}" | tr '.' '_')"
+ISO_OUT="${RELEASE_DIR}/chrono_os_v${VERSION_SHORT}_installer.iso"
+grub-mkrescue -o "$ISO_OUT" "$ISO_ROOT" -- -volid "$VOL_ID"
+xorriso -indev "$ISO_OUT" -report_el_torito as_mkisofs
+
+echo "=== [6/6] ChronoOS v${VERSION_FULL} Release Artifacts Ready ==="
 ls -lh "$RELEASE_DIR"
 cat "${RELEASE_DIR}/manifest.sha256"

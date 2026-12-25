@@ -89,7 +89,7 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
   <div class="brand">
     <div class="brand-dot" id="wsDot"></div>
     <h1 id="hudHost">CHRONO-OS</h1>
-    <span id="hudVer">v1.3.0-installer</span>
+    <span id="hudVer">v1.5.0-unified</span>
   </div>
   <div class="pills">
     <div class="pill warn" id="hudReqBadge" style="display:none;cursor:pointer" onclick="showTab(5)">+0 Requests</div>
@@ -188,6 +188,7 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
       <div class="tab" onclick="showTab(5);refreshUsers()">Users & Role Requests</div>
       <div class="tab" onclick="showTab(6);refreshDevices()">Audio Devices & Auto-Air</div>
       <div class="tab" onclick="showTab(7);refreshMidi()">MIDI, LAN Hub & USB Multi-Out</div>
+      <div class="tab" onclick="showTab(8);refreshMt()">Multitrack & Virtual Soundcheck</div>
     </div>
 
     <div class="pane active" id="pane0">
@@ -431,6 +432,67 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
           </div>
           <div id="midiInstBox" class="logbox" style="max-height:110px;margin-bottom:8px"></div>
           <div id="usbOutBox" class="logbox" style="max-height:110px"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="pane" id="pane8">
+      <div class="card-title">
+        <span>Multitrack Browser Upload &amp; Hard-RT Virtual Soundcheck (XFS Linear / ECC RAM)</span>
+        <span id="mtBadge" class="pill">STOPPED | OFF</span>
+      </div>
+      <div class="grid2">
+        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <div class="card-title"><span>1. Upload Stems (.wav / .rf64 / .tar) or Generate Demo Band</span></div>
+          <div id="mtDrop" style="border:2px dashed var(--cyan);border-radius:6px;padding:12px;text-align:center;background:#08101c;margin-bottom:8px;cursor:pointer"
+               ondragover="event.preventDefault()" ondrop="mtOnDrop(event)">
+            <div style="color:var(--cyan);font-weight:700">Drag &amp; Drop WAV/RF64 Stems, Folder or .tar Here</div>
+            <div style="display:flex;gap:6px;justify-content:center;margin-top:8px;flex-wrap:wrap">
+              <input id="mtTitle" placeholder="Session Title (optional)" style="width:170px;background:#070a0f;border:1px solid var(--border);color:var(--txt);padding:4px 7px;border-radius:4px">
+              <input id="mtFiles" type="file" multiple accept=".wav,.rf64,.bw64,.tar" style="display:none" onchange="mtUploadFiles(this.files)">
+              <input id="mtDir" type="file" webkitdirectory multiple style="display:none" onchange="mtUploadFiles(this.files)">
+              <button class="btn primary" onclick="document.getElementById('mtFiles').click()">Select Files</button>
+              <button class="btn" onclick="document.getElementById('mtDir').click()">Select Folder</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+            <button class="btn ok" onclick="mtGenDemo(32)">Generate 32-ch Demo Band</button>
+            <button class="btn ok" onclick="mtGenDemo(64)">Generate 64-ch Demo Band</button>
+            <button class="btn" onclick="mtImportVault()">Import from RF64 Vault</button>
+            <button class="btn" onclick="refreshMt()">Refresh</button>
+          </div>
+          <div class="prog-bg"><div class="prog-fg" id="mtProg"></div></div>
+          <div id="mtUpMsg" style="margin-top:5px;font-family:Consolas,monospace;font-size:11px;color:var(--cyan)">Ready (2 MiB chunked XFS upload, auto PolyphaseAsrc 44.1/88.2/96 -> 48 kHz).</div>
+          <div class="card-title" style="margin-top:10px"><span>Server Multitrack Sessions</span></div>
+          <div id="mtSessions" class="logbox" style="max-height:145px"></div>
+        </div>
+
+        <div style="background:#0c111a;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <div class="card-title"><span>2. Clickless Transport, Mode &amp; DAW Quick Guide</span><span id="mtTime" style="font-family:Consolas,monospace">00:00 / 00:00</span></div>
+          <div id="mtSeekBar" onclick="mtSeekClick(event)" style="height:14px;background:#070a0f;border:1px solid var(--border);border-radius:4px;cursor:pointer;position:relative;overflow:hidden;margin-bottom:8px">
+            <div id="mtSeekFill" style="height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--green))"></div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+            <button class="btn ok" onclick="mtCmd({action:'play'})">PLAY</button>
+            <button class="btn warn" onclick="mtCmd({action:'pause'})">PAUSE</button>
+            <button class="btn danger" onclick="mtCmd({action:'stop'})">STOP</button>
+            <button class="btn" onclick="mtToggleLoop()">A-B / LOOP</button>
+            <select id="mtModeSel" onchange="mtSetMode()" style="background:#080b11;border:1px solid var(--border);color:var(--txt);padding:5px;border-radius:4px">
+              <option value="1">Virtual Soundcheck (Stage Ch 1..N)</option>
+              <option value="2">Direct LAN Split (No Stage Override)</option>
+              <option value="0">Bypass / OFF</option>
+            </select>
+            <label style="font-size:11px;display:flex;align-items:center;gap:4px">
+              <input id="mtPinChk" type="checkbox" onchange="mtSetMode()"> Pin ECC RAM
+            </label>
+          </div>
+          <div style="background:#08101c;border:1px solid #1e3350;border-radius:5px;padding:7px;font-size:11px;color:var(--muted);margin-bottom:8px">
+            <b style="color:var(--cyan)">DAW Connect (REAPER / Cubase / Ableton / Logic):</b>
+            1) Open <b>CrossLinkStudio</b> &rarr; select Xeon Stagebox (:50300).
+            2) In DAW Audio Device select <b>CrossLink ASIO (ULAC-256)</b> (Windows) or <b>CrossLinkAudio</b> (macOS).
+            3) Track names sync automatically via <b>CSPL2</b>!
+          </div>
+          <div id="mtMeters" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:4px;max-height:175px;overflow-y:auto"></div>
         </div>
       </div>
     </div>
@@ -962,6 +1024,116 @@ async function refreshEvents(){
 }
 connectWs();
 refreshEvents();
+let mtLastData = null;
+function fmtSec(fr, sr){ const s = Math.floor((fr||0)/(sr||48000)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
+async function refreshMt(){
+  try {
+    const r = await fetch('/api/v1/multitrack/list', {headers: hdrs()});
+    if (r.status !== 200) return;
+    const j = await r.json();
+    mtLastData = j;
+    const p = j.player || {};
+    const stNames = ['STOPPED','PLAYING','PAUSED','LOADING'];
+    const mdNames = ['OFF','VIRTUAL SOUNDCHECK','DIRECT LAN SPLIT'];
+    document.getElementById('mtBadge').textContent = (stNames[p.state]||'?')+' | '+(mdNames[p.mode]||'?')+(p.pin_to_ram?' | ECC RAM PINNED':' | XFS STREAM');
+    document.getElementById('mtTime').textContent = fmtSec(p.pos_frame, p.sample_rate)+' / '+fmtSec(p.total_frames, p.sample_rate);
+    const pct = p.total_frames ? Math.min(100, (p.pos_frame * 100) / p.total_frames) : 0;
+    document.getElementById('mtSeekFill').style.width = pct.toFixed(1) + '%';
+    document.getElementById('mtModeSel').value = String(p.mode || 1);
+    document.getElementById('mtPinChk').checked = !!p.pin_to_ram;
+    const sbox = document.getElementById('mtSessions');
+    sbox.innerHTML = (j.sessions||[]).map(s =>
+      `<div class="logline" style="display:flex;justify-content:space-between;align-items:center;gap:6px">`+
+      `<span><b>${s.title||s.id}</b> (${s.channels}ch, ${fmtSec(s.total_frames,s.sample_rate)}, ${((s.bytes||0)/1048576).toFixed(1)} MiB)</span>`+
+      `<span style="display:flex;gap:4px">`+
+      `<button class="btn primary" style="padding:2px 6px;font-size:10px" onclick="mtLoad('${s.id}',0)">Load XFS</button>`+
+      `<button class="btn ok" style="padding:2px 6px;font-size:10px" onclick="mtLoad('${s.id}',1)">Pin RAM</button>`+
+      `<button class="btn danger" style="padding:2px 6px;font-size:10px" onclick="mtDel('${s.id}')">Del</button></span></div>`
+    ).join('') || '<div class="logline">No multitrack sessions yet. Upload stems or click Generate Demo Band.</div>';
+    const curS = (j.sessions||[]).find(x => x.id === p.session_id);
+    const trks = (curS && curS.tracks) ? curS.tracks : [];
+    const pks  = p.peaks_x10 || [];
+    const lim  = Math.min(pks.length || trks.length, 64);
+    let mh = '';
+    for (let i = 0; i < lim; i++) {
+      const db = (pks[i] !== undefined ? pks[i] : -900) / 10;
+      const w  = Math.max(0, Math.min(100, (db + 60) * 1.66));
+      const nm = trks[i] || ('Ch ' + (i + 1));
+      mh += `<div style="background:#080c14;border:1px solid var(--border);border-radius:4px;padding:4px;font-size:10px">`+
+            `<div style="display:flex;justify-content:space-between"><span>${i+1}. ${nm}</span>`+
+            `<button class="btn" style="padding:0 4px;font-size:9px" onclick="mtSoloPfl(${i})">PFL</button></div>`+
+            `<div class="bar-bg"><div class="bar-fg" style="width:${w.toFixed(0)}%;background:${db>-3?'var(--red)':'var(--green)'}"></div></div></div>`;
+    }
+    document.getElementById('mtMeters').innerHTML = mh;
+  } catch(_){}
+}
+async function mtCmd(obj){
+  const r = await apiPost('/api/v1/multitrack/transport', obj);
+  if (r.status === 423) document.getElementById('mtUpMsg').textContent = 'BLOCKED (HTTP 423 Locked): Turn OFF ON AIR before Virtual Soundcheck!';
+  refreshMt();
+}
+function mtLoad(sid, pin){ mtCmd({action:'load', session_id:sid, mode:Number(document.getElementById('mtModeSel').value)||1, pin_to_ram:pin, loop_enabled:1}); }
+function mtSetMode(){ mtCmd({action:'mode', mode:Number(document.getElementById('mtModeSel').value), pin_to_ram:document.getElementById('mtPinChk').checked?1:0}); }
+function mtToggleLoop(){ const p=(mtLastData&&mtLastData.player)||{}; mtCmd({action:'loop', loop_a:0, loop_b:p.total_frames||0, loop_enabled:p.loop_enabled?0:1}); }
+function mtSeekClick(ev){
+  const p = (mtLastData && mtLastData.player) || {};
+  if (!p.total_frames) return;
+  const rc = ev.currentTarget.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (ev.clientX - rc.left) / rc.width));
+  mtCmd({action:'seek', frame: Math.floor(frac * p.total_frames)});
+}
+async function mtSoloPfl(ch){
+  await apiPost('/api/v1/audio/pfl', {src_type:0, src_idx:ch, profile:2});
+  document.getElementById('mtUpMsg').textContent = 'Routed Track #' + (ch + 1) + ' to Browser Remote PFL (ulac256.wasm).';
+}
+async function mtGenDemo(ch){
+  document.getElementById('mtUpMsg').textContent = 'Generating ' + ch + '-ch Demo Band on CPU 11...';
+  const r = await apiPost('/api/v1/multitrack/generate-demo', {channels:ch, duration_sec:16, title:'Demo Band '+ch+'ch'});
+  document.getElementById('mtUpMsg').textContent = r.data.ok ? ('Generated ' + r.data.session_id + ' (' + r.data.channels + 'ch)') : ('Error: ' + JSON.stringify(r.data));
+  refreshMt();
+}
+async function mtImportVault(){
+  const r = await fetch('/api/v1/rec/list', {headers: hdrs()});
+  const j = await r.json();
+  if (!j.files || !j.files.length) { document.getElementById('mtUpMsg').textContent = 'No RF64 recordings in /var/rec.'; return; }
+  const fn = j.files[0].name;
+  const res = await apiPost('/api/v1/multitrack/import-vault', {vault_file: fn, title: 'Vault ' + fn});
+  document.getElementById('mtUpMsg').textContent = res.data.ok ? ('Imported ' + fn + ' (zero-copy)') : ('Error: ' + JSON.stringify(res.data));
+  refreshMt();
+}
+async function mtDel(sid){ await apiPost('/api/v1/multitrack/delete', {session_id:sid}); refreshMt(); }
+function mtOnDrop(ev){ ev.preventDefault(); if (ev.dataTransfer && ev.dataTransfer.files) mtUploadFiles(ev.dataTransfer.files); }
+async function mtUploadFiles(fileList){
+  const files = Array.from(fileList || []).filter(f => /\.(wav|rf64|bw64|tar)$/i.test(f.name));
+  if (!files.length) return;
+  const title = document.getElementById('mtTitle').value.trim() || ('Upload_' + files.length + 'stems');
+  const cr = await apiPost('/api/v1/multitrack/session/create', {title});
+  if (!cr.data.ok) { document.getElementById('mtUpMsg').textContent = 'Create failed: ' + cr.status; return; }
+  const sid = cr.data.session_id;
+  const totalBytes = files.reduce((a,f)=>a+f.size, 0);
+  let sent = 0; const t0 = performance.now(); const CHUNK = 2 * 1024 * 1024;
+  for (const f of files) {
+    let off = 0;
+    while (off < f.size) {
+      const end = Math.min(f.size, off + CHUNK);
+      const blob = f.slice(off, end);
+      const url = '/api/v1/multitrack/upload-chunk?session=' + encodeURIComponent(sid) +
+                  '&file=' + encodeURIComponent(f.name) + '&offset=' + off + '&eof=' + (end >= f.size ? 1 : 0);
+      const ur = await fetch(url, {method:'POST', headers: hdrs(), body: blob});
+      if (ur.status !== 200) { document.getElementById('mtUpMsg').textContent = 'Upload failed HTTP ' + ur.status; return; }
+      off = end; sent += blob.size;
+      const pct = totalBytes ? (sent * 100 / totalBytes) : 100;
+      const mbps = (sent / 1048576) / Math.max(0.05, (performance.now() - t0) / 1000);
+      document.getElementById('mtProg').style.width = pct.toFixed(1) + '%';
+      document.getElementById('mtUpMsg').textContent = 'Uploading ' + f.name + ' (' + pct.toFixed(0) + '%, ' + mbps.toFixed(1) + ' MB/s)...';
+    }
+  }
+  document.getElementById('mtUpMsg').textContent = 'Finalizing (SRC -> 48 kHz + packing session_linear.rf64 on CPU 11)...';
+  const fin = await apiPost('/api/v1/multitrack/finalize', {session_id:sid, title});
+  document.getElementById('mtUpMsg').textContent = fin.data.ok ? ('Ready: ' + fin.data.channels + 'ch, resampled=' + fin.data.resampled_stems) : ('Finalize error: ' + JSON.stringify(fin.data));
+  refreshMt();
+}
+setInterval(()=>{ if (document.getElementById('pane8').classList.contains('active')) refreshMt(); }, 500);
 </script>
 </body>
 </html>

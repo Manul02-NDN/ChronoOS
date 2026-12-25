@@ -176,8 +176,13 @@ static void tune_rt_hardware_and_irqs(void) {
     write_str_file("/proc/sys/kernel/timer_migration", "0\n");
     write_str_file("/proc/sys/vm/swappiness", "0\n");
     write_str_file("/proc/sys/vm/stat_interval", "120\n");
-    write_str_file("/proc/sys/vm/dirty_background_bytes", "33554432\n");
-    write_str_file("/proc/sys/vm/dirty_bytes", "268435456\n");
+    write_str_file("/proc/sys/vm/dirty_background_bytes", "8388608\n");
+    write_str_file("/proc/sys/vm/dirty_bytes", "33554432\n");
+    write_str_file("/proc/sys/vm/dirty_writeback_centisecs", "100\n");
+    write_str_file("/proc/sys/vm/dirty_expire_centisecs", "200\n");
+    write_str_file("/sys/block/nvme0n1/queue/scheduler", "mq-deadline\n");
+    write_str_file("/sys/block/nvme0n1/queue/max_sectors_kb", "128\n");
+    write_str_file("/sys/block/nvme0n1/queue/nr_requests", "8\n");
     write_str_file("/sys/devices/virtual/workqueue/cpumask", "3\n");
     write_str_file("/sys/devices/system/cpu/intel_pstate/min_perf_pct", "100\n");
 

@@ -146,7 +146,10 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_SET_REC_LOW_MIB    = 42, /* u32[0]=low_space_limit_mib (default 512 MiB) */
     CHRONO_CMD_RESET_R128         = 43, /* Reset ITU-R BS.1770-4 / EBU R128 Integrated & Max True-Peak */
     CHRONO_CMD_ALSA_HOTPLUG_CTL   = 44, /* u32[0]=op(0=detach_card,1=attach_card,2=rescan), [1]=card_idx, [2]=req_channels(1..64) */
-    CHRONO_CMD_SET_AOIP_RX_CFG    = 45  /* u32[0]=asrc_bypass(0/1), [1]=buffer_ms_x10, [2]=allow_single_nic_2022_7(0/1) */
+    CHRONO_CMD_SET_AOIP_RX_CFG    = 45, /* u32[0]=asrc_bypass(0/1), [1]=buffer_ms_x10, [2]=allow_single_nic_2022_7(0/1) */
+    CHRONO_CMD_MT_LOAD            = 46, /* u32[0]=mode(0=OFF,1=VSC,2=LAN_SPLIT), [1]=pin_to_ram(0/1), [2]=lan_offset, [3]=loop(0/1) */
+    CHRONO_CMD_MT_TRANSPORT       = 47, /* u32[0]=act(0=STOP,1=PLAY,2=PAUSE,3=SEEK,4=LOOP,5=TRIM,6=MODE), [1]=p1, [2]=p2, [3]=p3; i32[0]=trim_x10 */
+    CHRONO_CMD_MT_JOB             = 48  /* u32[0]=job_id, [1]=op(1=FINALIZE,2=GEN_DEMO,3=IMPORT_VAULT), [2]=ch, [3]=dur_sec */
 };
 
 #define CHRONO_MAX_MIDI_PORTS    16
@@ -597,6 +600,27 @@ typedef struct ChronoAudioState {
     uint16_t upper_out_peak_240_x10;
     int32_t  upper_out_sample0_240;
     int32_t  aoip_rx_sample0_250;
+
+    /* Phase-U5 (v1.5.0-unified): Multitrack & Virtual Soundcheck Player (CPU 11 -> SPSC -> CPU 4-9) */
+    uint8_t  mt_state;               /* 0=STOPPED, 1=PLAYING, 2=PAUSED, 3=LOADING */
+    uint8_t  mt_mode;                /* 0=OFF, 1=VIRTUAL_SOUNDCHECK, 2=DIRECT_LAN_SPLIT */
+    uint8_t  mt_pin_to_ram;          /* 0=XFS Linear Stream, 1=Pinned in ECC RAM */
+    uint8_t  mt_loop_enabled;        /* 0=off, 1=on */
+    uint16_t mt_channels;            /* 0..256 active tracks in loaded session */
+    uint16_t mt_lan_offset;          /* Channel offset 0..255 for DIRECT_LAN_SPLIT */
+    int16_t  mt_trim_db_x10;         /* -240..+120 (-24.0..+12.0 dB) */
+    uint16_t mt_reserved0;
+    uint32_t mt_sample_rate;         /* 48000 */
+    uint32_t mt_underruns;           /* SPSC ring underruns during playback */
+    uint32_t mt_job_done_id;         /* Monotonic completed CPU-11 ingest job ID */
+    uint32_t mt_job_err;             /* 0=OK, non-zero=error code */
+    uint64_t mt_pos_frame;           /* Current playhead frame */
+    uint64_t mt_total_frames;        /* Total frames in session */
+    uint64_t mt_loop_a_frame;        /* A-B loop start frame */
+    uint64_t mt_loop_b_frame;        /* A-B loop end frame (0 = total_frames) */
+    uint64_t mt_ram_bytes;           /* Bytes pinned in ECC RAM (if mt_pin_to_ram == 1) */
+    char     mt_session_id[48];
+    char     mt_title[48];
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */

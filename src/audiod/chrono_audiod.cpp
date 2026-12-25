@@ -31,6 +31,7 @@
 #include "chrono/system_profile.hpp"
 #include "midi_io.hpp"
 #include "midi_synth_rack.hpp"
+#include "multitrack_player.hpp"
 #include "rf64_salvage.hpp"
 #include "show_scenes.hpp"
 
@@ -564,6 +565,10 @@ public:
         audio_state_.usb_irq_pinned = (::access("/run/chrono_usb_irq_pinned", F_OK) == 0) ? 1 : 0;
         hotplug_.publish_to_state(audio_state_);
 
+        mt_rt_planar_.assign(kNumChannels * kBlockSamples, 0);
+        mt_player_.init();
+        mt_player_.publish_telemetry(audio_state_);
+
         /* Configure ULAC-256 v3 Packetizer + RAID-6 (34,32) + UDP Engine on port 50210 */
         ulac_config_t ucfg{};
         ucfg.num_channels  = kNumChannels;
@@ -690,6 +695,7 @@ public:
         if (midi_th.joinable()) midi_th.join();
         midi_io_.close_all();
         hotplug_.close_all();
+        mt_player_.shutdown();
 
         audio_state_.audiod_online = 0;
         audio_state_.hub_state     = CHRONO_HUB_OFFLINE;
@@ -1168,6 +1174,25 @@ private:
                     audio_state_.aoip_rx_asrc_bypass = byp ? 1U : 0U;
                     break;
                 }
+                case CHRONO_CMD_MT_LOAD: {
+                    mt_player_.request_load_from_req_file(
+                        static_cast<uint8_t>(std::min<uint32_t>(cmd.param_u32[0], 2U)),
+                        static_cast<uint8_t>(cmd.param_u32[1] ? 1U : 0U),
+                        static_cast<uint16_t>(std::min<uint32_t>(cmd.param_u32[2], 255U)),
+                        static_cast<uint8_t>(cmd.param_u32[3] ? 1U : 0U));
+                    break;
+                }
+                case CHRONO_CMD_MT_TRANSPORT: {
+                    mt_player_.handle_transport_rt(
+                        cmd.param_u32[0], cmd.param_u32[1], cmd.param_u32[2],
+                        cmd.param_u32[3], cmd.param_i32[0]);
+                    break;
+                }
+                case CHRONO_CMD_MT_JOB: {
+                    mt_player_.request_ingest_job(
+                        cmd.param_u32[0], cmd.param_u32[1], cmd.param_u32[2], cmd.param_u32[3]);
+                    break;
+                }
                 case CHRONO_CMD_SET_RECALL_SAFE: {
                     uint32_t ch = cmd.param_u32[0];
                     if (ch < kNumChannels) {
@@ -1210,6 +1235,7 @@ private:
                     uint32_t pol = std::min<uint32_t>(cmd.param_u32[0], 2U);
                     hotplug_.set_policy(static_cast<ChronoHotplugPolicy>(pol));
                     hotplug_.publish_to_state(audio_state_);
+                mt_player_.publish_telemetry(audio_state_);
                     rec_notify_.fetch_add(1U, std::memory_order_release);
                     futex_wake_all(rec_notify_);
                     break;
@@ -1219,6 +1245,7 @@ private:
                     uint16_t sch  = static_cast<uint16_t>(cmd.param_u32[1] & 0xFFFFU);
                     if (hotplug_.approve_device(slot, sch)) {
                         hotplug_.publish_to_state(audio_state_);
+                mt_player_.publish_telemetry(audio_state_);
                         rec_notify_.fetch_add(1U, std::memory_order_release);
                         futex_wake_all(rec_notify_);
                     }
@@ -1239,6 +1266,7 @@ private:
                         (void)hotplug_.unplug_device(tslot);
                     }
                     hotplug_.publish_to_state(audio_state_);
+                mt_player_.publish_telemetry(audio_state_);
                     rec_notify_.fetch_add(1U, std::memory_order_release);
                     futex_wake_all(rec_notify_);
                     break;
@@ -1589,6 +1617,63 @@ private:
                 }
             });
 
+            /* 2b-mt. Hard-RT Multitrack & Virtual Soundcheck Injection (0 RT alloc!) */
+            uint32_t mt_ch = 0;
+            uint8_t  mt_mode = chrono::mt::MT_MODE_OFF;
+            uint16_t mt_lan_off = 0;
+            const bool mt_has_audio = mt_player_.consume_rt_block(mt_rt_planar_.data(), mt_ch, mt_mode, mt_lan_off);
+            {
+                const uint32_t ng = mt_player_.track_names_gen();
+                if (mt_mode == chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK && mt_ch > 0U) {
+                    if (!mt_names_applied_) {
+                        for (uint32_t c = 0; c < kNumChannels; ++c) {
+                            std::memcpy(saved_stage_names_[c], audio_state_.channel_name[c], 24);
+                        }
+                        mt_names_applied_ = true;
+                        mt_last_names_gen_ = 0xFFFFFFFFU;
+                    }
+                    if (ng != mt_last_names_gen_) {
+                        mt_last_names_gen_ = ng;
+                        for (uint32_t c = 0; c < kNumChannels; ++c) {
+                            if (c < mt_ch) mt_player_.copy_track_name(c, audio_state_.channel_name[c]);
+                            else std::memcpy(audio_state_.channel_name[c], saved_stage_names_[c], 24);
+                        }
+                        audio_state_.manifest_revision++;
+                        manifest_dirty_.store(true, std::memory_order_release);
+                    }
+                } else if (mt_names_applied_) {
+                    for (uint32_t c = 0; c < kNumChannels; ++c) {
+                        std::memcpy(audio_state_.channel_name[c], saved_stage_names_[c], 24);
+                    }
+                    mt_names_applied_ = false;
+                    audio_state_.manifest_revision++;
+                    manifest_dirty_.store(true, std::memory_order_release);
+                }
+            }
+            if (mt_has_audio && mt_mode == chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK) {
+                for (uint32_t c = 0; c < mt_ch && c < kNumChannels; ++c) {
+                    auto &ch = channels_[c];
+                    const int16_t eff_g = static_cast<int16_t>(ch.preamp_db_x10 - (ch.pad_on ? 200 : 0));
+                    const bool unity_p  = (eff_g == 0 && ch.polarity == 0);
+                    const float pre_lin = (ch.polarity ? -1.0f : 1.0f) * db_to_lin(static_cast<float>(eff_g) * 0.1f);
+                    int32_t *loc_dst = &local_in_planar_[c * kBlockSamples];
+                    const int32_t *msrc = &mt_rt_planar_[c * kBlockSamples];
+                    float p_in = 0.0f, sq_in = 0.0f;
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        int32_t v = unity_p ? msrc[i] : float_to_i24(i24_to_float(msrc[i]) * pre_lin);
+                        loc_dst[i] = v;
+                        float fv = i24_to_float(v);
+                        float av = std::fabs(fv);
+                        if (av > p_in) p_in = av;
+                        sq_in += fv * fv;
+                        if (c < kStageDspCh) stage_work_[c][i] = fv;
+                    }
+                    ch.peak_in    = p_in;
+                    ch.rms_in     = std::sqrt(sq_in * (1.0f / static_cast<float>(kBlockSamples)));
+                    ch.peak_split = p_in;
+                }
+            }
+
             /* 2c. Drain RawMIDI + LAN MIDI2 events & render 256-voice ECC Synth/Sampler BEFORE 512x512 Matrix! */
             {
                 chrono::audio::RtMidiEvent mev{};
@@ -1640,6 +1725,20 @@ private:
             /* 2d. Full 512x512 Sparse RCU Matrix Evaluation (< 40 us, up to 4096 active routes, bit-exact unity!)
              *     Default identity copy: Local 0..255 -> Split TX 0..255 & Upper Out 0..255. */
             std::memcpy(stx.pcm_planar, local_in_planar_.data(), sizeof(int32_t) * kNumChannels * kBlockSamples);
+            if (mt_has_audio && mt_mode == chrono::mt::MT_MODE_DIRECT_LAN_SPLIT) {
+                for (uint32_t c = 0; c < mt_ch && (mt_lan_off + c) < kNumChannels; ++c) {
+                    const uint32_t dst_c = mt_lan_off + c;
+                    std::memcpy(&stx.pcm_planar[dst_c * kBlockSamples],
+                                &mt_rt_planar_[c * kBlockSamples],
+                                sizeof(int32_t) * kBlockSamples);
+                    float p_sp = 0.0f;
+                    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                        float av = std::fabs(i24_to_float(mt_rt_planar_[c * kBlockSamples + i]));
+                        if (av > p_sp) p_sp = av;
+                    }
+                    channels_[dst_c].peak_split = p_sp;
+                }
+            }
             std::memcpy(upper_out_planar_.data(), local_in_planar_.data(), sizeof(int32_t) * kNumChannels * kBlockSamples);
 
             const SparseMatrixPlane &mpl = sparse_planes_[active_matrix_plane_.load(std::memory_order_acquire)];
@@ -2099,6 +2198,7 @@ private:
                     audio_state_.usb_out_peak_x10[u] = usb_out_peak_x10_[u];
                 }
                 hotplug_.publish_to_state(audio_state_);
+                mt_player_.publish_telemetry(audio_state_);
                 for (uint32_t b = 0; b < kAuxBuses; ++b) {
                     audio_state_.iem_tx_packets[b] = iem_tx_pkts_[b].load(std::memory_order_relaxed);
                 }
@@ -3573,6 +3673,13 @@ private:
     std::atomic<uint32_t> rec_cmd_state_{CHRONO_REC_PREROLL_ARMED};
     std::atomic<uint32_t> rec_live_state_{CHRONO_REC_PREROLL_ARMED};
     std::atomic<uint32_t> rec_preroll_req_sec_{30U};
+
+    /* Phase-U5 Multitrack & Virtual Soundcheck Player (CPU 11 -> SPSC -> CPU 4-9) */
+    chrono::mt::MultitrackPlayer mt_player_;
+    std::vector<int32_t>         mt_rt_planar_;
+    bool                         mt_names_applied_  = false;
+    uint32_t                     mt_last_names_gen_ = 0xFFFFFFFFU;
+    char                         saved_stage_names_[kNumChannels][24]{};
     std::atomic<uint64_t> rec_written_frames_{0}, rec_written_bytes_{0};
     std::atomic<uint32_t> rec_chunk_max_us_{0}, rec_overruns_{0};
     std::atomic<uint32_t> rf64_low_space_mib_{512U};
