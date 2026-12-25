@@ -1,0 +1,154 @@
+name: ChronoOS Cloud ISO & Release Pipeline
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Optional tag to rebuild (e.g. v1.3.0)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-iso:
+    name: Build Hybrid Bootable Live-ISO, OTA & Factory Image (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify release tag matches include/chrono/chrono_version.h
+        id: ver
+        run: |
+          VER="$(grep -E '^#define CHRONO_VERSION_SHORT' include/chrono/chrono_version.h | awk -F'"' '{print $2}')"
+          TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Canonical header version: ${VER} | Release tag: ${TAG}"
+          if [[ "$TAG" == v* ]] && [[ "$TAG" != "v${VER}"* ]]; then
+            echo "::error::Tag ${TAG} does not match CHRONO_VERSION_SHORT (${VER}) in include/chrono/chrono_version.h!"
+            exit 1
+          fi
+
+      - name: Restore cached Linux 6.12 PREEMPT_RT kernel
+        uses: actions/cache@v4
+        with:
+          path: build/kernel_cache
+          key: chrono-kernel-rt-${{ hashFiles('kernel/**') }}
+
+      - name: Install ISO & kernel build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools dosfstools \
+            cpio zstd bc flex bison libelf-dev libssl-dev python3-cryptography linux-firmware
+
+      - name: Build ChronoOS Kernel, Static Daemons, OTA & Hybrid Live-ISO
+        env:
+          CHRONO_OTA_SIGNING_KEY: ${{ secrets.CHRONO_OTA_SIGNING_KEY }}
+        run: |
+          chmod +x scripts/build_cloud_iso.sh
+          bash scripts/build_cloud_iso.sh
+
+      - name: Verify ISO El Torito catalog & artifact integrity
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          OUT="build/release_v${VER}"
+          ls -lh "$OUT"
+          test -s "${OUT}/chrono_os_v${VER}_installer.iso"
+          test -s "${OUT}/chrono_os_installer.iso"
+          test -s "${OUT}/chrono_os_v${VER}.ota"
+          xorriso -indev "${OUT}/chrono_os_v${VER}_installer.iso" -report_el_torito as_mkisofs
+
+      - name: Upload Linux ISO, Factory IMG & Signed OTA Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chrono-linux-release
+          path: |
+            build/release_v${{ steps.ver.outputs.version }}/chrono_os_v${{ steps.ver.outputs.version }}_installer.iso
+            build/release_v${{ steps.ver.outputs.version }}/chrono_os_installer.iso
+            build/release_v${{ steps.ver.outputs.version }}/chrono_os_v${{ steps.ver.outputs.version }}_factory.img
+            build/release_v${{ steps.ver.outputs.version }}/chrono_os_v${{ steps.ver.outputs.version }}.ota
+          if-no-files-found: error
+
+  build-windows-tools:
+    name: Build Windows Studio Tools ZIP (MSVC AVX2)
+    runs-on: windows-2022
+    needs: [ build-linux-iso ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile Windows LAN MIDI Bridge & Package Studio Tools ZIP
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.build-linux-iso.outputs.version }}"
+          $dir = "build\win_pkg"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude src\tandem_client\chrono_lan_midi_bridge.cpp /Fe:"$dir\chrono_lan_midi_bridge.exe" ws2_32.lib winmm.lib
+          if ($LASTEXITCODE -ne 0) { throw "bridge compile failed" }
+          Copy-Item "scripts\find_live_installer.py" "$dir\"
+          Copy-Item "LICENSE" "$dir\"
+          @"
+          ChronoOS v$ver — Windows Studio Tools Quick Start
+          =================================================
+          1. Discover a ChronoOS Live-ISO Installer on your LAN:
+             python find_live_installer.py
+
+          2. Bridge ChronoOS Xeon LAN MIDI Hub (UDP :50215, LVSP v1 MIDI2) to your DAW:
+             chrono_lan_midi_bridge.exe --server <XEON_LAN_IP> --multicast --mode direct
+          "@ | Set-Content -Encoding UTF8 "$dir\QUICKSTART_WINDOWS.txt"
+          Compress-Archive -Path "$dir\*" -DestinationPath "build\ChronoOS-Windows-Studio-Tools-v${ver}.zip" -Force
+
+      - name: Upload Windows Studio Tools Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chrono-windows-tools
+          path: build/ChronoOS-Windows-Studio-Tools-v${{ needs.build-linux-iso.outputs.version }}.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Generate SHA256SUMS & Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [ build-linux-iso, build-windows-tools ]
+    steps:
+      - name: Download Linux & Windows Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-linux-iso.outputs.tag }}
+          name: ChronoOS v${{ needs.build-linux-iso.outputs.version }} — Bootable Live-ISO & Studio Tools
+          generate_release_notes: true
+          body: |
+            ## ChronoOS v${{ needs.build-linux-iso.outputs.version }} (Open-Source MIT — Cloud-Built Hybrid Live-ISO)
+
+            - **Direct Bootable ISO (UEFI + Legacy BIOS):** `chrono_os_installer.iso` / `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_installer.iso`
+              - Copy directly onto a **Ventoy** USB drive, flash with **Rufus / BalenaEtcher / `dd`**, or boot in **IPMI / QEMU / Proxmox**.
+              - Boots automatically into the **Dual-Head Visual OS Installer** (Local DRM/FB GUI + synchronized LAN Web Installer on `http://<LAN-IP>:8080` with 4-digit PIN) or **Live RAM Stagebox Trial**.
+            - **Ed25519-Signed A/B OTA Capsule:** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}.ota`
+            - **Standalone 96 MiB UEFI Factory Image:** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_factory.img`
+            - **Windows Studio Client Tools (MSVC AVX2):** `ChronoOS-Windows-Studio-Tools-v${{ needs.build-linux-iso.outputs.version }}.zip`
+            - **Integrity Verification:** See `SHA256SUMS.txt` attached below.
+          files: |
+            release_assets/*

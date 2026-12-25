@@ -106,7 +106,7 @@ inline std::string build_kernel_cmdline(const chrono::profile::SystemProfile &sp
     if (!sp.cores_os_control.empty()) {
         os << " irqaffinity=" << sp.cores_os_control;
     }
-    os << " tsc=reliable clocksource=tsc nmi_watchdog=0 nosoftlockup audit=0 nomodeset console=tty0";
+    os << " tsc=reliable clocksource=tsc nmi_watchdog=0 nosoftlockup audit=0 nomodeset quiet loglevel=3 console=tty0";
     return os.str();
 }
 

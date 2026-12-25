@@ -1,0 +1,96 @@
+name: ChronoOS CI Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-static-musl:
+    name: Linux Static musl Daemons & 0-FP / Wraparound Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/build_cloud_iso.sh
+          sh -n scripts/chrono_factory_install.sh
+
+      - name: Compile libulac256 (0-FP + 10/10 SHA-256), Wraparound & 6 Static musl Daemons
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work" alpine:3.21 /bin/sh -euxc '
+          apk add --no-cache bash binutils gcc g++ musl-dev linux-headers libdrm-dev
+          B=/tmp/ci
+          mkdir -p "$B/ulac" "$B/daw" "$B/bin"
+          ULAC=/work/third_party/ulac256
+          DAW=/work/third_party/broadcast_io
+          UFLAGS="-std=c++20 -O3 -mavx2 -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Werror -fno-math-errno -fno-jump-tables -I${ULAC}/include -I${ULAC}/src/transport -I${ULAC}/src/sync -I${ULAC}/src/dsp"
+          for src in src/dsp/ulac_lpc.cpp src/dsp/ulac_rans4.cpp src/dsp/ulac_codec.cpp \
+              src/transport/ulac_packet.cpp src/transport/ulac_fec.cpp src/transport/ulac_plc.cpp src/transport/ulac_rx_matrix.cpp \
+              src/sync/ulac_asrc.cpp src/sync/ulac_worker_pool.cpp src/sync/ulac_pll.cpp src/sync/ulac_playout.cpp \
+              src/sync/ulac_abr.cpp src/sync/ulac_avsync.cpp src/sync/ulac_av_bridge.cpp; do
+              g++ $UFLAGS -c "${ULAC}/${src}" -o "$B/ulac/$(basename "$src" .cpp).o"
+          done
+          ar rcs "$B/ulac/libulac256.a" "$B/ulac"/*.o
+          bash "${ULAC}/scripts/check_no_fp.sh" "$B/ulac/libulac256.a"
+
+          g++ -std=c++20 -O2 -static -pthread -Wl,-z,stack-size=2097152 \
+              -I"${ULAC}/include" -I"${ULAC}/src/sync" -I"${ULAC}/src/transport" -I"${ULAC}/tests" \
+              "${ULAC}/tests/test_signals.cpp" "${ULAC}/tests/test_bit_identity.cpp" \
+              "$B/ulac/libulac256.a" -o "$B/bin/test_bit_identity"
+          "$B/bin/test_bit_identity"
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+              -I/work/include /work/tests/test_wraparound_64.cpp -o "$B/bin/test_wraparound_64"
+          "$B/bin/test_wraparound_64"
+
+          DFLAGS="-std=c++20 -O3 -mavx2 -I${DAW}/src -I${DAW}/include"
+          for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
+              g++ $DFLAGS -c "${DAW}/${src}" -o "$B/daw/$(basename "$src" .cpp).o"
+          done
+          g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" \
+              -c "${ULAC}/src/net/ulac_udp_engine.cpp" -o "$B/daw/ulac_udp_engine.o"
+
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/phase0_beacon/chrono_beacon.c -o "$B/bin/chrono_beacon"
+          gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread /work/src/phase0_beacon/chrono_cyclictest.c -o "$B/bin/chrono_cyclictest"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+              -DCHRONO_OTA_PUBKEY_HEX=\"0000000000000000000000000000000000000000000000000000000000000000\" \
+              /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
+          g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+              -I/work/include -I/work/src/audiod -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" \
+              -I"${DAW}/src" -I"${DAW}/include" \
+              /work/src/audiod/alsa_mmap_hal.cpp /work/src/audiod/chrono_audiod.cpp /work/src/remoted/crypto_primitives.cpp \
+              "$B/daw"/*.o "$B/ulac/libulac256.a" -o "$B/bin/chrono_audiod"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+              -I/work/include -I/work/src/installerd -I/usr/include/drm \
+              /work/src/installerd/chrono_installerd.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_installerd"
+
+          for d in chrono_initd chrono_beacon chrono_cyclictest chrono_remoted chrono_audiod chrono_installerd; do
+              if readelf -d "$B/bin/${d}" 2>/dev/null | grep -q NEEDED; then
+                  echo "[FATAL] ${d} has dynamic NEEDED dependencies!"; exit 1
+              fi
+          done
+          echo "[OK] All 6 ChronoOS daemons compiled statically (0 NEEDED) and passed all unit tests."
+          '
+
+  windows-client-tools:
+    name: Windows MSVC AVX2 Studio Tools
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build chrono_lan_midi_bridge & test_wraparound_64 (MSVC /W4 /WX)
+        shell: cmd
+        run: |
+          mkdir build\win_ci
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude src\tandem_client\chrono_lan_midi_bridge.cpp /Fe:build\win_ci\chrono_lan_midi_bridge.exe ws2_32.lib winmm.lib
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /wd4324 /EHsc /Iinclude tests\test_wraparound_64.cpp /Fe:build\win_ci\test_wraparound_64.exe
+          build\win_ci\test_wraparound_64.exe
