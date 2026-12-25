@@ -40,11 +40,13 @@
 - Початковий вхід (якщо не змінено в інсталяторі): **`admin` / `admin`** (із необов'язковою пропозицією змінити нік і пароль при першому вході + системою заявок на ролі `Admin / Engineer / Talent IEM / Observer`).
 - Перед ефіром активуйте **`ON AIR: LOCKED`** (`HTTP 423 Locked` на OTA, зміни мережі та devtools).
 
-### 4. Аудіо, USB Hot-Plug, MIDI / LAN MIDI Hub та Студійний Тандем
+### 4. Аудіо, Мультитреки (`Virtual Soundcheck`), MIDI / LAN Hub, DAW та OBS Studio
+- **Browser Multitrack Upload & Hard-RT Virtual Soundcheck (`v1.5.0-unified`):** завантаження окремих стемів `.wav` / `.rf64` / `.bw64` / `.tar` (`16/24/32-bit PCM`, `32-bit Float`, `44.1 / 48 / 88.2 / 96 kHz` з авто-ресемплінгом `PolyphaseAsrc` на `CPU 11`), генератор `32/64-ch` демо-гурту, імпорт із `RF64 Vault`, відтворення у режимах **`XFS Linear Stream`** або **`Pin to ECC RAM`** із 5-мс micro-fade (`A–B Loop`, `Seek`) та захистом `ON AIR` (`HTTP 423 Locked`).
+- **Підключення сторонніх DAW та OBS Studio:** у будь-якій DAW (**REAPER / Cubase / Ableton / Logic**) оберіть драйвер **`CrossLink ASIO (ULAC-256)`** (Windows) або **`CrossLinkAudio`** (macOS) разом із `CrossLink v1.2.0+` — усі 256 каналів і живі назви доріжок (`CSPL2`) з'являться автоматично! Для відеоефіру в **OBS Studio** використовуйте плагін `obs-lanvid` (`CrossLink_Broadcast_Tap` та `BroadcastDAW_ChronoAV_v1` Auto Lip-Sync).
 - **USB Audio Hot-Plug (`2..64 ch`):** автоматичне виявлення карт + `PI-PLL + 32-tap Q24 SIMD ASRC` + 3 режими `Auto-Air` (`SMART_STAGE`, `FULL_AUTO_AIR`, `MANUAL_QUARANTINE`).
 - **USB RawMIDI + LAN MIDI Hub (`LVSP v1 MIDI2`, UDP `:50215`):** Multicast `239.255.50.215:50215` + 16 Unicast клієнтів + 16-event redundancy ring + `HMAC-SHA256-64` + вбудований віртуальний порт для DAW у `CrossLink v1.2.0+` (WinMM / CoreMIDI).
 - **256-голосний `ECC RAM` Мультисемплер / Синтезатор:** `.sfz + 16/24/32-bit WAV` з атомарною `RCU`-заміною, `Hi-Hat Choke`, `PolyBLEP VA + 4-Op FM` та поканальний вивід `MidiStem 1..32 -> USB Out 1..64`.
-- **Двопультовий 256-канальний тандем (`SMPTE 2022-7` + `CSPL2 HMAC-SHA256-64`):** `Stage MixRack (0 ms)` ↔ `Studio BroadcastDAW v4.4.0+` з автокомпенсацією преампа (`±0.05 dB`), синхронізацією 256 імен каналів і персональним `0.50 ms` моніторингом `CIEM2 (:50212)` (відкритий C++20 SDK-приклад: `src/tandem_client/chrono_tandem_sdk_example.cpp`).
+- **Двопультовий 256-канальний тандем (`SMPTE 2022-7` + `CSPL2 HMAC-SHA256-64`):** `Stage MixRack (0 ms)` ↔ `Studio BroadcastDAW v4.4.0+` з автокомпенсацією преампа (`0.0000 dB`), синхронізацією 256 імен каналів і персональним `0.50 ms` моніторингом `CIEM2 (:50212)` (відкритий C++20 SDK-приклад: `src/tandem_client/chrono_tandem_sdk_example.cpp`).
 
 > [!CAUTION]
 > **Примітка для плат `Huananzhi X99-QD4`:** не вмикайте штатний пункт `UEFI Network Stack (PXE)` у заводському BIOS (викликає зависання POST до `CLR_CMOS`). Для мережевого завантаження використовуйте вбудований безпечний `iPXE` із `CHRONO_EFI`.
@@ -62,6 +64,7 @@
 - [`docs/phase6a_auth_and_hotplug_report.md`](docs/phase6a_auth_and_hotplug_report.md) — `v1.1.0-access-hotplug` (`admin / admin` `PBKDF2`, заявки на ролі, USB `Q24 ASRC`, `Auto-Air`).
 - [`docs/phase6b_midi_stage_report.md`](docs/phase6b_midi_stage_report.md) — `v1.2.0-midi-stage` (`RawMIDI`, `LAN MIDI Hub`, 256-голосний `ECC RAM` семплер/синтезатор, `USB Out 2..64 ch`).
 - [`docs/phase7_visual_live_iso_installer_report.md`](docs/phase7_visual_live_iso_installer_report.md) — `v1.3.0-installer` (Hybrid Live-ISO, DRM/FB GUI + LAN Web інсталятор, аналізатор заліза, `system_profile.json`, **`8.82 µs`** RT Max).
+- [`docs/ulac_crosslink_ecosystem_audit.md`](docs/ulac_crosslink_ecosystem_audit.md) — **Фази `U1 -> U5` (`v1.5.0-unified`)**: уніфікація екосистеми (`libulac256 v1.9.0` + `CrossLink v1.2.0` + `BroadcastDAW v4.4.0` + `obs-lanvid` + `ChronoOS v1.5.0`), вебзавантаження мультитреків `Virtual Soundcheck`, NVMe RT-згладжування (**`3.81 µs`** RT Max під 30-с тримашинним ефірним іспитом).
 
 ## Самостійна збірка / Building from Source
 Див. [`CONTRIBUTING.md`](CONTRIBUTING.md) та [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

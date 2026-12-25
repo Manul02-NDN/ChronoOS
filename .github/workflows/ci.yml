@@ -48,11 +48,13 @@ jobs:
           "$B/bin/test_wraparound_64"
 
           DFLAGS="-std=c++20 -O3 -mavx2 -I${DAW}/src -I${DAW}/include"
-          for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
+          for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/dsp/loudness_r128.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
               g++ $DFLAGS -c "${DAW}/${src}" -o "$B/daw/$(basename "$src" .cpp).o"
           done
           g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" \
               -c "${ULAC}/src/net/ulac_udp_engine.cpp" -o "$B/daw/ulac_udp_engine.o"
+          g++ -std=c++20 -O3 -mavx2 -I"${ULAC}/include" -I"${ULAC}/tests" \
+              -c "${ULAC}/tests/test_signals.cpp" -o "$B/daw/test_signals.o"
 
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/initd/chrono_initd.c -o "$B/bin/chrono_initd"
           gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/phase0_beacon/chrono_beacon.c -o "$B/bin/chrono_beacon"
@@ -61,7 +63,7 @@ jobs:
               -DCHRONO_OTA_PUBKEY_HEX=\"0000000000000000000000000000000000000000000000000000000000000000\" \
               /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
           g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-              -I/work/include -I/work/src/audiod -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" \
+              -I/work/include -I/work/src/audiod -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" -I"${ULAC}/tests" \
               -I"${DAW}/src" -I"${DAW}/include" \
               /work/src/audiod/alsa_mmap_hal.cpp /work/src/audiod/chrono_audiod.cpp /work/src/remoted/crypto_primitives.cpp \
               "$B/daw"/*.o "$B/ulac/libulac256.a" -o "$B/bin/chrono_audiod"
@@ -87,10 +89,11 @@ jobs:
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build chrono_lan_midi_bridge & test_wraparound_64 (MSVC /W4 /WX)
+      - name: Build chrono_tandem_sdk_example & test_wraparound_64 (MSVC /W4 /WX)
         shell: cmd
         run: |
           mkdir build\win_ci
-          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude src\tandem_client\chrono_lan_midi_bridge.cpp /Fe:build\win_ci\chrono_lan_midi_bridge.exe ws2_32.lib winmm.lib
-          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /wd4324 /EHsc /Iinclude tests\test_wraparound_64.cpp /Fe:build\win_ci\test_wraparound_64.exe
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude /Ithird_party\ulac256\include src\tandem_client\chrono_tandem_sdk_example.cpp /Fe:build\win_ci\chrono_tandem_sdk_example.exe ws2_32.lib
+          build\win_ci\chrono_tandem_sdk_example.exe --self-test
+          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /wd4324 /EHsc /Iinclude /Ithird_party\ulac256\include tests\test_wraparound_64.cpp /Fe:build\win_ci\test_wraparound_64.exe
           build\win_ci\test_wraparound_64.exe
