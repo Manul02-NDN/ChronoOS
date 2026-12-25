@@ -75,6 +75,7 @@
 #include "chrono/chrono_version.h"
 #include "chrono/fabric_orchestrator.hpp"
 #include "chrono/release_manifest.hpp"
+#include "chrono/server_bg_updater.hpp"
 
 #ifndef CHRONO_OS_VERSION_STR
 #define CHRONO_OS_VERSION_STR CHRONO_VERSION_FULL
@@ -491,6 +492,29 @@ private:
     std::string             wan_shared_key_;
     chrono::auth::UserStore users_;
     chrono::fabric::FabricOrchestrator fabric_{"chrono-xeon"};
+    chrono::updater::ServerBgUpdater bg_updater_{"/etc/chrono/update_prefs.json"};
+    std::atomic<bool> bg_poll_in_flight_{false};
+
+    void trigger_bg_github_poll() {
+        if (bg_poll_in_flight_.exchange(true)) return;
+        std::thread([this]() {
+            cpu_set_t cs;
+            CPU_ZERO(&cs);
+            CPU_SET(11, &cs);
+            (void)sched_setaffinity(0, sizeof(cs), &cs);
+            const std::string url = bg_updater_.manifest_url();
+            const std::string tmp_mf = "/tmp/chrono_bg_manifest.json";
+            std::string cmd = "/usr/bin/curl --cacert /etc/ssl/certs/ca-certificates.crt -fsSL --connect-timeout 5 --max-time 8 -o " +
+                              tmp_mf + " '" + url + "' >/dev/null 2>&1";
+            int rc = std::system(cmd.c_str());
+            std::string raw = (rc == 0) ? read_text_file(tmp_mf.c_str(), 65536) : std::string();
+            ::unlink(tmp_mf.c_str());
+            (void)bg_updater_.process_fetched_manifest(rc == 0 && !raw.empty(), raw, ota_pubkey_.data(), CHRONO_VERSION_SHORT);
+            const auto snap = bg_updater_.snapshot();
+            if (!snap.latest_version.empty()) gh_latest_ver_ = snap.latest_version;
+            bg_poll_in_flight_.store(false);
+        }).detach();
+    }
 
     /* Power Button & Smart Update (USB / Live-ISO / GitHub Releases) state */
     std::string          github_release_base_url_ = "https://github.com/Manul02-NDN/ChronoOS/releases/latest/download";
@@ -2886,6 +2910,9 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         Role r = is_pend ? Role::PENDING : parse_role_str(u->role);
         std::string tok = mint_token(r, u->aux_bus, (is_pend ? "p:" : "u:") + u->username);
         bool suggest_chg = (!is_pend && u->using_default_creds && !u->prompt_dismissed);
+        if (!is_pend && r == Role::ADMIN && bg_updater_.should_poll_now(static_cast<uint64_t>(std::time(nullptr)), true)) {
+            trigger_bg_github_poll();
+        }
         std::ostringstream ok;
         ok << "{\"ok\":true,\"token\":\"" << tok << "\",\"username\":\"" << json_escape(u->username)
            << "\",\"role\":\"" << (is_pend ? "Pending" : u->role)
@@ -5210,10 +5237,24 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                 else if (ln.rfind("LAST_DETAIL=", 0) == 0) pwr_det = ln.substr(12);
             }
         }
+        const auto bgs = bg_updater_.snapshot();
+        const bool is_admin = (c.claims.role == Role::ADMIN);
+        ChronoAudioState aud_st{};
+        bool rec_on = false;
+        if (bus_ && chrono_audio_read(bus_, aud_st, 2U)) rec_on = (aud_st.rec_state == CHRONO_REC_RECORDING);
+        const bool prompt_vis = bgs.prompt_visible(is_admin, frame_.on_air_locked, rec_on);
         std::ostringstream ok;
         ok << "{\"ok\":true,\"current_version\":\"" << CHRONO_VERSION_SHORT
            << "\",\"current_version_full\":\"" << CHRONO_OS_VERSION_STR
-           << "\",\"latest_github_version\":\"" << json_escape(gh_latest_ver_)
+           << "\",\"latest_github_version\":\"" << json_escape(bgs.latest_version.empty() ? gh_latest_ver_ : bgs.latest_version)
+           << "\",\"latest_version\":\"" << json_escape(bgs.latest_version.empty() ? gh_latest_ver_ : bgs.latest_version)
+           << "\",\"auto_check_enabled\":" << (bgs.auto_check_enabled ? "true" : "false")
+           << ",\"bg_state\":\"" << json_escape(bgs.bg_state)
+           << "\",\"update_available\":" << (bgs.update_available ? "true" : "false")
+           << ",\"prompt_visible\":" << (prompt_vis ? "true" : "false")
+           << ",\"ota_size\":" << bgs.ota_size
+           << ",\"ed25519_verified\":" << (bgs.ed25519_verified ? "true" : "false")
+           << ",\"skipped_version\":\"" << json_escape(bgs.skipped_version)
            << "\",\"update_busy\":" << (update_busy_.load() ? "true" : "false")
            << ",\"progress_pct\":" << update_progress_pct_.load()
            << ",\"last_source\":\"" << json_escape(update_last_source_)
@@ -5222,6 +5263,21 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << ",\"pwrbtn_last_action\":\"" << json_escape(pwr_act)
            << "\",\"pwrbtn_last_detail\":\"" << json_escape(pwr_det) << "\"}";
         queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/system/update/prefs") {
+        if (c.claims.role != Role::ADMIN) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ADMIN_REQUIRED\"}", keep_alive);
+            return;
+        }
+        std::string action, ver;
+        json_get_string(body, "action", action);
+        json_get_string(body, "version", ver);
+        bool en = (body.find("\"enabled\":false") == std::string::npos);
+        bool ok = bg_updater_.apply_pref_action(action, ver, en);
+        queue_http_response(c, ok ? 200 : 400, ok ? "OK" : "Bad Request", "application/json",
+                            ok ? "{\"ok\":true}" : "{\"error\":\"INVALID_PREF_ACTION\"}", keep_alive);
         return;
     }
 
@@ -5705,6 +5761,17 @@ bool ChronoRemoted::start_vault_throttled_download(ClientConn &c) {
     }).detach();
     /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
     (void)users_.load_or_bootstrap("/etc/chrono/users.json");
+    (void)bg_updater_.load_prefs();
+    /* Quiet Background Release Poller (10s initial delay, then every 6h on CPU 11) */
+    std::thread([this]() {
+        for (int i = 0; i < 10 && !g_stop; ++i) ::sleep(1);
+        while (!g_stop) {
+            if (bg_updater_.should_poll_now(static_cast<uint64_t>(std::time(nullptr)), false)) {
+                trigger_bg_github_poll();
+            }
+            for (int i = 0; i < 60 && !g_stop; ++i) ::sleep(1);
+        }
+    }).detach();
     return true;
 }
 

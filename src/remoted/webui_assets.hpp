@@ -256,6 +256,15 @@ canvas{width:100%;height:120px;background:#070a0f;border:1px solid var(--border)
             <button class="btn primary" onclick="checkGithubRelease()">Check GitHub Release</button>
             <button class="btn ok" onclick="downloadInstallGithub()">Download &amp; Install from GitHub</button>
             <button class="btn" onclick="runSmartUpdate()">Scan USB (.ota / .iso) + GitHub</button>
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)"><input type="checkbox" id="autoChkGh" checked onchange="setAutoCheckGh(this.checked)"> Auto-check GitHub</label>
+          </div>
+          <div id="osUpdBanner" style="display:none;background:#0e2a1f;border:1px solid var(--green);border-radius:6px;padding:8px 10px;margin-bottom:10px;font-size:12px;align-items:center;justify-content:space-between;gap:8px">
+            <span id="osUpdBannerTxt">ChronoOS update available</span>
+            <span style="display:flex;gap:6px">
+              <button class="btn ok" onclick="downloadInstallGithub()">Update A/B Now</button>
+              <button class="btn" onclick="updPref('dismiss_later')">Later</button>
+              <button class="btn" onclick="updPref('skip_version')">Skip Version</button>
+            </span>
           </div>
           <div class="card-title"><span>Local Signed Capsule (.ota) or Live-ISO (.iso) Upload</span></div>
           <div class="field"><label>Select Signed .ota or .iso Image</label><input type="file" id="otaFile" accept=".ota,.iso"></div>
@@ -918,6 +927,14 @@ async function refreshFabric(){
         + `<div style="color:var(--cyan);margin-top:4px">Active Routes: ${(d.routes||[]).length} | Trunks TX:${d.active_tx_trunks||0} RX:${d.active_rx_trunks||0}</div>`;
     }
   }catch(e){}
+}
+async function updPref(act){
+  const v = (document.getElementById('ghLatVer')||{}).textContent || '';
+  await api('/api/v1/system/update/prefs',{method:'POST',body:JSON.stringify({action:act,version:v})});
+  const b = document.getElementById('osUpdBanner'); if(b) b.style.display='none';
+}
+async function setAutoCheckGh(en){
+  await api('/api/v1/system/update/prefs',{method:'POST',body:JSON.stringify({action:'set_auto_check',enabled:!!en})});
 }
 async function checkGithubRelease(){
   document.getElementById('otaMsg').textContent = 'Checking https://github.com/Manul02-NDN/ChronoOS/releases/latest...';

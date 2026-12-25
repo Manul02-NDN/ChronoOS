@@ -55,6 +55,10 @@ jobs:
               -I/work/include /work/tests/test_chrono_fabric_orchestrator.cpp -o "$B/bin/test_chrono_fabric_orchestrator"
           "$B/bin/test_chrono_fabric_orchestrator"
 
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+              -I/work/include /work/tests/test_server_bg_auto_updater.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/test_server_bg_auto_updater"
+          "$B/bin/test_server_bg_auto_updater"
+
           DFLAGS="-std=c++20 -O3 -mavx2 -I${DAW}/src -I${DAW}/include"
           for src in src/dsp/broadcast_eq.cpp src/dsp/speech_clean.cpp src/dsp/dynamics.cpp src/dsp/automix_duck.cpp src/dsp/loudness_r128.cpp src/disk/wav.cpp src/disk/poly_wav.cpp; do
               g++ $DFLAGS -c "${DAW}/${src}" -o "$B/daw/$(basename "$src" .cpp).o"
