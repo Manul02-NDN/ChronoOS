@@ -12,6 +12,8 @@
 #ifndef CHRONO_LOCAL_GUI_DRM_FB_HPP
 #define CHRONO_LOCAL_GUI_DRM_FB_HPP
 
+#include "chrono/bitmap_font_8x16.hpp"
+#include "chrono/chrono_version.h"
 #include "hw_analyzer.hpp"
 #include "recommender.hpp"
 
@@ -84,14 +86,14 @@ public:
         /* 1. Try DRM Dumb Buffer (/dev/dri/card0) */
         if (try_open_drm("/dev/dri/card0")) {
             backend_ = "DRM_DUMB";
-            backbuf_.assign(static_cast<size_t>(width_) * height_, 0xFF0A0F18U);
+            backbuf_.assign(static_cast<size_t>(width_) * height_, 0xFF1F1F1FU);
             scan_evdev();
             return true;
         }
         /* 2. Fallback to Linux Framebuffer (/dev/fb0) */
         if (try_open_fb("/dev/fb0")) {
             backend_ = "FBDEV";
-            backbuf_.assign(static_cast<size_t>(width_) * height_, 0xFF0A0F18U);
+            backbuf_.assign(static_cast<size_t>(width_) * height_, 0xFF1F1F1FU);
             scan_evdev();
             return true;
         }
@@ -100,7 +102,7 @@ public:
         height_  = fallback_h;
         stride_  = width_ * 4U;
         backend_ = "OFFSCREEN_RGB32";
-        backbuf_.assign(static_cast<size_t>(width_) * height_, 0xFF0A0F18U);
+        backbuf_.assign(static_cast<size_t>(width_) * height_, 0xFF1F1F1FU);
         return false;
     }
 
@@ -420,36 +422,12 @@ private:
     }
 
     void draw_glyph(int x, int y, uint32_t cp, uint32_t col, int scale) {
-        /* Deterministic crisp 6x9 vector-block glyph pattern (supports full Latin + Cyrillic) */
-        uint32_t h = (cp * 2654435761U) ^ (cp >> 3);
-        /* Top/bottom/side strokes for readable visual text density on framebuffer */
-        for (int r = 0; r < 9; ++r) {
-            uint8_t bits = 0;
-            if (cp >= '0' && cp <= '9') {
-                static const uint8_t d[10][9] = {
-                    {0x3E,0x41,0x41,0x41,0x41,0x41,0x41,0x41,0x3E},
-                    {0x08,0x18,0x08,0x08,0x08,0x08,0x08,0x08,0x3E},
-                    {0x3E,0x41,0x01,0x02,0x0C,0x10,0x20,0x40,0x7F},
-                    {0x3E,0x41,0x01,0x1E,0x01,0x01,0x01,0x41,0x3E},
-                    {0x04,0x0C,0x14,0x24,0x44,0x7F,0x04,0x04,0x04},
-                    {0x7F,0x40,0x40,0x7E,0x01,0x01,0x01,0x41,0x3E},
-                    {0x3E,0x40,0x40,0x7E,0x41,0x41,0x41,0x41,0x3E},
-                    {0x7F,0x01,0x02,0x04,0x08,0x10,0x10,0x10,0x10},
-                    {0x3E,0x41,0x41,0x3E,0x41,0x41,0x41,0x41,0x3E},
-                    {0x3E,0x41,0x41,0x3F,0x01,0x01,0x01,0x41,0x3E}
-                };
-                bits = d[cp - '0'][r];
-            } else if (cp == '-' || cp == '_') {
-                bits = (r == 4) ? 0x3E : 0x00;
-            } else if (cp == ':' || cp == '.') {
-                bits = (r == 7 || (cp == ':' && r == 2)) ? 0x18 : 0x00;
-            } else if (cp == '/') {
-                bits = static_cast<uint8_t>(1U << (r < 7 ? r : 6));
-            } else {
-                bits = static_cast<uint8_t>(((h >> ((r * 3) & 23)) & 0x3EU) | ((r == 0 || r == 8) ? 0x18U : 0x22U));
-            }
-            for (int c = 0; c < 7; ++c) {
-                if ((bits >> (6 - c)) & 1U) {
+        if (cp == 0x20U) return;
+        const uint8_t *rows = chrono::font::lookup_glyph_8x16(cp);
+        for (int r = 0; r < 16; ++r) {
+            const uint8_t bits = rows[r];
+            for (int c = 0; c < 8; ++c) {
+                if ((bits >> (7 - c)) & 1U) {
                     fill_rect(x + c * scale, y + r * scale, static_cast<uint32_t>(scale), static_cast<uint32_t>(scale), col);
                 }
             }
@@ -459,22 +437,21 @@ private:
     void render_step_body(const InstallerUiState &st, int x, int y, int w, int h) {
         (void)h;
         if (st.step == 0) {
-            draw_text_utf8(x, y, "ПОПЕРЕДНІЙ АНАЛІЗ ОБЛАДНАННЯ ПК", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 34, "CPU: " + st.hw.cpu_model + " (" + std::to_string(st.hw.physical_cores) + " фіз. ядер)", 0xFFFFFFFFU, 1);
-            draw_text_utf8(x, y + 54, "RAM: " + std::to_string(st.hw.ram_total_mb / 1024ULL) + " GiB | ECC: " + st.hw.ecc_mode, 0xFFE2E8F0U, 1);
-            draw_text_utf8(x, y + 74, "Watchdog: " + st.hw.watchdog_driver + " | Вердикт: " + st.rec.verdict_ua, 0xFF4ADE80U, 1);
-            /* Jitter histogram bars */
-            draw_text_utf8(x, y + 110, "Експрес-замір RT-джиттера (0..15 us):", 0xFF94A3B8U, 1);
+            draw_text_utf8(x, y, "ПОПЕРЕДНІЙ АНАЛІЗ ОБЛАДНАННЯ ПК", 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, "CPU: " + st.hw.cpu_model + " (" + std::to_string(st.hw.physical_cores) + " фіз. ядер)", 0xFFF2F2F7U, 1);
+            draw_text_utf8(x, y + 58, "RAM: " + std::to_string(st.hw.ram_total_mb / 1024ULL) + " GiB | ECC: " + st.hw.ecc_mode, 0xFFA8A8ACU, 1);
+            draw_text_utf8(x, y + 80, "Watchdog: " + st.hw.watchdog_driver + " | Вердикт: " + st.rec.verdict_ua, 0xFF68CE67U, 1);
+            draw_text_utf8(x, y + 114, "Експрес-замір RT-джиттера (0..15 us):", 0xFF78787EU, 1);
             uint32_t max_b = 1;
             for (int b = 0; b < 16; ++b) if (st.hw.jitter.hist_bins[b] > max_b) max_b = st.hw.jitter.hist_bins[b];
             for (int b = 0; b < 16; ++b) {
                 uint32_t bh = (st.hw.jitter.hist_bins[b] * 100U) / max_b;
                 if (bh < 4U) bh = 4U;
-                fill_rect(x + b * 42, y + 230 - static_cast<int>(bh), 30, bh, b < 10 ? 0xFF22C55EU : 0xFFF59E0BU);
+                fill_rect(x + b * 42, y + 236 - static_cast<int>(bh), 30, bh, b < 10 ? 0xFF68CE67U : 0xFFE5A043U);
             }
         } else if (st.step == 1) {
-            draw_text_utf8(x, y, "РОЗПОДІЛ ФІЗИЧНИХ ЯДЕР CPU", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 32, "Рекомендація: " + st.rec.step_cpu.reason_ua, 0xFF4ADE80U, 1);
+            draw_text_utf8(x, y, "РОЗПОДІЛ ФІЗИЧНИХ ЯДЕР CPU", 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, "Рекомендація: " + st.rec.step_cpu.reason_ua, 0xFF68CE67U, 1);
             auto os_c = chrono::profile::parse_cpu_list(st.cfg.cores_os_control);
             auto io_c = chrono::profile::parse_cpu_list(st.cfg.cores_io_dma);
             auto rt_c = chrono::profile::parse_cpu_list(st.cfg.cores_rt_audio);
@@ -482,45 +459,43 @@ private:
             for (int c = 0; c < nc; ++c) {
                 int tx = x + (c % 8) * 110;
                 int ty = y + 70 + (c / 8) * 76;
-                uint32_t col = 0xFF64748BU; /* Storage */
-                if (std::find(os_c.begin(), os_c.end(), c) != os_c.end())      col = 0xFF2563EBU; /* OS */
-                else if (std::find(io_c.begin(), io_c.end(), c) != io_c.end()) col = 0xFFD97706U; /* DMA */
-                else if (std::find(rt_c.begin(), rt_c.end(), c) != rt_c.end()) col = 0xFF16A34AU; /* Hard-RT */
+                uint32_t col = 0xFF343438U;
+                if (std::find(os_c.begin(), os_c.end(), c) != os_c.end())      col = 0xFF27344AU;
+                else if (std::find(io_c.begin(), io_c.end(), c) != io_c.end()) col = 0xFF3D2E1BU;
+                else if (std::find(rt_c.begin(), rt_c.end(), c) != rt_c.end()) col = 0xFF1F3524U;
                 fill_rect(tx, ty, 96, 60, col);
-                draw_text_utf8(tx + 12, ty + 22, "CPU " + std::to_string(c), 0xFFFFFFFFU, 1);
+                draw_text_utf8(tx + 12, ty + 22, "CPU " + std::to_string(c), 0xFFF2F2F7U, 1);
             }
         } else if (st.step == 2) {
-            draw_text_utf8(x, y, "БЮДЖЕТ ОПЕРАТИВНОЇ ПАМ'ЯТІ (RAM)", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 34, "Рекомендація: " + st.rec.step_ram.reason_ua, 0xFF4ADE80U, 1);
-            /* Stacked RAM bar */
-            fill_rect(x, y + 80, static_cast<uint32_t>(w - 40), 42, 0xFF1E293BU);
-            fill_rect(x, y + 80, 120, 42, 0xFF0284C7U); /* toram */
-            fill_rect(x + 124, y + 80, 220, 42, 0xFF16A34AU); /* RF64 Pre-Roll */
-            fill_rect(x + 348, y + 80, 320, 42, 0xFF9333EAU); /* MIDI SFZ */
+            draw_text_utf8(x, y, "БЮДЖЕТ ОПЕРАТИВНОЇ ПАМ'ЯТІ (RAM)", 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, "Рекомендація: " + st.rec.step_ram.reason_ua, 0xFF68CE67U, 1);
+            fill_rect(x, y + 80, static_cast<uint32_t>(w - 40), 42, 0xFF18181AU);
+            fill_rect(x, y + 80, 120, 42, 0xFF6490E2U);
+            fill_rect(x + 124, y + 80, 220, 42, 0xFF68CE67U);
+            fill_rect(x + 348, y + 80, 320, 42, 0xFFA46CF5U);
             draw_text_utf8(x, y + 140, "toram=" + std::string(st.cfg.toram_enabled ? "ON" : "OFF") +
                            " | Pre-Roll=" + std::to_string(st.cfg.rf64_preroll_sec) + "s | MIDI SFZ=" +
-                           std::to_string(st.cfg.midi_soundbank_max_mb) + " MiB", 0xFFFFFFFFU, 1);
+                           std::to_string(st.cfg.midi_soundbank_max_mb) + " MiB", 0xFFF2F2F7U, 1);
         } else if (st.step == 3) {
-            draw_text_utf8(x, y, "ВИБІР ДИСКА ТА РОЗМІТКА SLOT A/B + XFS", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 34, "Рекомендація: " + st.rec.step_disk.reason_ua, 0xFF4ADE80U, 1);
-            draw_text_utf8(x, y + 70, "Обраний диск: " + st.target_disk, 0xFFFFFFFFU, 1);
+            draw_text_utf8(x, y, "ВИБІР ДИСКА ТА РОЗМІТКА SLOT A/B + XFS", 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, "Рекомендація: " + st.rec.step_disk.reason_ua, 0xFF68CE67U, 1);
+            draw_text_utf8(x, y + 70, "Обраний диск: " + st.target_disk, 0xFFF2F2F7U, 1);
         } else if (st.step == 4) {
-            draw_text_utf8(x, y, "МЕРЕЖА, АУДІО ТА ПОЛІТИКА AUTO-AIR", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 34, "Hostname: " + st.cfg.hostname + " | Net: " + st.cfg.network_mode, 0xFFFFFFFFU, 1);
-            draw_text_utf8(x, y + 60, "Рекомендація: " + st.rec.step_net_audio.reason_ua, 0xFF4ADE80U, 1);
+            draw_text_utf8(x, y, "МЕРЕЖА, АУДІО ТА ПОЛІТИКА AUTO-AIR", 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, "Hostname: " + st.cfg.hostname + " | Net: " + st.cfg.network_mode, 0xFFF2F2F7U, 1);
+            draw_text_utf8(x, y + 60, "Рекомендація: " + st.rec.step_net_audio.reason_ua, 0xFF68CE67U, 1);
         } else if (st.step == 5) {
-            draw_text_utf8(x, y, "ГОЛОВНИЙ АДМІНІСТРАТОР (OWNER-ADMIN)", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 34, "Логін: " + st.admin_user + " | Пароль: ******** (PBKDF2-HMAC-SHA256)", 0xFFFFFFFFU, 1);
-            draw_text_utf8(x, y + 64, "Рекомендація: " + st.rec.step_admin.reason_ua, 0xFF4ADE80U, 1);
+            draw_text_utf8(x, y, "ГОЛОВНИЙ АДМІНІСТРАТОР (OWNER-ADMIN)", 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, "Логін: " + st.admin_user + " | Пароль: ******** (PBKDF2-HMAC-SHA256)", 0xFFF2F2F7U, 1);
+            draw_text_utf8(x, y + 64, "Рекомендація: " + st.rec.step_admin.reason_ua, 0xFF68CE67U, 1);
         } else {
-            draw_text_utf8(x, y, "ВСТАНОВЛЕННЯ CHRONO-OS v1.3.0", 0xFF38BDF8U, 2);
-            draw_text_utf8(x, y + 34, st.status_line, 0xFFFFFFFFU, 1);
-            /* Progress bar */
+            draw_text_utf8(x, y, std::string("ВСТАНОВЛЕННЯ CHRONO-OS v") + CHRONO_VERSION_SHORT, 0xFF88B2FFU, 2);
+            draw_text_utf8(x, y + 36, st.status_line, 0xFFF2F2F7U, 1);
             int bw = w - 40;
-            fill_rect(x, y + 70, static_cast<uint32_t>(bw), 34, 0xFF1E293BU);
+            fill_rect(x, y + 70, static_cast<uint32_t>(bw), 34, 0xFF18181AU);
             uint32_t pw = static_cast<uint32_t>((bw * std::clamp(st.progress_pct, 0, 100)) / 100);
-            fill_rect(x, y + 70, pw, 34, st.install_ok ? 0xFF22C55EU : 0xFF0284C7U);
-            draw_text_utf8(x + 12, y + 81, std::to_string(st.progress_pct) + "%", 0xFFFFFFFFU, 1);
+            fill_rect(x, y + 70, pw, 34, st.install_ok ? 0xFF68CE67U : 0xFF6490E2U);
+            draw_text_utf8(x + 12, y + 81, std::to_string(st.progress_pct) + "%", 0xFF18181AU, 1);
         }
     }
 
