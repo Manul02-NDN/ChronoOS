@@ -14,6 +14,7 @@
 #include <mmdeviceapi.h>
 #include <objbase.h>
 #include <propsys.h>
+#include <timeapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -918,6 +919,10 @@ private:
     }
 
     void wasapi_loop() {
+        struct MmTimerGuard {
+            MmTimerGuard() { timeBeginPeriod(1); }
+            ~MmTimerGuard() { timeEndPeriod(1); }
+        } timer_guard;
         DWORD task_idx = 0;
         HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
         if (mmcss != nullptr) AvSetMmThreadPriority(mmcss, AVRT_PRIORITY_CRITICAL);
@@ -932,6 +937,7 @@ private:
             }
             if (running_.load(std::memory_order_acquire)) {
                 prefill_wasapi_render();
+                if (event_ != nullptr) ResetEvent(event_);
                 st_.reset_clock();
                 (void)start_wasapi_clients();
             }
@@ -946,7 +952,6 @@ private:
             }
             if (!running_.load(std::memory_order_acquire)) break;
             const int64_t now = qpc_ns();
-            st_.enter(now, period_ns());
 
             UINT32 frames = cap_frames_;
             if (!excl) {
@@ -962,6 +967,7 @@ private:
                 denied_.fetch_add(1u, std::memory_order_relaxed);
                 continue;
             }
+            st_.enter(now, period_ns());
 
             const bool has_in  = (capture_client_ != nullptr && actual_in_ch_ > 0u);
             const bool has_out = (actual_out_ch_ > 0u);
