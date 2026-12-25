@@ -351,6 +351,7 @@ cat $UC "$B/initrd_body.cpio.gz" > "$OUT/initramfs-chrono.img"
 echo "=== [3/5] Packing Ed25519-Signed OTA Capsule ==="
 python3 scripts/pack_ota.py \
     --key "${KEY_DIR}/chrono_ota_signing.key" \
+    --pub "${KEY_DIR}/chrono_ota_signing.pub" \
     --release-dir "$OUT_DIR" \
     --version "$VERSION_FULL" \
     --out "${OUT_DIR}/chrono_os_v${VERSION}.ota"
