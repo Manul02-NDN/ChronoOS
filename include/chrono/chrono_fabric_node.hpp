@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,7 @@
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -366,8 +368,8 @@ public:
         out.push_back({ 1u, 0u,  0u, 64u, true, false, "OBS Studio Audio Tap (SHM)", "shm-obs" });
         out.push_back({ 2u, 0u, 16u, 16u, true, false, "ChronoFX Studio Rack (SHM)", "shm-cfx" });
 
-        uint8_t id = 3u;
 #if defined(_WIN32)
+        uint8_t id = 3u;
         static constexpr PROPERTYKEY kPkeyFriendlyName = {
             { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
         };
@@ -568,7 +570,7 @@ private:
                 fd_set rfds;
                 FD_ZERO(&rfds);
                 FD_SET(sock, &rfds);
-                timeval tv{ 0, 200000 };
+                struct timeval tv{ 0, 200000 };
 #if defined(_WIN32)
                 const int sr = select(0, &rfds, nullptr, nullptr, &tv);
 #else

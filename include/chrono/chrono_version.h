@@ -10,6 +10,6 @@
 #define CHRONO_VERSION_PATCH 0
 
 #define CHRONO_VERSION_SHORT "2.3.0"
-#define CHRONO_VERSION_FULL  "2.3.0-lan-fabric"
+#define CHRONO_VERSION_FULL  "2.3.0"
 
 #endif /* CHRONO_VERSION_H */

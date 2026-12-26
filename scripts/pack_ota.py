@@ -282,7 +282,7 @@ def main() -> int:
     ap.add_argument("--ensure-keys", action="store_true", help="Generate/verify Ed25519 keypair and print pubkey hex")
     ap.add_argument("--release-dir", type=Path, help="Directory with vmlinuz-chrono-rt, initramfs-chrono.img, rootfs.squashfs")
     ap.add_argument("--out", type=Path, help="Output .ota file path")
-    ap.add_argument("--version", default="1.5.1-pwrbtn-ota")
+    ap.add_argument("--version", default="2.3.0")
     ap.add_argument("--version-short", default=None)
     ap.add_argument("--kernel", default="6.12.123-chrono-rt")
     ap.add_argument("--manifest-out", type=Path, default=None, help="Output Ed25519-signed chrono_release.manifest")

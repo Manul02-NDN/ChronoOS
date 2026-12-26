@@ -28,6 +28,7 @@ inline constexpr std::string_view kAdminConsoleHtml = R"CHRONOHTML(<!DOCTYPE htm
   --green:#38C172;--green-soft:rgba(56,193,114,0.15);
   --amber:#E5A043;--amber-soft:rgba(229,160,67,0.16);
   --red:#E85A5A;--red-soft:rgba(232,90,90,0.16);
+  --ok:var(--green);--warn:var(--amber);
   --ui-scale:1;
 }
 html[data-theme="light"]{
@@ -385,21 +386,22 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
           <button class="btn sm" onclick="vbSceneAction('B',event)" data-write="1">B</button>
           <button class="btn sm" onclick="vbSceneAction('C',event)" data-write="1">C</button>
           <button class="btn sm" onclick="vbSceneAction('D',event)" data-write="1">D</button>
-          <button class="btn sm" id="vbSaveArmBtn" onclick="vbToggleSaveArm()" data-write="1">Зберегти</button>
+          <button class="btn sm" id="vbSaveArmBtn" onclick="vbToggleSaveArm()" data-write="1" data-ua="Зберегти" data-en="Save">Зберегти</button>
           <button class="btn sm blue" id="vbLoopGuardBtn" onclick="vbToggleLoopGuard()" data-write="1">Loop Guard: УВІМК</button>
-          <button class="btn sm" onclick="refreshFabric(true)">Оновити LAN</button>
+          <button class="btn sm" onclick="refreshFabric(true)" data-ua="Оновити LAN" data-en="Scan LAN">Оновити LAN</button>
         </div>
       </div>
       <div class="row" style="margin-bottom:8px">
         <input type="text" id="mxSrcFilter" placeholder="🔍 Фільтр джерел..." oninput="mxRebuildAxes();mxDraw()" style="width:170px">
         <input type="text" id="mxDstFilter" placeholder="🔍 Фільтр приймачів..." oninput="mxRebuildAxes();mxDraw()" style="width:170px">
-        <button class="btn sm" id="mxActiveBtn" onclick="mxToggleActiveOnly()">Тільки активні</button>
-        <button class="btn sm" id="mxStereoBtn" onclick="mxToggleStereo()">Поканально</button>
+        <button class="btn sm" id="mxActiveBtn" onclick="mxToggleActiveOnly()" data-ua="Тільки активні" data-en="Active Only">Тільки активні</button>
+        <button class="btn sm" id="mxStereoBtn" onclick="mxToggleStereo()" data-ua="Поканально" data-en="Mono Ch">Поканально</button>
         <button class="btn sm" id="mxDensBtn" onclick="mxCycleDensity()">26px</button>
-        <button class="btn sm" onclick="vbExpandAll(false)">Розгорнути всі</button>
-        <button class="btn sm" onclick="vbExpandAll(true)">Згорнути всі</button>
-        <button class="btn sm ok" onclick="mxPaintDiagPreset()" data-write="1">Діагональ 1:1</button>
-        <button class="btn sm warn" onclick="mxClearPfl()">Скинути PFL</button>
+        <button class="btn sm" onclick="mxFilterIemPhones()" data-ua="📱 Phone 1..16" data-en="📱 Phone 1..16">📱 Phone 1..16</button>
+        <button class="btn sm" onclick="vbExpandAll(false)" data-ua="Розгорнути всі" data-en="Expand All">Розгорнути всі</button>
+        <button class="btn sm" onclick="vbExpandAll(true)" data-ua="Згорнути всі" data-en="Collapse All">Згорнути всі</button>
+        <button class="btn sm ok" onclick="mxPaintDiagPreset()" data-write="1" data-ua="Діагональ 1:1" data-en="Diagonal 1:1">Діагональ 1:1</button>
+        <button class="btn sm warn" onclick="mxClearPfl()" data-ua="Скинути PFL" data-en="Clear PFL">Скинути PFL</button>
       </div>
       <div id="fabricTopo" class="row" style="margin-bottom:6px;gap:6px">Автопошук пристроїв у локальній мережі (CPU 0–1)...</div>
       <div id="fabricDevDrawer" style="display:none;margin-bottom:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)"></div>
@@ -413,15 +415,15 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <!-- TAB 2: СЦЕНА ТА MIDI (3 SUB-PILLS) -->
   <section class="tab-pane" id="tab-2">
     <div class="sub-pill">
-      <button class="sub-btn active" id="s2-0" onclick="showSub(2,0)">Мікрофони та Обробка</button>
-      <button class="sub-btn" id="s2-1" onclick="showSub(2,1)">Звукові карти Auto-Air</button>
-      <button class="sub-btn" id="s2-2" onclick="showSub(2,2)">MIDI та Метроном</button>
+      <button class="sub-btn active" id="s2-0" onclick="showSub(2,0)" data-ua="Мікрофони та Обробка" data-en="Mics &amp; Channel DSP">Мікрофони та Обробка</button>
+      <button class="sub-btn" id="s2-1" onclick="showSub(2,1)" data-ua="Звукові карти Auto-Air" data-en="Audio Interfaces Auto-Air">Звукові карти Auto-Air</button>
+      <button class="sub-btn" id="s2-2" onclick="showSub(2,2)" data-ua="MIDI та Метроном" data-en="MIDI &amp; Click">MIDI та Метроном</button>
     </div>
 
     <div class="sub-pane active" id="sub-2-0">
       <div class="card">
         <div class="card-h">
-          <span class="card-title">64-канальний міст рівнів та Канальна лінійка</span>
+          <span class="card-title" data-ua="64-канальний міст рівнів та Канальна лінійка" data-en="64-Channel Meter Bridge &amp; Channel Strip">64-канальний міст рівнів та Канальна лінійка</span>
           <span class="badge" id="audStat">Затримка DSP: 0.0 мс</span>
         </div>
         <canvas id="meterCanvas" width="1200" height="96" style="width:100%;height:96px;background:var(--bg-inset);border-radius:8px;border:1px solid var(--border);margin-bottom:12px"></canvas>
@@ -493,10 +495,10 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <!-- TAB 3: СИСТЕМА ТА ДОСТУП (ADMIN ONLY — 4 SUB-PILLS) -->
   <section class="tab-pane" id="tab-3">
     <div class="sub-pill">
-      <button class="sub-btn active" id="s3-0" onclick="showSub(3,0)">Користувачі</button>
-      <button class="sub-btn" id="s3-1" onclick="showSub(3,1)">Оновлення ОС</button>
-      <button class="sub-btn" id="s3-2" onclick="showSub(3,2)">Мережа</button>
-      <button class="sub-btn" id="s3-3" onclick="showSub(3,3)">Діагностика та Ядра</button>
+      <button class="sub-btn active" id="s3-0" onclick="showSub(3,0)" data-ua="Користувачі" data-en="Users &amp; Roles">Користувачі</button>
+      <button class="sub-btn" id="s3-1" onclick="showSub(3,1)" data-ua="Оновлення ОС" data-en="OS Updates">Оновлення ОС</button>
+      <button class="sub-btn" id="s3-2" onclick="showSub(3,2)" data-ua="Мережа" data-en="Network">Мережа</button>
+      <button class="sub-btn" id="s3-3" onclick="showSub(3,3)" data-ua="Діагностика та Ядра" data-en="Diagnostics &amp; Cores">Діагностика та Ядра</button>
     </div>
 
     <div class="sub-pane active" id="sub-3-0">
@@ -902,7 +904,8 @@ async function dismissDefaultCreds(){
 function renderTalentMixer(bus){
   document.getElementById('talentTitle').textContent = 'Персональний мікшер навушників — Лінія Aux ' + bus;
   const stems = ['Загальний рівень','Вокал','Гітара','Клавіші','Ударні','Бас','Метроном','Плейбек'];
-  const qrCard = `<div class="talent-ch" style="min-width:210px"><div style="font-weight:700;margin-bottom:6px">Mobile Wi-Fi IEM (&lt;5 ms)</div>`+
+  const qrCard = `<div class="talent-ch" style="min-width:210px"><div style="font-weight:700;margin-bottom:4px">ChronoIEM CMON2 (&lt;5 ms)</div>`+
+    `<div class="mono muted" style="margin-bottom:6px">Phone ${bus} • UDP :50220 / :50221</div>`+
     `<img src="/api/v1/iem/qr?bus=${bus}" alt="IEM QR" style="width:140px;height:140px;background:#fff;border-radius:8px;padding:4px">`+
     `<div class="row" style="justify-content:center;margin-top:8px"><a class="btn sm blue" href="/download/ChronoIEM-Monitor.apk" download>Завантажити Android APK</a></div></div>`;
   document.getElementById('talentFaders').innerHTML = qrCard + stems.map((nm, i) =>
@@ -1106,12 +1109,24 @@ const mxState = {
   scrollX: 0, scrollY: 0, hoverR: -1, hoverC: -1,
   dragDiag: false, dragMinimap: false, dragEnable: true, dragR0: -1, dragC0: -1,
   pflSrc: {}, bound: false, leftW: 244, topH: 138,
-  collapsedDev: {}, filterNode: '', selectedNode: '', knownDevKeys: null, stageboxId: 'chrono-xeon'
+  collapsedDev: {}, filterNode: '', selectedNode: '', knownDevKeys: null, stageboxId: 'chrono-xeon',
+  txTrunks: 0, rxTrunks: 0, cfab2RxPkts: 0, cfab2TxPkts: 0, cmon2Mask: 0, iemQrBus: 1
 };
 function mxToggleActiveOnly(){ mxState.activeOnly = !mxState.activeOnly; const b=document.getElementById('mxActiveBtn'); if(b) b.className = mxState.activeOnly?'btn sm blue':'btn sm'; mxRebuildAxes(); mxDraw(); }
-function mxToggleStereo(){ mxState.stereo = !mxState.stereo; const b=document.getElementById('mxStereoBtn'); if(b){ b.textContent = mxState.stereo?'Стерео 1-2':'Поканально'; b.className = mxState.stereo?'btn sm blue':'btn sm'; } mxRebuildAxes(); mxDraw(); }
+function mxToggleStereo(){ mxState.stereo = !mxState.stereo; const b=document.getElementById('mxStereoBtn'); if(b){ b.textContent = mxState.stereo?(uiLang==='UA'?'Стерео 1-2':'Stereo 1-2'):(uiLang==='UA'?'Поканально':'Mono Ch'); b.className = mxState.stereo?'btn sm blue':'btn sm'; } mxRebuildAxes(); mxDraw(); }
 function mxCycleDensity(){ mxState.cellPx = mxState.cellPx===18?26:(mxState.cellPx===26?34:18); const b=document.getElementById('mxDensBtn'); if(b) b.textContent = mxState.cellPx+'px'; mxDraw(); }
 function mxClearPfl(){ mxState.pflSrc = {}; mxDraw(); }
+function mxFilterIemPhones(){
+  const inp = document.getElementById('mxDstFilter');
+  if (!inp) return;
+  inp.value = (inp.value.trim().toLowerCase() === 'phone') ? '' : 'phone';
+  mxState.scrollX = 0;
+  mxRebuildAxes(); mxDraw();
+}
+function mxPreviewIemQr(bus){
+  mxState.iemQrBus = Math.max(1, Math.min(16, parseInt(bus||'1', 10) || 1));
+  renderFabricNodesStrip();
+}
 function mxSelectNodeChip(nid){
   mxState.selectedNode = (mxState.selectedNode === nid) ? '' : nid;
   mxState.filterNode = mxState.selectedNode;
@@ -1142,7 +1157,8 @@ function mxShortDev(name, maxLen){
                 .replace(/CrossLink_DAW_Direct\s*\(BroadcastDAW\)/i,'BroadcastDAW')
                 .replace(/CrossLink_Broadcast_Tap\s*\(OBS Studio\)/i,'OBS Tap')
                 .replace(/Virtual Soundcheck & 512x512 Matrix/i,'Virtual Soundcheck')
-                .replace(/Stagebox ALSA Direct MMAP/i,'Stagebox ALSA');
+                .replace(/Stagebox ALSA Direct MMAP/i,'Stagebox ALSA')
+                .replace(/ChronoIEM Phone 1\.\.16\s*\(L\/R\)/i,'ChronoIEM CMON2');
   return s.length > maxLen ? (s.slice(0, maxLen - 1) + '…') : s;
 }
 function mxRebuildAxes(){
@@ -1161,8 +1177,11 @@ function mxRebuildAxes(){
     devs.forEach(d => {
       const rawIn  = (typeof d.in_ch === 'number') ? d.in_ch : (d.ch_in || 0);
       const rawOut = (typeof d.out_ch === 'number') ? d.out_ch : (d.ch_out || 0);
-      const nIn  = Math.min(24, Math.max(0, rawIn));
-      const nOut = Math.min(24, Math.max(0, rawOut));
+      const isIem  = (d.backend === 'chrono-iem-wifi' || /ChronoIEM\s+Phone/i.test(d.name || ''));
+      const capCh  = isIem ? 32 : 24;
+      const nIn    = Math.min(capCh, Math.max(0, rawIn));
+      const nOut   = Math.min(capCh, Math.max(0, rawOut));
+      const devAcc = isIem ? '#C084FC' : accent;
       const dk = n.node_id + ':' + d.dev_id;
       const devCol = nodeCol || !!mxState.collapsedDev[dk];
       const shortD = mxShortDev(d.name, 22);
@@ -1170,7 +1189,7 @@ function mxRebuildAxes(){
       if (nIn > 0) {
         const groupMatch = !sf || (n.node_id + ' ' + d.name).toLowerCase().includes(sf);
         if (groupMatch) {
-          mxState.rows.push({ isGroup:true, summary:devCol, node:n.node_id, dev:d.dev_id, devKey:dk, ch:0, span:nIn, label:hdrLbl + ' (' + rawIn + ')', fullName:n.node_id + ' → ' + d.name, accent });
+          mxState.rows.push({ isGroup:true, summary:devCol, node:n.node_id, dev:d.dev_id, devKey:dk, ch:0, span:nIn, label:hdrLbl + ' (' + rawIn + ')', fullName:n.node_id + ' → ' + d.name, accent:devAcc });
         }
         if (!devCol) {
           for (let c = 0; c < nIn; c += step) {
@@ -1178,22 +1197,29 @@ function mxRebuildAxes(){
             const chLbl = '   ' + chNum + ' · ' + (mxState.stereo ? ('Ch ' + (c+1) + '-' + (c+2)) : ('In ' + (c+1)));
             if (sf && !(n.node_id + ' ' + d.name + ' ' + chLbl).toLowerCase().includes(sf)) continue;
             if (mxState.activeOnly && !(vbState.routes||[]).some(x => x.src_node===n.node_id && x.src_dev_id===d.dev_id && (x.src_ch||0)===c)) continue;
-            mxState.rows.push({ isGroup:false, summary:false, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:n.node_id + ' → ' + shortD + ' #' + (c+1), accent });
+            mxState.rows.push({ isGroup:false, summary:false, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:n.node_id + ' → ' + shortD + ' #' + (c+1), accent:devAcc });
           }
         }
       }
       if (nOut > 0) {
-        const groupMatch = !df || (n.node_id + ' ' + d.name).toLowerCase().includes(df);
+        const groupMatch = !df || (n.node_id + ' ' + d.name + (isIem ? ' phone cmon2 iem' : '')).toLowerCase().includes(df);
         if (groupMatch) {
-          mxState.cols.push({ isGroup:true, summary:devCol, node:n.node_id, dev:d.dev_id, devKey:dk, ch:0, span:nOut, label:(devCol?'▶ ':'▼ ') + n.node_id + ' · ' + mxShortDev(d.name, 16), fullName:n.node_id + ' → ' + d.name, accent });
+          mxState.cols.push({ isGroup:true, summary:devCol, isIem:isIem, node:n.node_id, dev:d.dev_id, devKey:dk, ch:0, span:nOut, label:(devCol?'▶ ':'▼ ') + n.node_id + ' · ' + mxShortDev(d.name, 16), fullName:n.node_id + ' → ' + d.name, accent:devAcc });
         }
         if (!devCol) {
           for (let c = 0; c < nOut; c += step) {
+            const phBus = Math.floor(c / 2) + 1;
+            const phSide = (c % 2 === 0) ? 'L' : 'R';
             const chNum = (c + 1 < 10 ? '0' : '') + (c + 1);
-            const chLbl = chNum + ' · ' + mxShortDev(d.name, 14);
-            if (df && !(n.node_id + ' ' + d.name + ' ' + chLbl).toLowerCase().includes(df)) continue;
+            const chLbl = isIem
+              ? (mxState.stereo ? ('Phone ' + phBus + ' L/R') : ('Phone ' + phBus + ' ' + phSide))
+              : (chNum + ' · ' + mxShortDev(d.name, 14));
+            const fullNm = isIem
+              ? (n.node_id + ' → ChronoIEM CMON2 (:50220) Phone ' + phBus + (mxState.stereo ? ' (L/R)' : (' ' + phSide)))
+              : (n.node_id + ' → ' + shortD + ' #' + (c+1));
+            if (df && !(n.node_id + ' ' + d.name + ' ' + chLbl + (isIem ? (' cmon2 iem phone' + phBus) : '')).toLowerCase().includes(df)) continue;
             if (mxState.activeOnly && !(vbState.routes||[]).some(x => x.dst_node===n.node_id && x.dst_dev_id===d.dev_id && (x.dst_ch||0)===c)) continue;
-            mxState.cols.push({ isGroup:false, summary:false, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:n.node_id + ' → ' + shortD + ' #' + (c+1), accent });
+            mxState.cols.push({ isGroup:false, summary:false, isIem:isIem, phoneBus:isIem?phBus:0, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:fullNm, accent:devAcc });
           }
         }
       }
@@ -1426,27 +1452,42 @@ function renderFabricNodesStrip(){
   const drawer = document.getElementById('fabricDevDrawer');
   if (!topo) return;
   const nodes = vbState.nodes || [];
+  const actTrunks = (mxState.txTrunks || 0) + (mxState.rxTrunks || 0);
+  let iemOnline = 0;
+  for (let b = 0; b < 16; ++b) { if ((mxState.cmon2Mask & (1 << b)) !== 0) ++iemOnline; }
+  const cfabLbl = actTrunks > 0
+    ? ('CFAB2 :50218/:50219 • TX ' + (mxState.txTrunks||0) + ' / RX ' + (mxState.rxTrunks||0))
+    : 'CFAB2 :50218/:50219 • Silent-Skip 0 pkt/s';
+  const cmonLbl = 'CMON2 :50220/:50221 • Phone 1..16 (' + iemOnline + '/16)';
   topo.innerHTML = nodes.map(n => {
     const on = (n.online !== false);
     const sel = (mxState.selectedNode === n.node_id);
     const ico = n.is_stagebox ? '🎛' : '🖥';
-    const dot = on ? '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:5px"></span>'
-                   : '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-right:5px"></span>';
-    const stLbl = on ? ((n.devices||[]).length + ' пристр.') : 'Офлайн (маршрути збережено)';
+    const dot = on ? '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:5px"></span>'
+                   : '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--amber);margin-right:5px"></span>';
+    const stLbl = on ? ((n.devices||[]).length + (uiLang==='UA'?' пристр.':' devs')) : (uiLang==='UA'?'Офлайн (маршрути збережено)':'Offline (routes preserved)');
     return `<button class="btn sm ${sel?'blue':''}" onclick="mxSelectNodeChip('${n.node_id.replace(/'/g,"\\'")}')">${dot}${ico} <b>${n.node_id}</b> <span class="mono" style="opacity:.8">(${n.ip})</span> · ${stLbl}</button>`;
-  }).join('') + `<span class="badge ok">Маршрутів: ${(vbState.routes||[]).length}</span>`
+  }).join('') + `<span class="badge ok">${uiLang==='UA'?'Маршрутів':'Routes'}: ${(vbState.routes||[]).length}</span>`
+    + `<span class="badge mono" title="On-Demand LAN Audio Trunk (HMAC-SHA256-64)">${cfabLbl}</span>`
+    + `<span class="badge mono" title="ChronoIEM 0.50 ms Twin-Tail Wi-Fi Monitor">${cmonLbl}</span>`
     + `<span class="badge mono" title="Ізольований потік автовиявлення">LAN Discovery: CPU 0–1</span>`;
   if (drawer) {
     const activeNode = nodes.find(x => x.node_id === mxState.selectedNode);
     if (!activeNode) { drawer.style.display = 'none'; }
     else {
       drawer.style.display = 'block';
+      const iemRow = activeNode.is_stagebox
+        ? `<div class="list-item" style="flex-wrap:wrap"><div class="row"><b>📱 ChronoIEM CMON2 (:50220/:50221) — Phone ${mxState.iemQrBus} QR</b>`
+          + Array.from({length:16}, (_,k)=>`<button class="btn sm ${mxState.iemQrBus===(k+1)?'blue':''}" onclick="mxPreviewIemQr(${k+1})">${k+1}</button>`).join('')
+          + `<a class="btn sm ok" href="/download/ChronoIEM-Monitor.apk" download>APK</a></div>`
+          + `<img src="/api/v1/iem/qr?bus=${mxState.iemQrBus}" alt="Phone QR" style="width:76px;height:76px;background:#fff;border-radius:6px;padding:3px"></div>`
+        : '';
       drawer.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><b>${activeNode.is_stagebox?'🎛':'🖥'} ${activeNode.node_id} (${activeNode.ip}) — Аудіопристрої</b><button class="btn sm" onclick="mxSelectNodeChip('${activeNode.node_id.replace(/'/g,"\\'")}')">Показати всі ПК</button></div>`
         + (activeNode.devices||[]).map(d => {
           const att = (d.is_attached !== false);
           return `<div class="list-item"><span><b>🎧 ${d.name}</b> <span class="muted mono">(${d.in_ch||0} in × ${d.out_ch||0} out · ${d.backend||'audio'})</span></span>`
             + `<button class="btn sm ${att?'ok':''}" data-write="1" onclick="mxToggleDeviceAttach('${activeNode.node_id.replace(/'/g,"\\'")}',${d.dev_id},${att?'true':'false'})">${att?'У матриці ✓':'Підключити'}</button></div>`;
-        }).join('');
+        }).join('') + iemRow;
     }
   }
 }
@@ -1460,6 +1501,11 @@ async function refreshFabric(triggerDiscover){
     if (r.status !== 200) return;
     const d = await r.json();
     if (d.stagebox_id) mxState.stageboxId = d.stagebox_id;
+    mxState.txTrunks = d.active_tx_trunks || 0;
+    mxState.rxTrunks = d.active_rx_trunks || 0;
+    mxState.cfab2RxPkts = d.cfab2_rx_pkts || 0;
+    mxState.cfab2TxPkts = d.cfab2_tx_pkts || 0;
+    mxState.cmon2Mask = d.cmon2_active_mask || 0;
     const prevKeys = mxState.knownDevKeys;
     const curKeys = new Set();
     const newDevs = [];
@@ -1472,7 +1518,7 @@ async function refreshFabric(triggerDiscover){
     });
     mxState.knownDevKeys = curKeys;
     if (newDevs.length > 0 && typeof showToast === 'function') {
-      showToast('ok', '🔌 Новий пристрій у LAN: ' + newDevs[0] + (newDevs.length > 1 ? (' (+' + (newDevs.length - 1) + ')') : ''));
+      showToast('🔌 Новий пристрій у LAN: ' + newDevs[0] + (newDevs.length > 1 ? (' (+' + (newDevs.length - 1) + ')') : ''), 'ok');
     }
     vbState.nodes = d.nodes || []; vbState.routes = d.routes || [];
     if (typeof d.loop_guard === 'boolean') vbState.loopGuard = d.loop_guard;
@@ -1754,7 +1800,8 @@ function connectTelemetryWs(){
       const t = JSON.parse(ev.data);
       const freeH = t.rec_free_hours != null ? t.rec_free_hours.toFixed(1) : '—';
       const jit = t.rt_jitter_p99_us != null ? t.rt_jitter_p99_us.toFixed(1) : '2.7';
-      document.getElementById('liveSummary').textContent = 'Онлайн • 48 кГц • RT ' + jit + ' мкс • Запис: ' + freeH + ' год вільно';
+      if (t.os_version) { const vb = document.getElementById('verBadge'); if (vb) vb.textContent = 'v' + String(t.os_version).replace(/^v/i,''); }
+      document.getElementById('liveSummary').textContent = (uiLang==='UA' ? ('Онлайн • 48 кГц • RT ' + jit + ' мкс • Запис: ' + freeH + ' год вільно') : ('Online • 48 kHz • RT ' + jit + ' µs • Rec: ' + freeH + ' h free'));
       document.getElementById('rtJitterBadge').textContent = 'RT P99: ' + jit + ' мкс';
       renderCpuGrid(t);
       if (t.peaks_x10) drawMeters(t.peaks_x10);

@@ -266,6 +266,19 @@ public:
         return false;
     }
 
+    const std::string &stagebox_id() const noexcept { return stagebox_id_; }
+
+    bool get_route(uint32_t route_id, CompiledRoute &out) const {
+        std::lock_guard<std::mutex> lk(m_);
+        for (const auto &r : routes_) {
+            if (r.route_id == route_id) {
+                out = r;
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool remove_route(uint32_t route_id) {
         std::lock_guard<std::mutex> lk(m_);
         for (size_t i = 0u; i < routes_.size(); ++i) {
@@ -335,7 +348,9 @@ public:
         return static_cast<bool>(f);
     }
 
-    std::string to_json() const {
+    std::string to_json(uint64_t cfab2_rx_pkts = 0u,
+                        uint64_t cfab2_tx_pkts = 0u,
+                        uint16_t cmon2_active_mask = 0u) const {
         std::lock_guard<std::mutex> lk(m_);
         auto esc = [](const std::string &s) {
             std::string o;
@@ -355,7 +370,13 @@ public:
         }
         std::ostringstream ss;
         ss << "{\"ok\":true,\"stagebox_id\":\"" << esc(stagebox_id_)
-           << "\",\"discovery_cpu_mask\":\"0-1\",\"ttl_sec\":" << CHRONO_FABRIC_TTL_SEC
+           << "\",\"protocol\":\"CFAB2\",\"cfab2_ctrl_port\":" << CHRONO_PORT_FABRIC_V2_CTRL
+           << ",\"cfab2_trunk_port\":" << CHRONO_PORT_FABRIC_V2_TRUNK
+           << ",\"cfab2_rx_pkts\":" << cfab2_rx_pkts
+           << ",\"cfab2_tx_pkts\":" << cfab2_tx_pkts
+           << ",\"cmon2_audio_port\":50220,\"cmon2_ctrl_port\":50221"
+           << ",\"cmon2_active_mask\":" << cmon2_active_mask
+           << ",\"discovery_cpu_mask\":\"0-1\",\"ttl_sec\":" << CHRONO_FABRIC_TTL_SEC
            << ",\"online_nodes\":" << online_cnt
            << ",\"loop_guard\":" << (loop_guard_ ? "true" : "false")
            << ",\"active_tx_trunks\":" << count_used_locked(tx_trunk_used_)

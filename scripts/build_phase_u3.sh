@@ -164,24 +164,25 @@ gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread \
 
 VERSION_SHORT="$(grep '^#define CHRONO_VERSION_SHORT' "${SRC_BUNDLE_DIR}/include/chrono/chrono_version.h" | awk -F'"' '{print $2}')"
 VERSION_FULL="$(grep '^#define CHRONO_VERSION_FULL' "${SRC_BUNDLE_DIR}/include/chrono/chrono_version.h" | awk -F'"' '{print $2}')"
-[ -n "$VERSION_SHORT" ] || VERSION_SHORT="1.5.1"
-[ -n "$VERSION_FULL" ]  || VERSION_FULL="1.5.1-pwrbtn-ota"
+[ -n "$VERSION_SHORT" ] || VERSION_SHORT="2.3.0"
+[ -n "$VERSION_FULL" ]  || VERSION_FULL="2.3.0"
 
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-    -I"${SRC_BUNDLE_DIR}/include" \
+    -I"${SRC_BUNDLE_DIR}/include" -I"${SRC_BUNDLE_DIR}/third_party/chrono_iem" \
     -DCHRONO_OS_VERSION_STR=\"${VERSION_FULL}\" \
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     "${SRC_BUNDLE_DIR}/src/remoted/chrono_remoted.cpp" \
     "${SRC_BUNDLE_DIR}/src/remoted/crypto_primitives.cpp" \
     -o "${BUILD_ROOT}/bin/chrono_remoted"
 
-g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-    -I"${SRC_BUNDLE_DIR}/include" -I"${SRC_BUNDLE_DIR}/src/audiod" \
+g++ -std=c++20 -O3 -mavx2 -mfma -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+    -I"${SRC_BUNDLE_DIR}/include" -I"${SRC_BUNDLE_DIR}/src/audiod" -I"${SRC_BUNDLE_DIR}/third_party/chrono_iem" \
     -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" -I"${ULAC}/tests" \
     -I"${DAW}/src" -I"${DAW}/include" \
     "${SRC_BUNDLE_DIR}/src/audiod/alsa_mmap_hal.cpp" \
     "${SRC_BUNDLE_DIR}/src/audiod/chrono_audiod.cpp" \
     "${SRC_BUNDLE_DIR}/src/remoted/crypto_primitives.cpp" \
+    "${SRC_BUNDLE_DIR}/third_party/chrono_iem/iem_server.cpp" \
     "${DAW_OBJ}"/*.o "${ULAC_OBJ}/libulac256.a" \
     -o "${BUILD_ROOT}/bin/chrono_audiod"
 

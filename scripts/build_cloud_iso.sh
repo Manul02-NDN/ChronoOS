@@ -197,6 +197,18 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
 "$B/bin/test_power_button_fsm"
 
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I/work/include /work/tests/test_chrono_fabric_orchestrator.cpp -o "$B/bin/test_chrono_fabric_orchestrator"
+"$B/bin/test_chrono_fabric_orchestrator"
+
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I/work/include /work/tests/test_server_cfx_stage_runner.cpp -o "$B/bin/test_server_cfx_stage_runner"
+"$B/bin/test_server_cfx_stage_runner"
+
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I/work/include /work/tests/test_unused_server_channels_strict_silence.cpp -o "$B/bin/test_unused_server_channels_strict_silence"
+"$B/bin/test_unused_server_channels_strict_silence"
+
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     -I/work/include -I"${ULAC}/include" /work/src/tandem_client/chrono_tandem_sdk_example.cpp -o "$B/bin/chrono_tandem_sdk_example"
 "$B/bin/chrono_tandem_sdk_example" --self-test
 

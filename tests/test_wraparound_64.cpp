@@ -71,11 +71,11 @@ bool test_iem_twintail_u32_wrap() {
         }
         last_delivered = seq;
     }
-    if (gaps != 0U || recovered != 9U) {
-        std::fprintf(stderr, "[FAIL] ULAC-IEM wraparound: recovered=%u gaps=%u\n", recovered, gaps);
+    if (gaps != 0U || recovered != 9U || delivered != 64U) {
+        std::fprintf(stderr, "[FAIL] ULAC-IEM wraparound: recovered=%u delivered=%u gaps=%u\n", recovered, delivered, gaps);
         return false;
     }
-    std::printf("[PASS] ULAC-IEM 1+1 Twin-Tail 0xFFFFFFF0->0x00000030 wraparound: recovered=%u gaps=0\n", recovered);
+    std::printf("[PASS] ULAC-IEM 1+1 Twin-Tail 0xFFFFFFF0->0x00000030 wraparound: recovered=%u delivered=%u gaps=0\n", recovered, delivered);
     return true;
 }
 

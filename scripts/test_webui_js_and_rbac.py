@@ -63,9 +63,31 @@ def main() -> int:
         # v2.2.0-live-ux tactile feedback assertions
         "uiAction", "toastStack", ".is-busy", ".is-ok", ".is-rejected",
         "chronoShake", "wsPulseDot", "mxHoverTip", "tickMeters60Fps",
+        # v2.3.0 CFAB2 (:50218/:50219) & ChronoIEM CMON2 (:50220/:50221) Phone 1..16 integration
+        "v2.3.0", "CFAB2 :50218/:50219", "CMON2 :50220/:50221", "Phone 1..16", "chrono-iem-wifi",
     ]
     for tok in required:
         assert tok in html, f"ASSERT 2 FAILED: missing required token: {tok!r}"
+
+    # Verify UA (default) and EN localization parity (missing == 0 translation keys)
+    all_open_tags = re.findall(r"<[A-Za-z][^>]*>", html)
+    ua_tags = [t for t in all_open_tags if 'data-ua="' in t]
+    en_tags = [t for t in all_open_tags if 'data-en="' in t]
+    missing_i18n = [
+        t for t in (set(ua_tags) | set(en_tags))
+        if not re.search(r'data-ua="[^"]+"', t) or not re.search(r'data-en="[^"]+"', t)
+    ]
+    assert len(ua_tags) >= 30 and len(missing_i18n) == 0, (
+        f"ASSERT 2 FAILED: UA/EN localization parity violation (ua={len(ua_tags)}, en={len(en_tags)}, missing={len(missing_i18n)})"
+    )
+
+    # Verify 4-section 54px top-bar layout (<header class="topbar"> has brand + 4-tab nav-pill + top-actions + alert banners)
+    m_top = re.search(r'<header class="topbar">(.*?)</header>', html, re.S)
+    assert m_top, "ASSERT 2 FAILED: 54px topbar header missing"
+    top_html = m_top.group(1)
+    for sec_cls in ('class="brand"', 'id="mainNav"', 'class="top-actions"'):
+        assert sec_cls in top_html, f"ASSERT 2 FAILED: topbar missing section {sec_cls}"
+    assert len(re.findall(r'id="nav-[0-3]"', top_html)) == 4, "ASSERT 2 FAILED: topbar must contain 4 nav buttons (nav-0..nav-3)"
 
     # Ensure zero blocking alert()/confirm() calls remain in JS
     assert "alert(" not in html and "confirm(" not in html, "ASSERT 2 FAILED: blocking alert()/confirm() found"
@@ -91,6 +113,44 @@ def main() -> int:
         if r.returncode != 0:
             print(f"ASSERT 3 FAILED node --check:\n{r.stderr}")
             return 1
+        # Headless verification that mxRebuildAxes() exposes all 16 stereo ChronoIEM CMON2 phone buses (32 L/R cols & 16 stereo cols)
+        probe_code = """
+const fs = require('fs'), vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const mkEl = () => ({ style:{ setProperty(){} }, classList:{ add(){}, remove(){}, toggle(){} }, addEventListener(){}, setAttribute(){}, getAttribute(){ return ''; }, querySelectorAll(){ return []; }, getBoundingClientRect(){ return {left:0,top:0,width:100,height:30}; }, value:'' });
+const sandbox = {
+  window: { matchMedia: () => ({ matches:false, addEventListener(){} }), addEventListener(){}, devicePixelRatio:1, innerWidth:1280, innerHeight:800 },
+  document: { documentElement: mkEl(), getElementById: () => mkEl(), querySelectorAll: () => [], addEventListener(){}, createElement: () => mkEl() },
+  localStorage: { getItem: () => null, setItem(){} },
+  navigator: {}, location: { protocol:'http:', host:'localhost:8080' },
+  fetch: async () => ({ status:200, json: async () => ({}) }),
+  requestAnimationFrame: () => 0, setInterval: () => 0, setTimeout: () => 0, clearInterval(){}, clearTimeout(){},
+  performance: { now: () => 0 }, Float32Array, Array, Math, Date, JSON, Set, String, Number, Object, RegExp, parseInt, parseFloat, encodeURIComponent, console
+};
+vm.createContext(sandbox);
+vm.runInContext(src + `
+;vbState.nodes = [{ node_id:'chrono-xeon', ip:'127.0.0.1', is_stagebox:true, online:true, devices:[
+  { dev_id:0, in_ch:64, out_ch:64, is_attached:true, name:'Stagebox ALSA Direct MMAP', backend:'alsa-mmap' },
+  { dev_id:2, in_ch:0,  out_ch:32, is_attached:true, name:'ChronoIEM Phone 1..16 (L/R)', backend:'chrono-iem-wifi' }
+]}];
+mxState.stereo = false; mxRebuildAxes();
+globalThis._iemMono = mxState.cols.filter(c => !c.isGroup && c.isIem).map(c => c.label);
+mxState.stereo = true; mxRebuildAxes();
+globalThis._iemStereo = mxState.cols.filter(c => !c.isGroup && c.isIem).map(c => c.label);
+`, sandbox);
+if (sandbox._iemMono.length !== 32 || sandbox._iemMono[0] !== 'Phone 1 L' || sandbox._iemMono[31] !== 'Phone 16 R') {
+  console.error('IEM mono axis mismatch:', sandbox._iemMono.length, sandbox._iemMono[0], sandbox._iemMono[31]);
+  process.exit(2);
+}
+if (sandbox._iemStereo.length !== 16 || sandbox._iemStereo[0] !== 'Phone 1 L/R' || sandbox._iemStereo[15] !== 'Phone 16 L/R') {
+  console.error('IEM stereo axis mismatch:', sandbox._iemStereo.length, sandbox._iemStereo[0], sandbox._iemStereo[15]);
+  process.exit(3);
+}
+"""
+        r2 = subprocess.run(["node", "-e", probe_code, js_path], capture_output=True, text=True)
+        if r2.returncode != 0:
+            print(f"ASSERT 3 FAILED ChronoIEM Phone 1..16 axis probe:\n{r2.stderr}")
+            return 1
     finally:
         Path(js_path).unlink(missing_ok=True)
 
@@ -107,7 +167,11 @@ def main() -> int:
         return 1
 
     src_label = args.url if args.url else "local webui_assets.hpp"
-    print(f"WEBUI_DOM_RBAC_AUDIT PASS ({src_label}): ASSERT 1-3 OK | node --check OK | defined_fns={len(defined_fns)} | onclick={len(onclick_fns)} | missing=0")
+    print(
+        f"WEBUI_DOM_RBAC_AUDIT PASS ({src_label}): ASSERT 1-3 OK | node --check OK | "
+        f"i18n_pairs={len(ua_tags)} (missing_i18n=0) | iem_phones=16 (32 L/R) | "
+        f"defined_fns={len(defined_fns)} | onclick={len(onclick_fns)} | missing=0"
+    )
     return 0
 
 

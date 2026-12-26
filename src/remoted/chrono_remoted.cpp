@@ -2628,12 +2628,12 @@ bool ChronoRemoted::init_listeners() {
         faddr.sin_port = htons(CHRONO_PORT_FABRIC);
         if (::bind(fabric_fd_, reinterpret_cast<struct sockaddr *>(&faddr), sizeof(faddr)) == 0) {
             struct ip_mreq mreq{};
-            ::inet_pton(AF_INET, CHRONO_FABRIC_MCAST_ADDR, &mreq.imr_multiaddr);
+            (void)::inet_pton(AF_INET, CHRONO_FABRIC_MCAST_ADDR, &mreq.imr_multiaddr);
             mreq.imr_interface.s_addr = htonl(INADDR_ANY);
             (void)::setsockopt(fabric_fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
             ev.events  = EPOLLIN;
             ev.data.fd = fabric_fd_;
-            ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric_fd_, &ev);
+            (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric_fd_, &ev);
         } else {
             ::close(fabric_fd_);
             fabric_fd_ = -1;
@@ -2652,12 +2652,12 @@ bool ChronoRemoted::init_listeners() {
         a2.sin_port = htons(CHRONO_PORT_FABRIC_V2_CTRL);
         if (::bind(fabric2_ctrl_fd_, reinterpret_cast<struct sockaddr *>(&a2), sizeof(a2)) == 0) {
             struct ip_mreq mreq{};
-            ::inet_pton(AF_INET, CHRONO_FABRIC_MCAST_ADDR, &mreq.imr_multiaddr);
+            (void)::inet_pton(AF_INET, CHRONO_FABRIC_MCAST_ADDR, &mreq.imr_multiaddr);
             mreq.imr_interface.s_addr = htonl(INADDR_ANY);
             (void)::setsockopt(fabric2_ctrl_fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
             ev.events = EPOLLIN;
             ev.data.fd = fabric2_ctrl_fd_;
-            ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric2_ctrl_fd_, &ev);
+            (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric2_ctrl_fd_, &ev);
         } else {
             ::close(fabric2_ctrl_fd_);
             fabric2_ctrl_fd_ = -1;
@@ -2674,7 +2674,7 @@ bool ChronoRemoted::init_listeners() {
         if (::bind(fabric2_trunk_fd_, reinterpret_cast<struct sockaddr *>(&t2), sizeof(t2)) == 0) {
             ev.events = EPOLLIN;
             ev.data.fd = fabric2_trunk_fd_;
-            ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric2_trunk_fd_, &ev);
+            (void)::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric2_trunk_fd_, &ev);
         } else {
             ::close(fabric2_trunk_fd_);
             fabric2_trunk_fd_ = -1;
@@ -3305,14 +3305,18 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
     if (c.method == "GET" && c.path == "/api/v1/fabric/topology") {
-        queue_http_response(c, 200, "OK", "application/json", fabric_.to_json(), keep_alive);
+        queue_http_response(c, 200, "OK", "application/json",
+                            fabric_.to_json(fabric2_trunk_rx_pkts_, fabric2_trunk_tx_pkts_, frame_.audio.iem_active_mask),
+                            keep_alive);
         return;
     }
     if (c.method == "POST" && c.path == "/api/v1/fabric/discover") {
         send_fabric_beacon(true);
         std::ostringstream js;
         js << "{\"ok\":true,\"lan_ip\":\"" << json_escape(lan_ipv4_.empty() ? "127.0.0.1" : lan_ipv4_)
-           << "\",\"cpu_mask\":\"0-1\",\"port\":" << CHRONO_PORT_FABRIC << "}";
+           << "\",\"cpu_mask\":\"0-1\",\"port\":" << CHRONO_PORT_FABRIC
+           << ",\"cfab2_ctrl_port\":" << CHRONO_PORT_FABRIC_V2_CTRL
+           << ",\"cfab2_trunk_port\":" << CHRONO_PORT_FABRIC_V2_TRUNK << "}";
         queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
@@ -4687,9 +4691,11 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    /* ===================== Phase v1.6.0 Centralized LAN Audio Fabric (CFAB1) ===================== */
+    /* ===================== Phase v1.6.0 Centralized LAN Audio Fabric (CFAB1 / CFAB2) ===================== */
     if (c.method == "GET" && c.path == "/api/v1/fabric/topology") {
-        queue_http_response(c, 200, "OK", "application/json", fabric_.to_json(), keep_alive);
+        queue_http_response(c, 200, "OK", "application/json",
+                            fabric_.to_json(fabric2_trunk_rx_pkts_, fabric2_trunk_tx_pkts_, frame_.audio.iem_active_mask),
+                            keep_alive);
         return;
     }
 
@@ -4729,7 +4735,19 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             if (act == "remove") {
                 int64_t rid = 0;
                 json_get_int(body, "route_id", rid);
+                chrono::fabric::CompiledRoute ex_rt{};
+                const bool had = fabric_.get_route(static_cast<uint32_t>(rid), ex_rt);
                 bool ok = fabric_.remove_route(static_cast<uint32_t>(rid));
+                if (ok && had && bus_ && ex_rt.dst_node == fabric_.stagebox_id() && ex_rt.dst_dev_id == 2u && ex_rt.dst_ch < 32u) {
+                    ChronoCommandSlot cmd{};
+                    cmd.opcode = CHRONO_CMD_SET_AUX_SEND;
+                    cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                    cmd.issued_mono_ns = mono_ns();
+                    cmd.param_u32[0] = static_cast<uint32_t>(ex_rt.dst_ch / 2u) + 1u;
+                    cmd.param_u32[1] = static_cast<uint32_t>(ex_rt.src_ch % 32u);
+                    cmd.param_i32[0] = -900;
+                    chrono_cmd_enqueue(bus_, cmd);
+                }
                 queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                                     ok ? "{\"ok\":true}" : "{\"error\":\"ROUTE_NOT_FOUND\"}", keep_alive);
                 return;
@@ -4740,6 +4758,18 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                 json_get_int(body, "gain_db_x10", g);
                 json_get_int(body, "flags", fl);
                 bool ok = fabric_.update_route(static_cast<uint32_t>(rid), static_cast<int16_t>(g), static_cast<uint8_t>(fl));
+                chrono::fabric::CompiledRoute ex_rt{};
+                if (ok && bus_ && fabric_.get_route(static_cast<uint32_t>(rid), ex_rt) &&
+                    ex_rt.dst_node == fabric_.stagebox_id() && ex_rt.dst_dev_id == 2u && ex_rt.dst_ch < 32u) {
+                    ChronoCommandSlot cmd{};
+                    cmd.opcode = CHRONO_CMD_SET_AUX_SEND;
+                    cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                    cmd.issued_mono_ns = mono_ns();
+                    cmd.param_u32[0] = static_cast<uint32_t>(ex_rt.dst_ch / 2u) + 1u;
+                    cmd.param_u32[1] = static_cast<uint32_t>(ex_rt.src_ch % 32u);
+                    cmd.param_i32[0] = ((ex_rt.flags & CHRONO_ROUTE_FLAG_MUTE) != 0u) ? -900 : static_cast<int32_t>(ex_rt.gain_db_x10);
+                    chrono_cmd_enqueue(bus_, cmd);
+                }
                 queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                                     ok ? "{\"ok\":true}" : "{\"error\":\"ROUTE_NOT_FOUND\"}", keep_alive);
                 return;
@@ -4773,6 +4803,17 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                 cmd.param_u32[1] = static_cast<uint32_t>(out.trunk_rx_ch);
                 cmd.param_u32[2] = 1U;
                 cmd.param_i32[0] = static_cast<int32_t>(out.gain_db_x10);
+                chrono_cmd_enqueue(bus_, cmd);
+            }
+            /* Propagate ChronoIEM CMON2 Phone 1..16 (L/R) matrix crosspoint into Hard-RT Aux Bus 1..16 */
+            if (bus_ && out.dst_node == fabric_.stagebox_id() && out.dst_dev_id == 2u && out.dst_ch < 32u) {
+                ChronoCommandSlot cmd{};
+                cmd.opcode = CHRONO_CMD_SET_AUX_SEND;
+                cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                cmd.issued_mono_ns = mono_ns();
+                cmd.param_u32[0] = static_cast<uint32_t>(out.dst_ch / 2u) + 1u;
+                cmd.param_u32[1] = static_cast<uint32_t>(out.src_ch % 32u);
+                cmd.param_i32[0] = ((out.flags & CHRONO_ROUTE_FLAG_MUTE) != 0u) ? -900 : static_cast<int32_t>(out.gain_db_x10);
                 chrono_cmd_enqueue(bus_, cmd);
             }
             std::ostringstream js;

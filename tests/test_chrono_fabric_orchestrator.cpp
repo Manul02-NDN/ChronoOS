@@ -5,7 +5,9 @@
  *   - Verifies CFAB1 HMAC-SHA256-64 signing, tamper rejection, and monotonic seq_nonce anti-replay
  */
 #include "chrono/fabric_orchestrator.hpp"
+#include "chrono/chrono_fabric_node.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -88,6 +90,46 @@ int main() {
     pkt[n2 - 1u] ^= 0x01u;
     if (orch.verify_cfab_nonce(pkt, n2, key, true, "studio-pc", hdr)) {
         std::printf("FAIL tampered CFAB1 HMAC accepted\n"); ++fails;
+    }
+
+    /* 6. Verify CFAB2 (:50218/:50219) + ChronoIEM CMON2 (:50220/:50221) Phone 1..16 (32 L/R ch) in topology JSON */
+    const std::string topo_js = orch.to_json(12u, 12u, 0x0005u);
+    if (topo_js.find("\"protocol\":\"CFAB2\"") == std::string::npos ||
+        topo_js.find("\"cfab2_ctrl_port\":50218") == std::string::npos ||
+        topo_js.find("\"cfab2_trunk_port\":50219") == std::string::npos ||
+        topo_js.find("\"cmon2_audio_port\":50220") == std::string::npos ||
+        topo_js.find("\"cmon2_ctrl_port\":50221") == std::string::npos ||
+        topo_js.find("\"ChronoIEM Phone 1..16 (L/R)\"") == std::string::npos ||
+        topo_js.find("\"out_ch\":32") == std::string::npos) {
+        std::printf("FAIL CFAB2/CMON2 Phone 1..16 topology metadata missing\n"); ++fails;
+    }
+
+    /* 7. CFAB2 ChronoFabricNode On-Demand Trunk Silent-Skip + HMAC-SHA256-64 + PolyphaseAsrcRt (0 sockets bound) */
+    chrono::fabric2::ChronoFabricNode fnode;
+    fnode.set_key32(key);
+    float in48[48]{}, out64[64]{};
+    for (int i = 0; i < 48; ++i) in48[i] = 0.25f * std::sin(2.0f * 3.14159265f * 1000.0f * float(i) / 48000.0f);
+    uint8_t cfb2_pkt[512]{};
+    /* 0 active crosspoints -> Silent-Skip must emit 0 bytes */
+    if (fnode.tx_audio_block_rt(0u, in48, 48u, cfb2_pkt, sizeof(cfb2_pkt)) != 0u) {
+        std::printf("FAIL CFAB2 Silent-Skip emitted packet with 0 active routes\n"); ++fails;
+    }
+    fnode.set_crosspoint(0u, true, 3u, 14u, "192.0.2.10");
+    const size_t cfb2_len = fnode.tx_audio_block_rt(3u, in48, 48u, cfb2_pkt, sizeof(cfb2_pkt));
+    uint16_t rx_dst_ch = 0u;
+    /* Feed 2 blocks so 32-tap polyphase ASRC reaches steady output */
+    (void)fnode.rx_audio_block_rt(cfb2_pkt, cfb2_len, out64, 64u, &rx_dst_ch);
+    const size_t cfb2_len2 = fnode.tx_audio_block_rt(3u, in48, 48u, cfb2_pkt, sizeof(cfb2_pkt));
+    const uint32_t rx_n = fnode.rx_audio_block_rt(cfb2_pkt, cfb2_len2, out64, 64u, &rx_dst_ch);
+    if (cfb2_len == 0u || rx_n == 0u || rx_dst_ch != 14u || fnode.auth_rejected() != 0u) {
+        std::printf("FAIL CFAB2 valid HMAC-64 audio trunk roundtrip (len=%zu rx_n=%u dst=%u)\n",
+                    cfb2_len, rx_n, unsigned(rx_dst_ch));
+        ++fails;
+    }
+    /* Tamper CFAB2 HMAC -> must be rejected and increment auth_rejected() */
+    cfb2_pkt[cfb2_len2 - 1u] ^= 0x80u;
+    if (fnode.rx_audio_block_rt(cfb2_pkt, cfb2_len2, out64, 64u, &rx_dst_ch) != 0u || fnode.auth_rejected() != 1u) {
+        std::printf("FAIL CFAB2 tampered HMAC-64 frame accepted\n"); ++fails;
     }
 
     std::printf("CHRONO_FABRIC_ORCHESTRATOR_TEST failures=%d\n", fails);
