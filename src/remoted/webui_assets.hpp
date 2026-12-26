@@ -157,7 +157,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <div class="brand">
     <div class="logo">~</div>
     <div>
-      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.2.0</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
+      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.2.2</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
       <div class="brand-sub"><span class="ws-led" id="wsPulseDot"></span><span id="liveSummary">Онлайн • 48 кГц • RT &lt; 10 мкс • Очікування підключення</span></div>
     </div>
   </div>
@@ -387,7 +387,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
           <button class="btn sm" onclick="vbSceneAction('D',event)" data-write="1">D</button>
           <button class="btn sm" id="vbSaveArmBtn" onclick="vbToggleSaveArm()" data-write="1">Зберегти</button>
           <button class="btn sm blue" id="vbLoopGuardBtn" onclick="vbToggleLoopGuard()" data-write="1">Loop Guard: УВІМК</button>
-          <button class="btn sm" onclick="refreshFabric()">Оновити LAN</button>
+          <button class="btn sm" onclick="refreshFabric(true)">Оновити LAN</button>
         </div>
       </div>
       <div class="row" style="margin-bottom:8px">
@@ -401,8 +401,9 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
         <button class="btn sm ok" onclick="mxPaintDiagPreset()" data-write="1">Діагональ 1:1</button>
         <button class="btn sm warn" onclick="mxClearPfl()">Скинути PFL</button>
       </div>
-      <div id="fabricTopo" class="muted" style="margin-bottom:8px">Натисніть «Оновити LAN», щоб побачити всі комп'ютери та звукові карти мережі.</div>
-      <div id="vbGridWrap" style="position:relative;width:100%;height:540px;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--bg-inset)">
+      <div id="fabricTopo" class="row" style="margin-bottom:6px;gap:6px">Автопошук пристроїв у локальній мережі (CPU 0–1)...</div>
+      <div id="fabricDevDrawer" style="display:none;margin-bottom:8px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)"></div>
+      <div id="vbGridWrap" style="position:relative;width:100%;height:560px;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--bg-inset)">
         <canvas id="mxCanvas" style="width:100%;height:100%;display:block;cursor:crosshair"></canvas>
       </div>
       <div id="vbGridMsg" class="mono muted" style="margin-top:8px">Наведіть курсор на клітинку: ЛКМ — маршрут 0.0 dB · Тягнути ЛКМ — діагональ 1:1 · Alt+Колесо — Trim dB · ПКМ — меню</div>
@@ -1099,59 +1100,101 @@ async function vbCtxAction(act){
   refreshFabric();
 }
 document.addEventListener('click', () => { const m = document.getElementById('vbCtxMenu'); if (m) m.style.display = 'none'; });
-/* HiDPI HTML5 Canvas 2D Channel Matrix Pro (60 FPS, 45-deg headers, Mini-Map, Paint Diagonal, Alt+Wheel) */
+/* HiDPI HTML5 Canvas 2D Channel Matrix Pro (60 FPS, 3-Level PC -> Device -> Channel, 45-deg headers, Mini-Map) */
 const mxState = {
   rows: [], cols: [], activeOnly: false, stereo: false, cellPx: 26,
   scrollX: 0, scrollY: 0, hoverR: -1, hoverC: -1,
   dragDiag: false, dragMinimap: false, dragEnable: true, dragR0: -1, dragC0: -1,
-  pflSrc: {}, bound: false, leftW: 204, topH: 112
+  pflSrc: {}, bound: false, leftW: 244, topH: 138,
+  collapsedDev: {}, filterNode: '', selectedNode: '', knownDevKeys: null, stageboxId: 'chrono-xeon'
 };
 function mxToggleActiveOnly(){ mxState.activeOnly = !mxState.activeOnly; const b=document.getElementById('mxActiveBtn'); if(b) b.className = mxState.activeOnly?'btn sm blue':'btn sm'; mxRebuildAxes(); mxDraw(); }
 function mxToggleStereo(){ mxState.stereo = !mxState.stereo; const b=document.getElementById('mxStereoBtn'); if(b){ b.textContent = mxState.stereo?'Стерео 1-2':'Поканально'; b.className = mxState.stereo?'btn sm blue':'btn sm'; } mxRebuildAxes(); mxDraw(); }
 function mxCycleDensity(){ mxState.cellPx = mxState.cellPx===18?26:(mxState.cellPx===26?34:18); const b=document.getElementById('mxDensBtn'); if(b) b.textContent = mxState.cellPx+'px'; mxDraw(); }
 function mxClearPfl(){ mxState.pflSrc = {}; mxDraw(); }
+function mxSelectNodeChip(nid){
+  mxState.selectedNode = (mxState.selectedNode === nid) ? '' : nid;
+  mxState.filterNode = mxState.selectedNode;
+  renderFabricNodesStrip();
+  mxRebuildAxes(); mxDraw();
+}
+async function mxToggleDeviceAttach(nid, devId, curAttached){
+  const r = await apiPost('/api/v1/fabric/device/config', { node_id: nid, dev_id: devId, is_attached: !curAttached, is_primary_out: false });
+  if (r.ok) refreshFabric(false);
+}
 async function mxPaintDiagPreset(){
-  const n = Math.min(8, mxState.rows.length, mxState.cols.length);
+  const srcs = mxState.rows.filter(x => !x.summary && !x.isGroup);
+  const dsts = mxState.cols.filter(x => !x.summary && !x.isGroup);
+  const n = Math.min(8, srcs.length, dsts.length);
   for(let i=0;i<n;i++){
-    const r = mxState.rows[i], c = mxState.cols[i];
-    if(!r.summary && !c.summary) await apiPost('/api/v1/fabric/route', { src_node:r.node, src_dev_id:r.dev, src_ch:r.ch, dst_node:c.node, dst_dev_id:c.dev, dst_ch:c.ch, gain_db_x10:0, force:false });
+    const r = srcs[i], c = dsts[i];
+    await apiPost('/api/v1/fabric/route', { src_node:r.node, src_dev_id:r.dev, src_ch:r.ch, dst_node:c.node, dst_dev_id:c.dev, dst_ch:c.ch, gain_db_x10:0, force:false });
   }
-  refreshFabric();
+  refreshFabric(false);
 }
 function mxFindRoute(r, c){
+  if (!r || !c || r.isGroup || c.isGroup) return null;
   return (vbState.routes||[]).find(x => x.src_node===r.node && x.src_dev_id===r.dev && (x.src_ch||0)===r.ch && x.dst_node===c.node && x.dst_dev_id===c.dev && (x.dst_ch||0)===c.ch);
+}
+function mxShortDev(name, maxLen){
+  if (!name) return 'Audio';
+  const s = name.replace(/CrossLink_Virtual_System\s*\(ASIO\/HAL\)/i,'CrossLink ASIO')
+                .replace(/CrossLink_DAW_Direct\s*\(BroadcastDAW\)/i,'BroadcastDAW')
+                .replace(/CrossLink_Broadcast_Tap\s*\(OBS Studio\)/i,'OBS Tap')
+                .replace(/Virtual Soundcheck & 512x512 Matrix/i,'Virtual Soundcheck')
+                .replace(/Stagebox ALSA Direct MMAP/i,'Stagebox ALSA');
+  return s.length > maxLen ? (s.slice(0, maxLen - 1) + '…') : s;
 }
 function mxRebuildAxes(){
   const sf = ((document.getElementById('mxSrcFilter')||{}).value||'').toLowerCase();
   const df = ((document.getElementById('mxDstFilter')||{}).value||'').toLowerCase();
   const step = mxState.stereo ? 2 : 1;
   mxState.rows = []; mxState.cols = [];
-  const nodes = (vbState.nodes && vbState.nodes.length) ? vbState.nodes : [{
-    node_id:'ChronoOS-Xeon', ip:'127.0.0.1',
-    devices:[{dev_id:0,name:'Stagebox ULAC-256',ch_in:16,ch_out:16},{dev_id:1,name:'Stage PA / IEM',ch_in:8,ch_out:8}]
-  }];
-  nodes.forEach((n, ni) => {
-    const col = !!vbState.collapsed[n.node_id];
-    const accent = ni===0 ? '#38C172' : (ni===1 ? '#4B8DF8' : '#E5A043');
-    (n.devices||[]).forEach(d => {
-      const nIn = Math.min(32, Math.max(2, d.ch_in || 8));
-      const nOut = Math.min(32, Math.max(2, d.ch_out || 8));
-      if (col) {
-        const lbl = n.node_id + ' · ' + d.name;
-        if (!sf || lbl.toLowerCase().includes(sf)) mxState.rows.push({summary:true,node:n.node_id,dev:d.dev_id,ch:0,span:nIn,label:lbl+' ('+nIn+')',accent});
-        if (!df || lbl.toLowerCase().includes(df)) mxState.cols.push({summary:true,node:n.node_id,dev:d.dev_id,ch:0,span:nOut,label:lbl+' ('+nOut+')',accent});
-      } else {
-        for(let c=0;c<nIn;c+=step){
-          const lbl = (c+1)+' · '+n.node_id+':'+d.name.slice(0,10);
-          if (sf && !lbl.toLowerCase().includes(sf)) continue;
-          if (mxState.activeOnly && !(vbState.routes||[]).some(x=>x.src_node===n.node_id && x.src_dev_id===d.dev_id && (x.src_ch||0)===c)) continue;
-          mxState.rows.push({summary:false,node:n.node_id,dev:d.dev_id,ch:c,span:step,label:lbl,accent});
+  const allNodes = (vbState.nodes && vbState.nodes.length) ? vbState.nodes : [];
+  const palette = ['#38C172', '#38BDF8', '#F5B041', '#C084FC', '#F472B6', '#2DD4BF'];
+  allNodes.forEach((n, ni) => {
+    if (mxState.filterNode && n.node_id !== mxState.filterNode && !n.is_stagebox) return;
+    const nodeCol = !!vbState.collapsed[n.node_id];
+    const accent = n.is_stagebox ? '#38C172' : palette[(ni % (palette.length - 1)) + 1];
+    const ico = n.is_stagebox ? '🎛' : '🖥';
+    const devs = (n.devices||[]).filter(d => d.is_attached !== false);
+    devs.forEach(d => {
+      const rawIn  = (typeof d.in_ch === 'number') ? d.in_ch : (d.ch_in || 0);
+      const rawOut = (typeof d.out_ch === 'number') ? d.out_ch : (d.ch_out || 0);
+      const nIn  = Math.min(24, Math.max(0, rawIn));
+      const nOut = Math.min(24, Math.max(0, rawOut));
+      const dk = n.node_id + ':' + d.dev_id;
+      const devCol = nodeCol || !!mxState.collapsedDev[dk];
+      const shortD = mxShortDev(d.name, 22);
+      const hdrLbl = (devCol ? '▶ ' : '▼ ') + ico + ' ' + n.node_id + ' · ' + shortD;
+      if (nIn > 0) {
+        const groupMatch = !sf || (n.node_id + ' ' + d.name).toLowerCase().includes(sf);
+        if (groupMatch) {
+          mxState.rows.push({ isGroup:true, summary:devCol, node:n.node_id, dev:d.dev_id, devKey:dk, ch:0, span:nIn, label:hdrLbl + ' (' + rawIn + ')', fullName:n.node_id + ' → ' + d.name, accent });
         }
-        for(let c=0;c<nOut;c+=step){
-          const lbl = (c+1)+' · '+n.node_id+':'+d.name.slice(0,10);
-          if (df && !lbl.toLowerCase().includes(df)) continue;
-          if (mxState.activeOnly && !(vbState.routes||[]).some(x=>x.dst_node===n.node_id && x.dst_dev_id===d.dev_id && (x.dst_ch||0)===c)) continue;
-          mxState.cols.push({summary:false,node:n.node_id,dev:d.dev_id,ch:c,span:step,label:lbl,accent});
+        if (!devCol) {
+          for (let c = 0; c < nIn; c += step) {
+            const chNum = (c + 1 < 10 ? '0' : '') + (c + 1);
+            const chLbl = '   ' + chNum + ' · ' + (mxState.stereo ? ('Ch ' + (c+1) + '-' + (c+2)) : ('In ' + (c+1)));
+            if (sf && !(n.node_id + ' ' + d.name + ' ' + chLbl).toLowerCase().includes(sf)) continue;
+            if (mxState.activeOnly && !(vbState.routes||[]).some(x => x.src_node===n.node_id && x.src_dev_id===d.dev_id && (x.src_ch||0)===c)) continue;
+            mxState.rows.push({ isGroup:false, summary:false, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:n.node_id + ' → ' + shortD + ' #' + (c+1), accent });
+          }
+        }
+      }
+      if (nOut > 0) {
+        const groupMatch = !df || (n.node_id + ' ' + d.name).toLowerCase().includes(df);
+        if (groupMatch) {
+          mxState.cols.push({ isGroup:true, summary:devCol, node:n.node_id, dev:d.dev_id, devKey:dk, ch:0, span:nOut, label:(devCol?'▶ ':'▼ ') + n.node_id + ' · ' + mxShortDev(d.name, 16), fullName:n.node_id + ' → ' + d.name, accent });
+        }
+        if (!devCol) {
+          for (let c = 0; c < nOut; c += step) {
+            const chNum = (c + 1 < 10 ? '0' : '') + (c + 1);
+            const chLbl = chNum + ' · ' + mxShortDev(d.name, 14);
+            if (df && !(n.node_id + ' ' + d.name + ' ' + chLbl).toLowerCase().includes(df)) continue;
+            if (mxState.activeOnly && !(vbState.routes||[]).some(x => x.dst_node===n.node_id && x.dst_dev_id===d.dev_id && (x.dst_ch||0)===c)) continue;
+            mxState.cols.push({ isGroup:false, summary:false, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:n.node_id + ' → ' + shortD + ' #' + (c+1), accent });
+          }
         }
       }
     });
@@ -1164,6 +1207,14 @@ function mxBindEvents(cv){
     const x = e.clientX - rc.left, y = e.clientY - rc.top;
     const cp = mxState.cellPx;
     if (x < mxState.leftW && y < mxState.topH) return { zone:'minimap', x, y };
+    if (x < mxState.leftW && y >= mxState.topH) {
+      const r = Math.floor((y - mxState.topH + mxState.scrollY) / cp);
+      if (r >= 0 && r < mxState.rows.length) return { zone:'left', r };
+    }
+    if (x >= mxState.leftW && y < mxState.topH) {
+      const c = Math.floor((x - mxState.leftW + mxState.scrollX) / cp);
+      if (c >= 0 && c < mxState.cols.length) return { zone:'top', c };
+    }
     if (x >= mxState.leftW && y >= mxState.topH) {
       const c = Math.floor((x - mxState.leftW + mxState.scrollX) / cp);
       const r = Math.floor((y - mxState.topH + mxState.scrollY) / cp);
@@ -1173,6 +1224,16 @@ function mxBindEvents(cv){
   };
   cv.addEventListener('mousedown', (e) => {
     const h = hit(e);
+    if (h.zone === 'left') {
+      const row = mxState.rows[h.r];
+      if (row && row.isGroup) { mxState.collapsedDev[row.devKey] = !mxState.collapsedDev[row.devKey]; mxRebuildAxes(); mxDraw(); }
+      return;
+    }
+    if (h.zone === 'top') {
+      const col = mxState.cols[h.c];
+      if (col && col.isGroup) { mxState.collapsedDev[col.devKey] = !mxState.collapsedDev[col.devKey]; mxRebuildAxes(); mxDraw(); }
+      return;
+    }
     if (h.zone === 'minimap') {
       mxState.dragMinimap = true;
       const totW = Math.max(1, mxState.cols.length * mxState.cellPx - (cv.clientWidth - mxState.leftW));
@@ -1183,7 +1244,8 @@ function mxBindEvents(cv){
     }
     if (h.zone === 'grid' && e.button === 0) {
       const row = mxState.rows[h.r], col = mxState.cols[h.c];
-      if (row.summary || col.summary) { vbState.collapsed[row.node]=false; vbState.collapsed[col.node]=false; mxRebuildAxes(); mxDraw(); return; }
+      if (row.isGroup) { mxState.collapsedDev[row.devKey] = !mxState.collapsedDev[row.devKey]; mxRebuildAxes(); mxDraw(); return; }
+      if (col.isGroup) { mxState.collapsedDev[col.devKey] = !mxState.collapsedDev[col.devKey]; mxRebuildAxes(); mxDraw(); return; }
       mxState.dragDiag = true; mxState.dragR0 = h.r; mxState.dragC0 = h.c;
       mxPulses.push({ r: h.r, c: h.c, t0: performance.now() });
       vbPatchCell(row.node, row.dev, row.ch, col.node, col.dev, col.ch, e);
@@ -1206,7 +1268,7 @@ function mxBindEvents(cv){
     if (h.zone === 'grid') {
       mxState.hoverR = h.r; mxState.hoverC = h.c;
       const row = mxState.rows[h.r], col = mxState.cols[h.c], rt = mxFindRoute(row, col);
-      const info = '['+row.label+'] → ['+col.label+'] • ' + (rt ? (((rt.gain_db_x10||0)/10).toFixed(1)+' дБ') : 'Вимкн.');
+      const info = '['+(row.fullName||row.label)+'] → ['+(col.fullName||col.label)+'] • ' + (rt ? (((rt.gain_db_x10||0)/10).toFixed(1)+' дБ') : ((row.isGroup||col.isGroup)?'Клік: згорнути/розгорнути':'Вимкн.'));
       const msg = document.getElementById('vbGridMsg');
       if (msg) msg.textContent = info + ' · Клік: перемкнути | Alt+Колесо: рівень | ПКМ: меню';
       if (tip) {
@@ -1267,10 +1329,19 @@ function mxDraw(){
       const cx = lw + c*cp - mxState.scrollX;
       if (cx+cp < lw || cx > W) continue;
       if (r===0) { ctx.strokeStyle = (c%8===0)?brd8:brd; ctx.beginPath(); ctx.moveTo(cx, th); ctx.lineTo(cx, H); ctx.stroke(); }
-      const rt = mxFindRoute(mxState.rows[r], mxState.cols[c]);
+      const rowObj = mxState.rows[r], colObj = mxState.cols[c];
+      if (rowObj.isGroup || colObj.isGroup) {
+        ctx.fillStyle = isLight ? 'rgba(0,0,0,0.035)' : 'rgba(255,255,255,0.03)';
+        ctx.fillRect(cx, ry, cp, cp);
+        continue;
+      }
+      const rt = mxFindRoute(rowObj, colObj);
       if (!rt) continue;
       const muted = (rt.flags & 2) !== 0, ph = (rt.flags & 4) !== 0;
-      ctx.fillStyle = muted ? '#E5A043' : (rt.gain_db_x10 === 0 && !ph ? '#38C172' : '#4B8DF8');
+      const isSamePc = (rowObj.node === colObj.node);
+      const isStageboxLink = (!isSamePc && (rowObj.node === mxState.stageboxId || colObj.node === mxState.stageboxId));
+      /* Color coding: Green = Same-PC (0 LAN), Cyan = PC <-> Xeon, Gold = PC A -> PC B */
+      ctx.fillStyle = muted ? '#E5A043' : (isSamePc ? '#38C172' : (isStageboxLink ? '#38BDF8' : '#F5B041'));
       ctx.fillRect(cx+2, ry+2, cp-4, cp-4);
       const sigDb = meterCur[r % 64] || -60;
       if (!muted && sigDb > -55) {
@@ -1350,21 +1421,68 @@ function mxDraw(){
   ctx.strokeStyle = '#4B8DF8'; ctx.lineWidth = 1.5; ctx.strokeRect(vx, vy, Math.max(10, vw), Math.max(10, vh));
 }
 function renderVbGrid(){ mxRebuildAxes(); mxDraw(); }
-async function refreshFabric(){
+function renderFabricNodesStrip(){
+  const topo = document.getElementById('fabricTopo');
+  const drawer = document.getElementById('fabricDevDrawer');
+  if (!topo) return;
+  const nodes = vbState.nodes || [];
+  topo.innerHTML = nodes.map(n => {
+    const on = (n.online !== false);
+    const sel = (mxState.selectedNode === n.node_id);
+    const ico = n.is_stagebox ? '🎛' : '🖥';
+    const dot = on ? '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:5px"></span>'
+                   : '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-right:5px"></span>';
+    const stLbl = on ? ((n.devices||[]).length + ' пристр.') : 'Офлайн (маршрути збережено)';
+    return `<button class="btn sm ${sel?'blue':''}" onclick="mxSelectNodeChip('${n.node_id.replace(/'/g,"\\'")}')">${dot}${ico} <b>${n.node_id}</b> <span class="mono" style="opacity:.8">(${n.ip})</span> · ${stLbl}</button>`;
+  }).join('') + `<span class="badge ok">Маршрутів: ${(vbState.routes||[]).length}</span>`
+    + `<span class="badge mono" title="Ізольований потік автовиявлення">LAN Discovery: CPU 0–1</span>`;
+  if (drawer) {
+    const activeNode = nodes.find(x => x.node_id === mxState.selectedNode);
+    if (!activeNode) { drawer.style.display = 'none'; }
+    else {
+      drawer.style.display = 'block';
+      drawer.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><b>${activeNode.is_stagebox?'🎛':'🖥'} ${activeNode.node_id} (${activeNode.ip}) — Аудіопристрої</b><button class="btn sm" onclick="mxSelectNodeChip('${activeNode.node_id.replace(/'/g,"\\'")}')">Показати всі ПК</button></div>`
+        + (activeNode.devices||[]).map(d => {
+          const att = (d.is_attached !== false);
+          return `<div class="list-item"><span><b>🎧 ${d.name}</b> <span class="muted mono">(${d.in_ch||0} in × ${d.out_ch||0} out · ${d.backend||'audio'})</span></span>`
+            + `<button class="btn sm ${att?'ok':''}" data-write="1" onclick="mxToggleDeviceAttach('${activeNode.node_id.replace(/'/g,"\\'")}',${d.dev_id},${att?'true':'false'})">${att?'У матриці ✓':'Підключити'}</button></div>`;
+        }).join('');
+    }
+  }
+}
+async function refreshFabric(triggerDiscover){
   try {
+    if (triggerDiscover) {
+      await apiPost('/api/v1/fabric/discover', {});
+      await new Promise(res => setTimeout(res, 280));
+    }
     const r = await api('/api/v1/fabric/topology');
     if (r.status !== 200) return;
     const d = await r.json();
+    if (d.stagebox_id) mxState.stageboxId = d.stagebox_id;
+    const prevKeys = mxState.knownDevKeys;
+    const curKeys = new Set();
+    const newDevs = [];
+    (d.nodes || []).forEach(n => {
+      (n.devices || []).forEach(dev => {
+        const k = n.node_id + '|' + dev.dev_id + '|' + dev.name;
+        curKeys.add(k);
+        if (prevKeys && !prevKeys.has(k)) newDevs.push(n.node_id + ' → ' + dev.name);
+      });
+    });
+    mxState.knownDevKeys = curKeys;
+    if (newDevs.length > 0 && typeof showToast === 'function') {
+      showToast('ok', '🔌 Новий пристрій у LAN: ' + newDevs[0] + (newDevs.length > 1 ? (' (+' + (newDevs.length - 1) + ')') : ''));
+    }
     vbState.nodes = d.nodes || []; vbState.routes = d.routes || [];
     if (typeof d.loop_guard === 'boolean') vbState.loopGuard = d.loop_guard;
     const b = document.getElementById('vbLoopGuardBtn');
     if (b) { b.textContent = 'Захист петель: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК'); b.className = vbState.loopGuard ? 'btn sm blue' : 'btn sm warn'; }
-    document.getElementById('fabricTopo').innerHTML = vbState.nodes.map(n =>
-      `<span class="badge" style="margin-right:6px"><b>${n.node_id}</b> (${n.ip}) • ${n.devices.length} пристр.</span>`
-    ).join('') + `<span class="badge ok">Маршрутів: ${vbState.routes.length}</span>`;
+    renderFabricNodesStrip();
     renderVbGrid();
   } catch(_){}
 }
+setInterval(() => { refreshFabric(false); }, 2500);
 
 /* Stage & MIDI */
 async function onPreampSlide(){

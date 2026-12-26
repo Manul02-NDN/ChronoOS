@@ -102,15 +102,73 @@ public:
         nodes_[sb.node_id] = std::move(sb);
     }
 
-    void upsert_node(const FabricNode &n) {
+    void set_stagebox_ip(const std::string &ip) {
+        if (ip.empty() || ip == "0.0.0.0") return;
         std::lock_guard<std::mutex> lk(m_);
-        if (nodes_.size() >= CHRONO_FABRIC_MAX_NODES && nodes_.find(n.node_id) == nodes_.end()) return;
+        auto it = nodes_.find(stagebox_id_);
+        if (it != nodes_.end()) {
+            it->second.ip = ip;
+            it->second.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
+        }
+    }
+
+    void sync_stagebox_alsa_cards(const std::vector<NodeDevice> &extra_cards) {
+        std::lock_guard<std::mutex> lk(m_);
+        auto it = nodes_.find(stagebox_id_);
+        if (it == nodes_.end()) return;
+        it->second.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
+        /* Keep core devices 0 and 1, append live USB/PCIe ALSA cards as dev_id 2+ */
+        std::vector<NodeDevice> rebuilt;
+        for (const auto &d : it->second.devices) {
+            if (d.dev_id <= 1u) rebuilt.push_back(d);
+        }
+        uint8_t next_id = 2u;
+        for (const auto &c : extra_cards) {
+            if (next_id >= CHRONO_FABRIC_MAX_DEVS_PER_NODE) break;
+            NodeDevice nd = c;
+            nd.dev_id = next_id++;
+            /* Preserve previous attach/primary state if same card name already existed */
+            for (const auto &old : it->second.devices) {
+                if (old.dev_id >= 2u && old.name == nd.name) {
+                    nd.is_attached = old.is_attached;
+                    nd.is_primary_out = old.is_primary_out;
+                    break;
+                }
+            }
+            rebuilt.push_back(std::move(nd));
+        }
+        it->second.devices = std::move(rebuilt);
+    }
+
+    bool upsert_node(const FabricNode &n) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (nodes_.size() >= CHRONO_FABRIC_MAX_NODES && nodes_.find(n.node_id) == nodes_.end()) return false;
         FabricNode copy = n;
         if (copy.last_seen_unix == 0u) copy.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
         if (copy.node_id == stagebox_id_) copy.is_stagebox = true;
+        bool changed = false;
         auto it = nodes_.find(copy.node_id);
-        if (it != nodes_.end()) copy.last_seq_nonce = it->second.last_seq_nonce;
+        if (it != nodes_.end()) {
+            copy.last_seq_nonce = it->second.last_seq_nonce;
+            /* Preserve admin-toggled is_attached / is_primary_out per device when re-announcing */
+            if (it->second.devices.size() != copy.devices.size() || it->second.ip != copy.ip) changed = true;
+            for (auto &nd : copy.devices) {
+                bool found_old = false;
+                for (const auto &old : it->second.devices) {
+                    if (old.dev_id == nd.dev_id && old.name == nd.name) {
+                        nd.is_attached = old.is_attached;
+                        nd.is_primary_out = old.is_primary_out;
+                        found_old = true;
+                        break;
+                    }
+                }
+                if (!found_old) changed = true;
+            }
+        } else {
+            changed = true;
+        }
         nodes_[copy.node_id] = std::move(copy);
+        return changed;
     }
 
     bool verify_cfab_nonce(const uint8_t *pkt, size_t len, const uint8_t *key32, bool require_hmac,
@@ -287,9 +345,18 @@ public:
             }
             return o;
         };
+        const uint64_t now_u = static_cast<uint64_t>(std::time(nullptr));
+        uint32_t online_cnt = 0u;
+        for (const auto &kv : nodes_) {
+            const auto &n = kv.second;
+            const bool is_on = n.is_stagebox || (now_u <= n.last_seen_unix + CHRONO_FABRIC_TTL_SEC);
+            if (is_on) ++online_cnt;
+        }
         std::ostringstream ss;
         ss << "{\"ok\":true,\"stagebox_id\":\"" << esc(stagebox_id_)
-           << "\",\"loop_guard\":" << (loop_guard_ ? "true" : "false")
+           << "\",\"discovery_cpu_mask\":\"0-1\",\"ttl_sec\":" << CHRONO_FABRIC_TTL_SEC
+           << ",\"online_nodes\":" << online_cnt
+           << ",\"loop_guard\":" << (loop_guard_ ? "true" : "false")
            << ",\"active_tx_trunks\":" << count_used_locked(tx_trunk_used_)
            << ",\"active_rx_trunks\":" << count_used_locked(rx_trunk_used_)
            << ",\"nodes\":[";
@@ -298,9 +365,11 @@ public:
             if (!fn) ss << ",";
             fn = false;
             const auto &n = kv.second;
+            const bool is_on = n.is_stagebox || (now_u <= n.last_seen_unix + CHRONO_FABRIC_TTL_SEC);
             ss << "{\"node_id\":\"" << esc(n.node_id)
                << "\",\"ip\":\"" << esc(n.ip)
-               << "\",\"is_stagebox\":" << (n.is_stagebox ? "true" : "false")
+               << "\",\"online\":" << (is_on ? "true" : "false")
+               << ",\"is_stagebox\":" << (n.is_stagebox ? "true" : "false")
                << ",\"allow_central\":" << (n.allow_central ? "true" : "false")
                << ",\"last_seen_unix\":" << n.last_seen_unix
                << ",\"devices\":[";

@@ -445,6 +445,11 @@ private:
     bool init_wireguard_and_network();
     void send_stun_and_coord_pulse();
     void on_wan_udp_readable();
+    void on_fabric_udp_readable();
+    void send_fabric_beacon(bool discover_now);
+    void detect_lan_ipv4_and_sync();
+    void scan_stagebox_alsa_cards();
+    bool parse_and_upsert_fabric_node(std::string_view body, const std::string &fallback_ip);
     void check_multiwan_watchdog();
     void check_deadman_network_rollback();
     void apply_network_config(const NetworkSnapshot &cfg, const NetworkSnapshot *prev_to_clean);
@@ -487,6 +492,9 @@ private:
     int              listen_fd_ = -1;
     int              timer_fd_  = -1;
     int              wan_fd_    = -1;
+    int              fabric_fd_ = -1;
+    uint64_t         fabric_seq_ = 1ULL;
+    std::string      lan_ipv4_;
     int              shm_fd_    = -1;
     ChronoSharedBus *bus_       = nullptr;
 
@@ -1055,6 +1063,200 @@ void ChronoRemoted::on_wan_udp_readable() {
     }
 }
 
+void ChronoRemoted::detect_lan_ipv4_and_sync() {
+    if (!lan_ipv4_.empty()) {
+        if (frame_.eth0_ipv4[0] != '\0' && std::strcmp(frame_.eth0_ipv4, "127.0.0.1") != 0 &&
+            lan_ipv4_ != frame_.eth0_ipv4) {
+            lan_ipv4_ = frame_.eth0_ipv4;
+            fabric_.set_stagebox_ip(lan_ipv4_);
+        }
+        return;
+    }
+    std::string ip;
+    if (frame_.eth0_ipv4[0] != '\0' && std::strcmp(frame_.eth0_ipv4, "127.0.0.1") != 0) {
+        ip = frame_.eth0_ipv4;
+    } else {
+        struct ifaddrs *ifa_head = nullptr;
+        if (::getifaddrs(&ifa_head) == 0) {
+            for (auto *ifa = ifa_head; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+                if (std::strcmp(ifa->ifa_name, "lo") == 0) continue;
+                char ipbuf[INET_ADDRSTRLEN]{};
+                auto *sin = reinterpret_cast<struct sockaddr_in *>(ifa->ifa_addr);
+                ::inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
+                if (ipbuf[0] != '\0' && std::strcmp(ipbuf, "127.0.0.1") != 0) {
+                    ip = ipbuf;
+                    if (std::strcmp(ifa->ifa_name, "eth0") == 0) break;
+                }
+            }
+            ::freeifaddrs(ifa_head);
+        }
+    }
+    if (!ip.empty() && ip != lan_ipv4_) {
+        lan_ipv4_ = ip;
+        fabric_.set_stagebox_ip(lan_ipv4_);
+    } else if (!lan_ipv4_.empty()) {
+        fabric_.set_stagebox_ip(lan_ipv4_);
+    }
+}
+
+void ChronoRemoted::scan_stagebox_alsa_cards() {
+    std::string cards = read_text_file("/proc/asound/cards", 8192);
+    if (cards.empty()) return;
+    std::vector<chrono::fabric::NodeDevice> extra;
+    std::istringstream iss(cards);
+    std::string line;
+    while (std::getline(iss, line)) {
+        /* Format: " 0 [USB            ]: USB-Audio - Focusrite Scarlett 18i20" */
+        size_t lb = line.find('[');
+        size_t rb = line.find(']');
+        size_t dash = line.find(" - ");
+        if (lb == std::string::npos || rb == std::string::npos || rb <= lb) continue;
+        std::string name;
+        if (dash != std::string::npos && dash + 3 < line.size()) {
+            name = std::string(trim_sv(std::string_view(line).substr(dash + 3)));
+        } else {
+            name = std::string(trim_sv(std::string_view(line).substr(lb + 1, rb - lb - 1)));
+        }
+        if (name.empty() || name.find("Loopback") != std::string::npos) continue;
+        chrono::fabric::NodeDevice nd{};
+        nd.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
+        nd.in_ch = 2u;
+        nd.out_ch = 2u;
+        if (name.find("18i20") != std::string::npos || name.find("X32") != std::string::npos ||
+            name.find("XR18") != std::string::npos || name.find("Fireface") != std::string::npos ||
+            name.find("WING") != std::string::npos) {
+            nd.in_ch = 18u;
+            nd.out_ch = 18u;
+        }
+        nd.is_attached = true;
+        nd.is_primary_out = false;
+        nd.name = name;
+        nd.backend = "alsa-hw";
+        extra.push_back(std::move(nd));
+    }
+    fabric_.sync_stagebox_alsa_cards(extra);
+}
+
+bool ChronoRemoted::parse_and_upsert_fabric_node(std::string_view body, const std::string &fallback_ip) {
+    std::string nid, nip;
+    if (!json_get_string(body, "node_id", nid) || nid.empty()) return false;
+    json_get_string(body, "ip", nip);
+    if (nip.empty() || nip == "0.0.0.0" || nip == "127.0.0.1") nip = fallback_ip;
+    int64_t allow_c = 1;
+    bool allow_b = true;
+    if (body.find("\"allow_central\":false") != std::string::npos) allow_b = false;
+    else if (json_get_int(body, "allow_central", allow_c)) allow_b = (allow_c != 0);
+
+    chrono::fabric::FabricNode fn{};
+    fn.node_id = nid;
+    fn.ip = nip;
+    fn.allow_central = allow_b;
+    fn.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
+
+    size_t dp = 0;
+    while ((dp = body.find("\"dev_id\":", dp)) != std::string::npos) {
+        const size_t ds = body.rfind('{', dp);
+        const size_t de = body.find('}', dp);
+        if (ds != std::string::npos && de != std::string::npos && de > ds) {
+            std::string_view dsub = body.substr(ds, de - ds + 1);
+            chrono::fabric::NodeDevice nd{};
+            int64_t v = 0;
+            if (json_get_int(dsub, "dev_id", v)) nd.dev_id = static_cast<uint8_t>(v);
+            if (json_get_int(dsub, "kind", v))   nd.kind   = static_cast<uint8_t>(v);
+            if (json_get_int(dsub, "in_ch", v))  nd.in_ch  = static_cast<uint16_t>(v);
+            if (json_get_int(dsub, "out_ch", v)) nd.out_ch = static_cast<uint16_t>(v);
+            nd.is_attached    = (dsub.find("\"is_attached\":false") == std::string::npos);
+            nd.is_primary_out = (dsub.find("\"is_primary_out\":true") != std::string::npos);
+            json_get_string(dsub, "name", nd.name);
+            json_get_string(dsub, "backend", nd.backend);
+            fn.devices.push_back(std::move(nd));
+        }
+        dp += 9;
+    }
+    size_t mp = 0;
+    while ((mp = body.find("\"port_id\":", mp)) != std::string::npos) {
+        const size_t ms = body.rfind('{', mp);
+        const size_t me = body.find('}', mp);
+        if (ms != std::string::npos && me != std::string::npos && me > ms) {
+            std::string_view msub = body.substr(ms, me - ms + 1);
+            chrono::fabric::MidiPortDesc md{};
+            int64_t v = 0;
+            if (json_get_int(msub, "port_id", v)) md.port_id = static_cast<uint8_t>(v);
+            md.is_input  = (msub.find("\"in\":true") != std::string::npos);
+            md.is_output = (msub.find("\"out\":true") != std::string::npos);
+            md.is_synth  = (msub.find("\"synth\":true") != std::string::npos);
+            json_get_string(msub, "name", md.name);
+            fn.midi_ports.push_back(std::move(md));
+        }
+        mp += 10;
+    }
+    const bool changed = fabric_.upsert_node(fn);
+    if (changed) {
+        log_event(CHRONO_EVT_INFO, "FABRIC_NODE",
+                  "Auto-discovered LAN node: " + nid + " (" + nip + ", " + std::to_string(fn.devices.size()) + " devs)");
+    }
+    return true;
+}
+
+void ChronoRemoted::send_fabric_beacon(bool discover_now) {
+    if (fabric_fd_ < 0) return;
+    const std::string &ip = lan_ipv4_.empty() ? std::string("127.0.0.1") : lan_ipv4_;
+    std::ostringstream payload;
+    payload << "{\"srv\":\"chrono-xeon\",\"ip\":\"" << ip << "\",\"http\":8080,\"ver\":\""
+            << CHRONO_VERSION_SHORT << "\",\"now\":" << (discover_now ? 1 : 0) << "}";
+    const std::string ps = payload.str();
+    uint8_t pkt[256]{};
+    const uint8_t mtype = discover_now ? CHRONO_CFAB_TYPE_DISCOVER_NOW : CHRONO_CFAB_TYPE_SERVER_ANNOUNCE;
+    const size_t n = chrono::fabric::pack_cfab_packet(
+        pkt, sizeof(pkt), mtype, CHRONO_CFAB_FLAG_ALLOW_CENTRAL,
+        fabric_seq_++, "chrono-xeon", 0u,
+        reinterpret_cast<const uint8_t *>(ps.data()), static_cast<uint16_t>(ps.size()), nullptr);
+    if (n == 0u) return;
+
+    auto send_to = [&](const char *dst_ip) {
+        struct sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(CHRONO_PORT_FABRIC);
+        if (::inet_pton(AF_INET, dst_ip, &dst.sin_addr) == 1) {
+            (void)::sendto(fabric_fd_, pkt, n, MSG_DONTWAIT,
+                           reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
+        }
+    };
+    send_to(CHRONO_FABRIC_MCAST_ADDR);
+    send_to("255.255.255.255");
+    /* Also emit directed /24 subnet broadcast for Windows Wi-Fi/LAN NICs */
+    const size_t last_dot = ip.rfind('.');
+    if (last_dot != std::string::npos) {
+        std::string sbcast = ip.substr(0u, last_dot) + ".255";
+        send_to(sbcast.c_str());
+    }
+}
+
+void ChronoRemoted::on_fabric_udp_readable() {
+    if (fabric_fd_ < 0) return;
+    uint8_t buf[4096];
+    for (int iter = 0; iter < 32; ++iter) {
+        struct sockaddr_in src{};
+        socklen_t slen = sizeof(src);
+        ssize_t n = ::recvfrom(fabric_fd_, buf, sizeof(buf) - 1u, MSG_DONTWAIT,
+                               reinterpret_cast<struct sockaddr *>(&src), &slen);
+        if (n <= 0) break;
+        chrono::fabric::CfabHeader hdr{};
+        const uint8_t *pl = nullptr;
+        if (!chrono::fabric::verify_cfab_packet(buf, static_cast<size_t>(n), nullptr, false, hdr, &pl)) {
+            continue;
+        }
+        if (hdr.msg_type == CHRONO_CFAB_TYPE_NODE_INVENTORY ||
+            (hdr.msg_type == CHRONO_CFAB_TYPE_HEARTBEAT && hdr.payload_len > 2u)) {
+            char ipbuf[INET_ADDRSTRLEN]{};
+            ::inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
+            std::string_view jv(reinterpret_cast<const char *>(pl), hdr.payload_len);
+            (void)parse_and_upsert_fabric_node(jv, ipbuf);
+        }
+    }
+}
+
 void ChronoRemoted::check_multiwan_watchdog() {
     /* Scan /sys/class/net for secondary USB tethering / backup WAN NIC (usb0, eth1, enp*u*) */
     std::string found_backup;
@@ -1378,6 +1580,13 @@ void ChronoRemoted::tick_60hz() {
 
     /* 3. Check 60-Second Dead-Man's Network Rollback timer, HiL NetEm expiry & Slowloris reaper */
     check_deadman_network_rollback();
+
+    /* 3b. Always-On RT-Safe LAN Discovery (CPU 0-1 Only, 0.5 Hz Zero-Storm Beacon + 0.1 Hz ALSA card scan) */
+    if ((tick_counter_ % 120ULL) == 0ULL) {
+        detect_lan_ipv4_and_sync();
+        if ((tick_counter_ % 600ULL) == 0ULL) scan_stagebox_alsa_cards();
+        send_fabric_beacon(false);
+    }
     check_netem_expiry();
     check_mt_waiting_jobs();
     if ((tick_counter_ % 15ULL) == 0ULL) {
@@ -2348,6 +2557,35 @@ bool ChronoRemoted::init_listeners() {
         ev.data.fd = wan_fd_;
         ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, wan_fd_, &ev);
     }
+
+    /* Non-blocking UDP socket for Always-On RT-Safe ChronoFabric LAN Discovery (:50217, CPU 0-1 Only) */
+    fabric_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fabric_fd_ >= 0) {
+        int reuse = 1;
+        int bcast = 1;
+        unsigned char mttl = 2;
+        unsigned char mloop = 0;
+        (void)::setsockopt(fabric_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        (void)::setsockopt(fabric_fd_, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+        (void)::setsockopt(fabric_fd_, IPPROTO_IP, IP_MULTICAST_TTL, &mttl, sizeof(mttl));
+        (void)::setsockopt(fabric_fd_, IPPROTO_IP, IP_MULTICAST_LOOP, &mloop, sizeof(mloop));
+        struct sockaddr_in faddr{};
+        faddr.sin_family = AF_INET;
+        faddr.sin_addr.s_addr = htonl(INADDR_ANY);
+        faddr.sin_port = htons(CHRONO_PORT_FABRIC);
+        if (::bind(fabric_fd_, reinterpret_cast<struct sockaddr *>(&faddr), sizeof(faddr)) == 0) {
+            struct ip_mreq mreq{};
+            ::inet_pton(AF_INET, CHRONO_FABRIC_MCAST_ADDR, &mreq.imr_multiaddr);
+            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+            (void)::setsockopt(fabric_fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+            ev.events  = EPOLLIN;
+            ev.data.fd = fabric_fd_;
+            ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric_fd_, &ev);
+        } else {
+            ::close(fabric_fd_);
+            fabric_fd_ = -1;
+        }
+    }
     return true;
 }
 
@@ -2971,6 +3209,38 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << "\",\"on_air_locked\":" << static_cast<unsigned>(frame_.on_air_locked) << "}";
         queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
         return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/fabric/topology") {
+        queue_http_response(c, 200, "OK", "application/json", fabric_.to_json(), keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/fabric/discover") {
+        send_fabric_beacon(true);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"lan_ip\":\"" << json_escape(lan_ipv4_.empty() ? "127.0.0.1" : lan_ipv4_)
+           << "\",\"cpu_mask\":\"0-1\",\"port\":" << CHRONO_PORT_FABRIC << "}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/fabric/node/register") {
+        char ipbuf[INET_ADDRSTRLEN]{};
+        struct in_addr ina{};
+        ina.s_addr = c.peer_ip;
+        ::inet_ntop(AF_INET, &ina, ipbuf, sizeof(ipbuf));
+        const uint32_t hip = ntohl(c.peer_ip);
+        const uint8_t o1 = static_cast<uint8_t>((hip >> 24) & 0xFFu);
+        const uint8_t o2 = static_cast<uint8_t>((hip >> 16) & 0xFFu);
+        const bool is_lan = (o1 == 10u || o1 == 127u || (o1 == 192u && o2 == 168u) || (o1 == 172u && o2 >= 16u && o2 <= 31u));
+        if (is_lan) {
+            std::string nid;
+            if (!json_get_string(body, "node_id", nid) || nid.empty()) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_NODE_ID\"}", keep_alive);
+                return;
+            }
+            (void)parse_and_upsert_fabric_node(body, ipbuf);
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"node_id\":\"" + json_escape(nid) + "\"}", keep_alive);
+            return;
+        }
     }
 
     /* Public Auth Endpoints: Login (PBKDF2-HMAC-SHA256), Role Request, and Pending Status Poll */
@@ -4330,63 +4600,16 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     }
 
     if (c.method == "POST" && c.path == "/api/v1/fabric/node/register") {
-        std::string nid, nip;
+        char ipbuf[INET_ADDRSTRLEN]{};
+        struct in_addr ina{};
+        ina.s_addr = c.peer_ip;
+        ::inet_ntop(AF_INET, &ina, ipbuf, sizeof(ipbuf));
+        std::string nid;
         if (!json_get_string(body, "node_id", nid) || nid.empty()) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_NODE_ID\"}", keep_alive);
             return;
         }
-        json_get_string(body, "ip", nip);
-        if (nip.empty()) nip = c.peer_ip;
-        int64_t allow_c = 1;
-        bool allow_b = true;
-        if (body.find("\"allow_central\":false") != std::string::npos) allow_b = false;
-        else if (json_get_int(body, "allow_central", allow_c)) allow_b = (allow_c != 0);
-
-        chrono::fabric::FabricNode fn{};
-        fn.node_id = nid;
-        fn.ip = nip;
-        fn.allow_central = allow_b;
-        fn.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
-
-        size_t dp = 0;
-        while ((dp = body.find("\"dev_id\":", dp)) != std::string::npos) {
-            const size_t ds = body.rfind('{', dp);
-            const size_t de = body.find('}', dp);
-            if (ds != std::string::npos && de != std::string::npos) {
-                std::string_view dsub = body.substr(ds, de - ds + 1);
-                chrono::fabric::NodeDevice nd{};
-                int64_t v = 0;
-                if (json_get_int(dsub, "dev_id", v)) nd.dev_id = static_cast<uint8_t>(v);
-                if (json_get_int(dsub, "kind", v))   nd.kind   = static_cast<uint8_t>(v);
-                if (json_get_int(dsub, "in_ch", v))  nd.in_ch  = static_cast<uint16_t>(v);
-                if (json_get_int(dsub, "out_ch", v)) nd.out_ch = static_cast<uint16_t>(v);
-                nd.is_attached    = (dsub.find("\"is_attached\":true") != std::string::npos);
-                nd.is_primary_out = (dsub.find("\"is_primary_out\":true") != std::string::npos);
-                json_get_string(dsub, "name", nd.name);
-                json_get_string(dsub, "backend", nd.backend);
-                fn.devices.push_back(std::move(nd));
-            }
-            dp += 9;
-        }
-        size_t mp = 0;
-        while ((mp = body.find("\"port_id\":", mp)) != std::string::npos) {
-            const size_t ms = body.rfind('{', mp);
-            const size_t me = body.find('}', mp);
-            if (ms != std::string::npos && me != std::string::npos) {
-                std::string_view msub = body.substr(ms, me - ms + 1);
-                chrono::fabric::MidiPortDesc md{};
-                int64_t v = 0;
-                if (json_get_int(msub, "port_id", v)) md.port_id = static_cast<uint8_t>(v);
-                md.is_input  = (msub.find("\"in\":true") != std::string::npos);
-                md.is_output = (msub.find("\"out\":true") != std::string::npos);
-                md.is_synth  = (msub.find("\"synth\":true") != std::string::npos);
-                json_get_string(msub, "name", md.name);
-                fn.midi_ports.push_back(std::move(md));
-            }
-            mp += 10;
-        }
-        fabric_.upsert_node(fn);
-        log_event(CHRONO_EVT_INFO, "FABRIC_NODE", "Registered LAN Fabric node: " + nid + " (" + nip + ", " + std::to_string(fn.devices.size()) + " devs)");
+        (void)parse_and_upsert_fabric_node(body, ipbuf);
         queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"node_id\":\"" + json_escape(nid) + "\"}", keep_alive);
         return;
     }
@@ -5814,6 +6037,9 @@ bool ChronoRemoted::init() {
     if (!init_listeners()) return false;
 
     refresh_slow_telemetry();
+    detect_lan_ipv4_and_sync();
+    scan_stagebox_alsa_cards();
+    send_fabric_beacon(true);
     chrono_seqlock_write_begin(bus_, frame_);
     log_event(CHRONO_EVT_INFO, "REMOTED_READY",
               std::string("chrono_remoted v") + CHRONO_OS_VERSION_STR +
@@ -5841,6 +6067,8 @@ int ChronoRemoted::run() {
                 tick_60hz();
             } else if (fd == wan_fd_) {
                 on_wan_udp_readable();
+            } else if (fd == fabric_fd_) {
+                on_fabric_udp_readable();
             } else {
                 if (fl & (EPOLLERR | EPOLLHUP)) {
                     close_client(fd);
@@ -6069,6 +6297,7 @@ void ChronoRemoted::shutdown_clean() {
     std::vector<int> fds;
     for (const auto &kv : conns_) fds.push_back(kv.first);
     for (int fd : fds) close_client(fd);
+    if (fabric_fd_ >= 0) { ::close(fabric_fd_); fabric_fd_ = -1; }
     if (wan_fd_ >= 0)    { ::close(wan_fd_);    wan_fd_ = -1; }
     if (timer_fd_ >= 0)  { ::close(timer_fd_);  timer_fd_ = -1; }
     if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
