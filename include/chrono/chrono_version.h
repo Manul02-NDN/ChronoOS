@@ -10,6 +10,6 @@
 #define CHRONO_VERSION_PATCH 0
 
 #define CHRONO_VERSION_SHORT "2.1.0"
-#define CHRONO_VERSION_FULL  "2.1.0-iem-stage"
+#define CHRONO_VERSION_FULL  "2.1.0-matrix-pro"
 
 #endif /* CHRONO_VERSION_H */
