@@ -59,10 +59,16 @@ def main() -> int:
         'data-theme="light"', "prefers-color-scheme: light", "stepUiScale",
         "Пульт ефіру", "Матриця та LAN", "Сцена та MIDI", "Система та Доступ",
         "Діагностика та Ядра", "talentWrap", "applyRbacView",
-        "Мульти-слот LAN-матриця (VB-Grid)", "Захист петель",
+        "mxCanvas", "Loop Guard",
+        # v2.2.0-live-ux tactile feedback assertions
+        "uiAction", "toastStack", ".is-busy", ".is-ok", ".is-rejected",
+        "chronoShake", "wsPulseDot", "mxHoverTip", "tickMeters60Fps",
     ]
     for tok in required:
         assert tok in html, f"ASSERT 2 FAILED: missing required token: {tok!r}"
+
+    # Ensure zero blocking alert()/confirm() calls remain in JS
+    assert "alert(" not in html and "confirm(" not in html, "ASSERT 2 FAILED: blocking alert()/confirm() found"
 
     # Verify cpuGrid and evtBox live strictly inside sub-3-3 (Diagnostics sub-tab inside tab-3)
     m_diag = re.search(r'<div class="sub-pane" id="sub-3-3">(.*?)</div>\s*</section>', html, re.S)

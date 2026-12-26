@@ -53,14 +53,44 @@ body{background:var(--bg-canvas);color:var(--text);font-family:-apple-system,Bli
 .nav-btn{border:none;background:transparent;color:var(--text-sec);padding:0 12px;height:26px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
 .nav-btn.active{background:var(--bg-pill-active);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,0.2)}
 .top-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}
-.btn{background:var(--btn-sec);border:1px solid var(--border);color:var(--text);padding:6px 11px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
-.btn:hover{background:var(--btn-sec-hover)}
+.btn{position:relative;overflow:hidden;background:var(--btn-sec);border:1px solid var(--border);color:var(--text);padding:8px 13px;min-height:36px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .09s ease,border-color .09s ease,transform .08s ease,box-shadow .12s ease}
+.btn:hover{background:var(--btn-sec-hover);border-color:rgba(75,141,248,0.55);box-shadow:0 2px 8px rgba(0,0,0,0.18)}
+.btn:active{transform:translateY(1px) scale(0.965)}
+.btn:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
 .btn.cta{background:var(--cta-bg);color:var(--cta-text);border-color:transparent}
 .btn.blue{background:var(--blue-soft);border-color:var(--blue);color:var(--blue)}
 .btn.ok{background:var(--green-soft);border-color:var(--green);color:var(--green)}
 .btn.warn{background:var(--amber-soft);border-color:var(--amber);color:var(--amber)}
 .btn.danger{background:var(--red-soft);border-color:var(--red);color:var(--red)}
-.btn.sm{padding:4px 8px;font-size:11px;border-radius:6px}
+.btn.sm{padding:5px 10px;min-height:30px;font-size:11px;border-radius:6px}
+.btn.is-busy{pointer-events:none;opacity:.82;padding-right:24px}
+.btn.is-busy::after{content:"";position:absolute;right:7px;top:50%;width:11px;height:11px;margin-top:-6px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:chronoSpin .6s linear infinite}
+.btn.is-ok{border-color:#3FB950 !important;box-shadow:0 0 0 2px rgba(63,185,80,0.35) !important}
+.btn.is-rejected{border-color:var(--red) !important;box-shadow:0 0 0 2px rgba(232,90,90,0.38) !important;animation:chronoShake .28s ease}
+.btn.onair-live{background:#DC2626 !important;color:#FFF !important;border-color:#F87171 !important;box-shadow:0 0 14px rgba(220,38,38,0.65);animation:chronoPulseRed 1.8s ease-in-out infinite}
+.btn .led{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;background:var(--muted);vertical-align:middle;transition:background .12s,box-shadow .12s}
+.btn.active-led .led,.btn.ok .led,.btn.blue .led{background:#3FB950;box-shadow:0 0 6px #3FB950}
+.ripple-dot{position:absolute;border-radius:50%;background:rgba(255,255,255,0.28);transform:scale(0);animation:chronoRipple .38s ease-out forwards;pointer-events:none}
+@keyframes chronoRipple{to{transform:scale(3.2);opacity:0}}
+@keyframes chronoSpin{to{transform:rotate(360deg)}}
+@keyframes chronoShake{0%,100%{transform:translateX(0)}22%{transform:translateX(-5px)}45%{transform:translateX(5px)}70%{transform:translateX(-3px)}88%{transform:translateX(3px)}}
+@keyframes chronoPulseRed{0%,100%{box-shadow:0 0 10px rgba(220,38,38,0.55)}50%{box-shadow:0 0 20px rgba(248,113,113,0.9)}}
+@keyframes wsBreathe{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+@keyframes tabFadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+.tab-pane.active{display:block;animation:tabFadeIn .14s ease-out}
+.ws-led{display:inline-block;width:8px;height:8px;border-radius:50%;background:#3FB950;box-shadow:0 0 7px #3FB950;margin-right:6px;vertical-align:middle;animation:wsBreathe 2.2s ease-in-out infinite}
+.ws-led.offline{background:#E5A043;box-shadow:0 0 7px #E5A043;animation:none}
+/* Live Toast Stack */
+#toastStack{position:fixed;right:16px;bottom:16px;z-index:200;display:flex;flex-direction:column;gap:8px;pointer-events:none;max-width:360px}
+.toast-card{pointer-events:auto;position:relative;overflow:hidden;background:var(--bg-card);border:1px solid var(--border);border-left:4px solid var(--blue);border-radius:10px;padding:10px 14px 12px;box-shadow:0 10px 28px rgba(0,0,0,0.38);font-size:12px;font-weight:600;cursor:pointer;animation:toastIn .22s cubic-bezier(0.22,1,0.36,1)}
+.toast-card.ok{border-left-color:#3FB950}
+.toast-card.warn{border-left-color:var(--amber)}
+.toast-card.err{border-left-color:var(--red)}
+.toast-bar{position:absolute;left:0;bottom:0;height:2.5px;background:currentColor;opacity:.45;width:100%;animation:toastBar 3.2s linear forwards}
+@keyframes toastIn{from{opacity:0;transform:translateX(24px) scale(0.96)}to{opacity:1;transform:translateX(0) scale(1)}}
+@keyframes toastBar{from{width:100%}to{width:0}}
+/* Floating Slider Bubble & Matrix Hover Card */
+#sliderTip,#mxHoverTip{position:fixed;display:none;pointer-events:none;z-index:180;background:var(--bg-card);border:1px solid var(--blue);color:var(--text);padding:4px 9px;border-radius:7px;font-size:11px;font-weight:600;box-shadow:0 6px 18px rgba(0,0,0,0.35);white-space:nowrap}
 .banner{display:none;padding:7px 16px;font-size:12px;align-items:center;justify-content:space-between;gap:10px;border-bottom:1px solid var(--border)}
 .banner.warn{background:var(--amber-soft);color:var(--text)}
 .banner.info{background:var(--blue-soft);color:var(--text)}
@@ -127,8 +157,8 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <div class="brand">
     <div class="logo">~</div>
     <div>
-      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v1.8.1</span></div>
-      <div class="brand-sub" id="liveSummary">Онлайн • 48 кГц • RT &lt; 10 мкс • Очікування підключення</div>
+      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.2.0</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
+      <div class="brand-sub"><span class="ws-led" id="wsPulseDot"></span><span id="liveSummary">Онлайн • 48 кГц • RT &lt; 10 мкс • Очікування підключення</span></div>
     </div>
   </div>
 
@@ -147,6 +177,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       <span class="badge mono" id="scaleLbl">100%</span>
       <button class="btn sm" onclick="stepUiScale(0.1)" title="Збільшити масштаб">+</button>
     </div>
+    <button class="btn sm" id="tactileSfxBtn" onclick="toggleTactileSfx()" title="Тактильний клік підтвердження">🔇 Відгук</button>
     <button class="btn sm" id="themeBtn" onclick="cycleTheme()">Авто</button>
     <button class="btn sm" id="langBtn" onclick="toggleLang()">UA</button>
     <button class="btn sm" id="profileBtn" style="display:none" onclick="doLogout()">👤 Вийти</button>
@@ -559,6 +590,9 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <button onclick="vbCtxAction('mute')">Вимкнути / Увімкнути (Mute)</button>
   <button onclick="vbCtxAction('del')" style="color:var(--red)">Видалити маршрут</button>
 </div>
+<div id="toastStack" aria-live="polite"></div>
+<div id="sliderTip"></div>
+<div id="mxHoverTip"></div>
 
 <script>
 let token = localStorage.getItem('chrono_tok') || '';
@@ -572,16 +606,115 @@ let vbCtxTarget = null;
 let reqPollTimer = null, ws = null;
 let pflWs = null, pflCtx = null, pflNode = null;
 
+let lastClickedBtn = null;
+let tactileSfxOn = localStorage.getItem('chrono_sfx') === '1';
+let tactileAudioCtx = null;
+let wsLastMsgTs = Date.now();
+let meterCur = new Float32Array(64).fill(-60);
+let meterHold = new Float32Array(64).fill(-60);
+let meterHoldT = new Float32Array(64).fill(0);
+let meterTarget = new Float32Array(64).fill(-60);
+let mxPulses = [];
+
+function playTactileTick(ok){
+  if (navigator.vibrate) { try { navigator.vibrate(ok ? 8 : [14, 24, 14]); } catch(_){} }
+  if (!tactileSfxOn) return;
+  try {
+    if (!tactileAudioCtx) tactileAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = tactileAudioCtx.createOscillator(), g = tactileAudioCtx.createGain();
+    o.type = 'triangle'; o.frequency.value = ok ? 920 : 280;
+    g.gain.setValueAtTime(0.035, tactileAudioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, tactileAudioCtx.currentTime + 0.025);
+    o.connect(g); g.connect(tactileAudioCtx.destination);
+    o.start(); o.stop(tactileAudioCtx.currentTime + 0.028);
+  } catch(_){}
+}
+function toggleTactileSfx(){
+  tactileSfxOn = !tactileSfxOn;
+  localStorage.setItem('chrono_sfx', tactileSfxOn ? '1' : '0');
+  const b = document.getElementById('tactileSfxBtn');
+  if (b) { b.textContent = tactileSfxOn ? '🔊 Відгук' : '🔇 Відгук'; b.className = tactileSfxOn ? 'btn sm blue' : 'btn sm'; }
+  playTactileTick(true);
+  showToast(tactileSfxOn ? '✓ Тактильний аудіо-відгук увімкнено' : 'Тактильний аудіо-відгук вимкнено', 'ok');
+}
+function showToast(msg, kind){
+  const st = document.getElementById('toastStack'); if (!st) return;
+  while (st.childElementCount >= 3) st.firstChild.remove();
+  const d = document.createElement('div');
+  d.className = 'toast-card ' + (kind || 'ok');
+  d.innerHTML = '<div>' + String(msg).replace(/</g,'&lt;') + '</div><div class="toast-bar"></div>';
+  d.onclick = () => d.remove();
+  st.appendChild(d);
+  setTimeout(() => { if (d.parentNode) d.remove(); }, 3250);
+  const pill = document.getElementById('lastActPill');
+  if (pill) { pill.style.display = 'inline-flex'; pill.textContent = String(msg).slice(0, 34); }
+}
+function statusReasonText(status, data){
+  if (status === 423) return '🔒 Дію заблоковано: спочатку вимкніть захист прямого ефіру ON AIR';
+  if (status === 409) return '⚠ Заблоковано захистом Loop Guard: виявлено звукову петлю (Shift+Клік для примусу)';
+  if (status === 403) return '⛔ Недостатньо прав вашої ролі для цієї дії';
+  if (status === 401) return '🔑 Сесія завершилася — увійдіть повторно';
+  if (status === 0)   return '⚡ Сервер не відповів — перевірте з\'єднання LAN';
+  return '⚠ Помилка HTTP ' + status + (data && data.error ? (': ' + data.error) : '');
+}
+async function uiAction(el, okLabel, reqFn){
+  const btn = el || lastClickedBtn;
+  let busyTimer = null;
+  if (btn && btn.classList) {
+    busyTimer = setTimeout(() => btn.classList.add('is-busy'), 45);
+  }
+  try {
+    const res = await reqFn();
+    if (busyTimer) clearTimeout(busyTimer);
+    if (btn && btn.classList) btn.classList.remove('is-busy');
+    const st = (res && typeof res.status === 'number') ? res.status : 200;
+    if (st >= 200 && st < 300) {
+      if (btn && btn.classList) { btn.classList.add('is-ok'); setTimeout(() => btn.classList.remove('is-ok'), 850); }
+      playTactileTick(true);
+      if (okLabel) showToast('✓ ' + okLabel, 'ok');
+    } else {
+      if (btn && btn.classList) { btn.classList.add('is-rejected'); setTimeout(() => btn.classList.remove('is-rejected'), 320); }
+      playTactileTick(false);
+      showToast(statusReasonText(st, res && res.data), st === 423 || st === 409 ? 'warn' : 'err');
+    }
+    return res;
+  } catch (e) {
+    if (busyTimer) clearTimeout(busyTimer);
+    if (btn && btn.classList) { btn.classList.remove('is-busy'); btn.classList.add('is-rejected'); setTimeout(() => btn.classList.remove('is-rejected'), 320); }
+    playTactileTick(false);
+    showToast(statusReasonText(0, null), 'err');
+    return { status: 0, data: {} };
+  }
+}
+
+document.addEventListener('pointerdown', (e) => {
+  const b = e.target && e.target.closest ? e.target.closest('.btn,.nav-btn,.sub-btn') : null;
+  if (!b) return;
+  lastClickedBtn = b;
+  const rc = b.getBoundingClientRect();
+  const dot = document.createElement('span');
+  const sz = Math.max(rc.width, rc.height);
+  dot.className = 'ripple-dot';
+  dot.style.width = dot.style.height = sz + 'px';
+  dot.style.left = (e.clientX - rc.left - sz / 2) + 'px';
+  dot.style.top = (e.clientY - rc.top - sz / 2) + 'px';
+  b.appendChild(dot);
+  setTimeout(() => dot.remove(), 400);
+});
+
 function hdrs(extra){ const h = Object.assign({}, extra||{}); if (token) h['Authorization'] = 'Bearer ' + token; return h; }
 async function api(url, opts){
   opts = opts || {};
   opts.headers = hdrs(opts.headers);
   return fetch(url, opts);
 }
-async function apiPost(url, obj){
-  const r = await api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj||{}) });
-  let d = {}; try { d = await r.json(); } catch(_){}
-  return { status: r.status, data: d };
+async function apiPost(url, obj, labelOpt){
+  const lbl = labelOpt !== undefined ? labelOpt : (lastClickedBtn ? (lastClickedBtn.textContent || '').trim() : '');
+  return uiAction(lastClickedBtn, lbl, async () => {
+    const r = await api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj||{}) });
+    let d = {}; try { d = await r.json(); } catch(_){}
+    return { status: r.status, data: d };
+  });
 }
 
 /* Theme, Scale & Language */
@@ -1052,11 +1185,16 @@ function mxBindEvents(cv){
       const row = mxState.rows[h.r], col = mxState.cols[h.c];
       if (row.summary || col.summary) { vbState.collapsed[row.node]=false; vbState.collapsed[col.node]=false; mxRebuildAxes(); mxDraw(); return; }
       mxState.dragDiag = true; mxState.dragR0 = h.r; mxState.dragC0 = h.c;
+      mxPulses.push({ r: h.r, c: h.c, t0: performance.now() });
       vbPatchCell(row.node, row.dev, row.ch, col.node, col.dev, col.ch, e);
+      mxDraw();
     }
   });
+  cv.addEventListener('mouseleave', () => { const tip = document.getElementById('mxHoverTip'); if (tip) tip.style.display = 'none'; });
   cv.addEventListener('mousemove', (e) => {
     const h = hit(e);
+    cv.style.cursor = h.zone === 'minimap' ? (mxState.dragMinimap ? 'grabbing' : 'grab') : (h.zone === 'grid' ? 'pointer' : 'default');
+    const tip = document.getElementById('mxHoverTip');
     if (mxState.dragMinimap) {
       const rc = cv.getBoundingClientRect();
       const totW = Math.max(1, mxState.cols.length * mxState.cellPx - (cv.clientWidth - mxState.leftW));
@@ -1068,9 +1206,18 @@ function mxBindEvents(cv){
     if (h.zone === 'grid') {
       mxState.hoverR = h.r; mxState.hoverC = h.c;
       const row = mxState.rows[h.r], col = mxState.cols[h.c], rt = mxFindRoute(row, col);
+      const info = '['+row.label+'] → ['+col.label+'] • ' + (rt ? (((rt.gain_db_x10||0)/10).toFixed(1)+' дБ') : 'Вимкн.');
       const msg = document.getElementById('vbGridMsg');
-      if (msg) msg.textContent = '['+row.label+'] → ['+col.label+'] · ' + (rt ? (((rt.gain_db_x10||0)/10).toFixed(1)+' dB') : 'Off');
+      if (msg) msg.textContent = info + ' · Клік: перемкнути | Alt+Колесо: рівень | ПКМ: меню';
+      if (tip) {
+        tip.style.display = 'block';
+        tip.textContent = info;
+        tip.style.left = Math.min(window.innerWidth - 280, e.clientX + 14) + 'px';
+        tip.style.top  = Math.max(8, e.clientY - 30) + 'px';
+      }
       mxDraw();
+    } else if (tip) {
+      tip.style.display = 'none';
     }
   });
   window.addEventListener('mouseup', () => { mxState.dragDiag = false; mxState.dragMinimap = false; });
@@ -1125,11 +1272,30 @@ function mxDraw(){
       const muted = (rt.flags & 2) !== 0, ph = (rt.flags & 4) !== 0;
       ctx.fillStyle = muted ? '#E5A043' : (rt.gain_db_x10 === 0 && !ph ? '#38C172' : '#4B8DF8');
       ctx.fillRect(cx+2, ry+2, cp-4, cp-4);
+      const sigDb = meterCur[r % 64] || -60;
+      if (!muted && sigDb > -55) {
+        const glowA = Math.min(0.45, ((sigDb + 55) / 55) * 0.45);
+        ctx.fillStyle = 'rgba(255,255,255,' + glowA.toFixed(2) + ')';
+        ctx.fillRect(cx+4, ry+4, cp-8, cp-8);
+      }
       ctx.fillStyle = muted || rt.gain_db_x10===0 ? '#111' : '#FFF';
       ctx.font = '600 10px Segoe UI, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(muted ? 'M' : (rt.gain_db_x10===0 && !ph ? '✓' : (((rt.gain_db_x10||0)/10).toFixed(0)+(ph?'Ø':''))), cx+cp/2, ry+cp/2);
     }
   }
+  /* Click Pulse Ring animations on mxCanvas */
+  const nowP = performance.now();
+  mxPulses = mxPulses.filter(p => (nowP - p.t0) < 360);
+  mxPulses.forEach(p => {
+    const k = (nowP - p.t0) / 360;
+    const pcx = lw + p.c * cp - mxState.scrollX + cp / 2;
+    const pcy = th + p.r * cp - mxState.scrollY + cp / 2;
+    ctx.strokeStyle = 'rgba(63,185,80,' + (1 - k).toFixed(2) + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(pcx, pcy, cp * (0.35 + k * 0.85), 0, Math.PI * 2);
+    ctx.stroke();
+  });
   ctx.restore();
 
   /* Top Sticky Axis with 45-degree Angled Column Labels */
@@ -1279,8 +1445,8 @@ async function refreshUsers(){
 }
 async function changeOwnPassword(){
   const o = document.getElementById('newPassOld').value, n = document.getElementById('newPassVal').value;
-  const r = await apiPost('/api/v1/auth/change-password', { old_password: o, new_password: n });
-  if (r.status === 200) { document.getElementById('defaultCredsBanner').style.display = 'none'; alert('Пароль успішно змінено'); }
+  const r = await apiPost('/api/v1/auth/change-password', { old_password: o, new_password: n }, 'Пароль успішно змінено');
+  if (r.status === 200) { document.getElementById('defaultCredsBanner').style.display = 'none'; }
 }
 async function refreshRequests(){
   try {
@@ -1382,23 +1548,91 @@ function renderCpuGrid(t){
   grid.innerHTML = h;
 }
 function drawMeters(peaks){
-  const cv = document.getElementById('meterCanvas'); if (!cv || !peaks) return;
-  const ctx = cv.getContext('2d');
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  const n = Math.min(peaks.length, 64), bw = cv.width / n;
-  for (let i = 0; i < n; ++i) {
-    const db = (peaks[i] || -960) / 10;
-    const h = Math.max(2, Math.min(cv.height - 6, ((db + 60) / 60) * (cv.height - 6)));
-    ctx.fillStyle = db > -3 ? '#E85A5A' : (db > -12 ? '#E5A043' : '#38C172');
-    ctx.fillRect(i * bw + 1, cv.height - h - 2, Math.max(2, bw - 3), h);
+  if (peaks) {
+    for (let i = 0; i < Math.min(peaks.length, 64); ++i) {
+      meterTarget[i] = Math.max(-60, Math.min(0, (peaks[i] || -960) / 10));
+    }
   }
 }
+function tickMeters60Fps(){
+  const cv = document.getElementById('meterCanvas');
+  if (cv && cv.offsetParent !== null) {
+    const ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    const n = 64, bw = cv.width / n;
+    for (let i = 0; i < n; ++i) {
+      const tgt = meterTarget[i];
+      meterCur[i] = tgt > meterCur[i] ? (meterCur[i] * 0.35 + tgt * 0.65) : Math.max(tgt, meterCur[i] - 0.65);
+      if (meterCur[i] >= meterHold[i]) { meterHold[i] = meterCur[i]; meterHoldT[i] = 36; }
+      else if (meterHoldT[i] > 0) { meterHoldT[i]--; }
+      else { meterHold[i] = Math.max(-60, meterHold[i] - 0.45); }
+      const db = meterCur[i];
+      const h = Math.max(2, Math.min(cv.height - 6, ((db + 60) / 60) * (cv.height - 6)));
+      ctx.fillStyle = db > -3 ? '#E85A5A' : (db > -12 ? '#E5A043' : '#38C172');
+      ctx.fillRect(i * bw + 1, cv.height - h - 2, Math.max(2, bw - 3), h);
+      const hy = cv.height - Math.max(3, ((meterHold[i] + 60) / 60) * (cv.height - 6)) - 2;
+      ctx.fillStyle = '#EBEBF0';
+      ctx.fillRect(i * bw + 1, hy, Math.max(2, bw - 3), 2);
+    }
+  }
+  if (mxPulses.length > 0) { mxDraw(); }
+  requestAnimationFrame(tickMeters60Fps);
+}
+function attachEnhancedSliders(){
+  const tip = document.getElementById('sliderTip');
+  document.querySelectorAll('input[type="range"]').forEach(el => {
+    if (el.dataset.enh) return; el.dataset.enh = '1';
+    const updTrack = () => {
+      const mn = parseFloat(el.min||'0'), mx = parseFloat(el.max||'100'), v = parseFloat(el.value||'0');
+      const pct = Math.max(0, Math.min(100, ((v - mn) / Math.max(1e-6, mx - mn)) * 100));
+      el.style.background = `linear-gradient(90deg, var(--blue) ${pct}%, var(--bg-inset) ${pct}%)`;
+    };
+    updTrack();
+    el.addEventListener('input', (e) => {
+      updTrack();
+      if (tip) {
+        const rc = el.getBoundingClientRect();
+        tip.style.display = 'block';
+        tip.textContent = (parseFloat(el.value)/10).toFixed(1) + ' дБ';
+        tip.style.left = Math.max(8, rc.left + rc.width * 0.5 - 26) + 'px';
+        tip.style.top  = Math.max(8, rc.top - 28) + 'px';
+      }
+    });
+    const hideTip = () => { if (tip) tip.style.display = 'none'; };
+    el.addEventListener('pointerup', hideTip);
+    el.addEventListener('blur', hideTip);
+    el.addEventListener('dblclick', () => {
+      el.value = '0'; updTrack();
+      el.dispatchEvent(new Event('input', { bubbles:true }));
+      el.dispatchEvent(new Event('change', { bubbles:true }));
+      showToast('✓ Скинуто в 0.0 дБ', 'ok');
+    });
+    el.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const step = e.shiftKey ? 1 : 5;
+      const mn = parseFloat(el.min||'-600'), mx = parseFloat(el.max||'120');
+      el.value = String(Math.max(mn, Math.min(mx, parseFloat(el.value||'0') + (e.deltaY < 0 ? step : -step))));
+      updTrack();
+      el.dispatchEvent(new Event('input', { bubbles:true }));
+    }, { passive:false });
+  });
+}
+setInterval(() => {
+  const led = document.getElementById('wsPulseDot');
+  const sum = document.getElementById('liveSummary');
+  if (!led || !sum) return;
+  const stale = token && (Date.now() - wsLastMsgTs > 3500);
+  led.classList.toggle('offline', !!stale);
+  if (stale) sum.textContent = '⟳ Перепідключення до сервера...';
+}, 1500);
 function connectTelemetryWs(){
   if (ws) return;
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   ws = new WebSocket(proto + location.host + '/ws/telemetry?token=' + encodeURIComponent(token));
   ws.onmessage = ev => {
     try {
+      wsLastMsgTs = Date.now();
+      const led = document.getElementById('wsPulseDot'); if (led) led.classList.remove('offline');
       const t = JSON.parse(ev.data);
       const freeH = t.rec_free_hours != null ? t.rec_free_hours.toFixed(1) : '—';
       const jit = t.rt_jitter_p99_us != null ? t.rt_jitter_p99_us.toFixed(1) : '2.7';
@@ -1429,6 +1663,9 @@ if (dropEl) {
 /* Init */
 document.documentElement.style.setProperty('--ui-scale', String(uiScale));
 document.getElementById('scaleLbl').textContent = Math.round(uiScale * 100) + '%';
+if (tactileSfxOn) { const b = document.getElementById('tactileSfxBtn'); if (b) { b.textContent = '🔊 Відгук'; b.className = 'btn sm blue'; } }
+attachEnhancedSliders();
+requestAnimationFrame(tickMeters60Fps);
 applyLang();
 checkSession();
 </script>
