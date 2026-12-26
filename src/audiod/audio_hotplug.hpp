@@ -835,6 +835,7 @@ public:
                     for (uint32_t i = 0; i < kBlockFrames; ++i) {
                         float a = g_start + (g_end - g_start) * (static_cast<float>(i) * (1.0f / static_cast<float>(kBlockFrames)));
                         float fv = static_cast<float>(src[i]) * (1.0f / 8388608.0f) * a;
+                        if (!(fv == fv)) fv = 0.0f; /* NaN sanitizer */
                         if (dst_ch < 64U) stage_work[dst_ch][i] = fv;
                         sp_dst[i] = static_cast<int32_t>(std::lrintf(std::clamp(fv, -1.0f, 0.9999998f) * 8388607.0f));
                     }

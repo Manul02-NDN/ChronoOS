@@ -194,7 +194,13 @@ inline int16_t lin_to_dbfs_x10(float v) noexcept {
     return static_cast<int16_t>(std::lround(db * 10.0f));
 }
 
+/* Zero-Silence Guarantee: synthetic test sources are OFF unless chrono_audiod is started with
+ * --enable-test-tone (or CHRONO_ENABLE_TEST_TONE=1). Otherwise any test source auto-expires. */
+static bool g_enable_test_tone = false;
+constexpr uint64_t kTestToneAutoOffNs = 600ULL * 1000000000ULL; /* 10 min auto-off */
+
 inline int32_t float_to_i24(float x) noexcept {
+    if (!(x == x)) return 0; /* NaN sanitizer -> digital silence */
     if (x > 0.99999988f) x = 0.99999988f;
     if (x < -1.0f)       x = -1.0f;
     return static_cast<int32_t>(std::lrintf(x * 8388607.0f));
@@ -507,7 +513,14 @@ public:
                     split_dest_ip_be_.store(ina.s_addr, std::memory_order_relaxed);
                     split_dest_port_.store(static_cast<uint16_t>(pt), std::memory_order_relaxed);
                     split_tx_enabled_.store(true, std::memory_order_release);
-                    test_source_mode_.store(tm, std::memory_order_relaxed);
+                    /* NEVER resurrect a persisted calibration/test tone on boot (caused 1 kHz on all
+                     * 256 unused channels). Only allowed with explicit --enable-test-tone. */
+                    if (g_enable_test_tone) {
+                        test_source_mode_.store(tm, std::memory_order_relaxed);
+                    } else {
+                        test_source_mode_.store(0U, std::memory_order_relaxed);
+                        if (tm != 0U) split_dest_dirty_.store(true, std::memory_order_release);
+                    }
                     std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip),
                                   "%.*s", static_cast<int>(sizeof(audio_state_.split_dest_ip) - 1U), ipbuf);
                     audio_state_.split_dest_port  = static_cast<uint16_t>(pt);
@@ -1084,6 +1097,10 @@ private:
                 }
                 case CHRONO_CMD_SET_TEST_SOURCE: {
                     test_source_mode_.store(cmd.param_u32[0], std::memory_order_relaxed);
+                    test_tone_deadline_ns_.store((cmd.param_u32[0] != 0U && !g_enable_test_tone)
+                                                     ? (mono_ns() + kTestToneAutoOffNs) : 0ULL,
+                                                 std::memory_order_relaxed);
+                    split_dest_dirty_.store(true, std::memory_order_release);
                     uint32_t act = (cmd.param_u32[1] >= 1U && cmd.param_u32[1] <= kNumChannels)
                                        ? cmd.param_u32[1] : kNumChannels;
                     test_active_ch_.store(act, std::memory_order_relaxed);
@@ -1549,6 +1566,15 @@ private:
             const int32_t *aoip_rx_pcm = rx_dac_out_[rx_plane].data();
             const bool has_rx_ret = (aoip_rx_frames_.load(std::memory_order_relaxed) > 0ULL);
 
+            {
+                const uint64_t dl = test_tone_deadline_ns_.load(std::memory_order_relaxed);
+                if (dl != 0ULL && t_start >= dl) {
+                    test_source_mode_.store(0U, std::memory_order_relaxed);
+                    test_tone_deadline_ns_.store(0ULL, std::memory_order_relaxed);
+                    audio_state_.test_source_mode = 0U;
+                    split_dest_dirty_.store(true, std::memory_order_release);
+                }
+            }
             const uint32_t src_mode = test_source_mode_.load(std::memory_order_relaxed);
             const uint32_t act_ch   = test_active_ch_.load(std::memory_order_relaxed);
             const uint64_t frame_idx= sample_seq / kBlockSamples;
@@ -1612,7 +1638,8 @@ private:
                     } else if (src_mode == 6U) {
                         /* 256-ch Tandem Preamp Calibration: 1000 Hz pure sine @ exact -20.00 dBFS RMS (peak = sqrt(2)*0.1 = 0.14142136f) */
                         raw_a = float_to_i24(tone1k_blk[i] * 0.14142136f);
-                    } else {
+                    } else if (src_mode == 7U) {
+                        /* Explicit legacy pilot oscillators (Ch 1..16) — opt-in only */
                         if (c < 16U) {
                             double nr = osc_re_[c] * osc_cos_[c] - osc_im_[c] * osc_sin_[c];
                             double ni = osc_re_[c] * osc_sin_[c] + osc_im_[c] * osc_cos_[c];
@@ -3774,12 +3801,19 @@ private:
 
     std::atomic<uint32_t> test_source_mode_{0};
     std::atomic<uint32_t> test_active_ch_{kNumChannels};
+    std::atomic<uint64_t> test_tone_deadline_ns_{0ULL};
     chrono::iem::ChronoIemServer cmon2_srv_{48000u, 24u};
 };
 
 } /* namespace */
 
-int main() {
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--enable-test-tone") == 0) g_enable_test_tone = true;
+    }
+    if (const char *ev = std::getenv("CHRONO_ENABLE_TEST_TONE")) {
+        if (ev[0] == '1') g_enable_test_tone = true;
+    }
     std::signal(SIGTERM, on_signal);
     std::signal(SIGINT,  on_signal);
     std::signal(SIGUSR1, on_safe_quiesce_signal);
