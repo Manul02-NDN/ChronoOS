@@ -216,14 +216,15 @@ gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -I/work/include /work/src/initd
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static /work/src/phase0_beacon/chrono_beacon.c -o "$B/bin/chrono_beacon"
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static -pthread /work/src/phase0_beacon/chrono_cyclictest.c -o "$B/bin/chrono_cyclictest"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-    -I/work/include \
+    -I/work/include -I/work/third_party/chrono_iem \
     -DCHRONO_OS_VERSION_STR=\"${VERSION_FULL}\" \
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
-g++ -std=c++20 -O3 -mavx2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
-    -I/work/include -I/work/src/audiod -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" -I"${ULAC}/tests" \
+g++ -std=c++20 -O3 -mavx2 -mfma -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+    -I/work/include -I/work/src/audiod -I/work/third_party/chrono_iem -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" -I"${ULAC}/tests" \
     -I"${DAW}/src" -I"${DAW}/include" \
     /work/src/audiod/alsa_mmap_hal.cpp /work/src/audiod/chrono_audiod.cpp /work/src/remoted/crypto_primitives.cpp \
+    /work/third_party/chrono_iem/iem_server.cpp \
     "$B/obj/daw"/*.o "$B/obj/ulac/libulac256.a" -o "$B/bin/chrono_audiod"
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
     -I/work/include -I/work/src/installerd -I/usr/include/drm \

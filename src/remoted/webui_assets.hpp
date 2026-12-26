@@ -753,11 +753,14 @@ async function dismissDefaultCreds(){
   await apiPost('/api/v1/auth/dismiss-default-prompt', {});
 }
 
-/* Talent IEM Mixer */
+/* Talent IEM Mixer + Mobile Wi-Fi IEM (<5 ms) QR & APK Download */
 function renderTalentMixer(bus){
   document.getElementById('talentTitle').textContent = 'Персональний мікшер навушників — Лінія Aux ' + bus;
   const stems = ['Загальний рівень','Вокал','Гітара','Клавіші','Ударні','Бас','Метроном','Плейбек'];
-  document.getElementById('talentFaders').innerHTML = stems.map((nm, i) =>
+  const qrCard = `<div class="talent-ch" style="min-width:210px"><div style="font-weight:700;margin-bottom:6px">Mobile Wi-Fi IEM (&lt;5 ms)</div>`+
+    `<img src="/api/v1/iem/qr?bus=${bus}" alt="IEM QR" style="width:140px;height:140px;background:#fff;border-radius:8px;padding:4px">`+
+    `<div class="row" style="justify-content:center;margin-top:8px"><a class="btn sm blue" href="/download/ChronoIEM-Monitor.apk" download>Завантажити Android APK</a></div></div>`;
+  document.getElementById('talentFaders').innerHTML = qrCard + stems.map((nm, i) =>
     `<div class="talent-ch"><div style="font-weight:700;margin-bottom:8px">${nm}</div>`+
     `<div class="mono muted" id="talVal${i}">0.0 дБ</div>`+
     `<input type="range" min="-600" max="60" value="0" style="margin:10px 0" oninput="sendTalentFader(${bus},${i-1},${i},this.value)">`+

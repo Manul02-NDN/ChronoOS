@@ -34,6 +34,7 @@
 #include "multitrack_player.hpp"
 #include "rf64_salvage.hpp"
 #include "show_scenes.hpp"
+#include "iem_server.hpp"
 
 #include "test_signals.hpp"
 #include "ulac/ulac.h"
@@ -626,6 +627,12 @@ public:
         iem_fd_       = open_nonblock_udp(CHRONO_PORT_ULAC_IEM, false, true);
         manifest_fd_  = open_nonblock_udp(CHRONO_PORT_MANIFEST, false, false);
 
+        /* Start Sovereign ChronoIEM CMON2 v2.3.0 Server (UDP :50220 Audio / :50221 Ctrl, 0.50 ms Twin-Tail) */
+        cmon2_srv_.set_codec(CMON2_CODEC_PCM16);
+        cmon2_srv_.set_twin_tail_enabled(true);
+        cmon2_srv_.set_xor_fec_enabled(false);
+        (void)cmon2_srv_.start_network(CMON2_PORT_AUDIO_DEFAULT, CMON2_PORT_CTRL_DEFAULT);
+
         tx_session_id_ = static_cast<uint32_t>((mono_ns() ^ 0x5A17C3E9ULL) & 0x7FFFFFFFULL);
         if (tx_session_id_ == 0U) tx_session_id_ = 1U;
 
@@ -702,6 +709,7 @@ public:
         audio_state_.audiod_online = 0;
         audio_state_.hub_state     = CHRONO_HUB_OFFLINE;
         chrono_audio_write(bus_, audio_state_);
+        cmon2_srv_.stop_network();
         if (manifest_fd_ >= 0)  ::close(manifest_fd_);
         if (iem_fd_ >= 0)       ::close(iem_fd_);
         if (clnk_disc_fd_ >= 0) ::close(clnk_disc_fd_);
@@ -3134,6 +3142,27 @@ private:
                         }
                     }
                 }
+                /* ChronoIEM CMON2 v2.3.0 Turbo 0.50 ms Twin-Tail Delivery (UDP :50220 / :50221, Quasi-TDMA) */
+                const uint64_t cmon2_now_ns = mono_ns();
+                for (uint32_t bus = 0; bus < kAuxBuses; ++bus) {
+                    const auto &pr = cmon2_srv_.peer(static_cast<uint8_t>(bus));
+                    if (!pr.registered || (cmon2_now_ns - pr.last_hb_ns) > 5000000000ULL) continue;
+                    amask |= static_cast<uint16_t>(1U << bus);
+                    for (uint32_t off = 0; off < kBlockSamples; off += 24U) {
+                        float fl[24], fr[24];
+                        constexpr float kInv24 = 1.0f / 8388608.0f;
+                        for (uint32_t i = 0; i < 24U; ++i) {
+                            fl[i] = static_cast<float>(b.aux_l[bus][off + i]) * kInv24;
+                            fr[i] = static_cast<float>(b.aux_r[bus][off + i]) * kInv24;
+                        }
+                        uint8_t cpkt[CMON2_MAX_AUDIO_PACKET + 16U];
+                        const size_t cn = cmon2_srv_.encode_bus_packet_rt(
+                            static_cast<uint8_t>(bus), fl, fr, 24U, mono_ns(), cpkt, sizeof(cpkt));
+                        if (cn > 0U && cmon2_srv_.send_bus_packet_udp(static_cast<uint8_t>(bus), cpkt, cn)) {
+                            iem_tx_pkts_[bus].fetch_add(1U, std::memory_order_relaxed);
+                        }
+                    }
+                }
                 iem_active_mask_.store(amask, std::memory_order_relaxed);
             }
 
@@ -3745,6 +3774,7 @@ private:
 
     std::atomic<uint32_t> test_source_mode_{0};
     std::atomic<uint32_t> test_active_ch_{kNumChannels};
+    chrono::iem::ChronoIemServer cmon2_srv_{48000u, 24u};
 };
 
 } /* namespace */

@@ -78,6 +78,7 @@
 #include "chrono/release_manifest.hpp"
 #include "chrono/server_bg_updater.hpp"
 #include "chrono/ulac_smf_sequencer.hpp"
+#include "iem_qrcode.hpp"
 
 #ifndef CHRONO_OS_VERSION_STR
 #define CHRONO_OS_VERSION_STR CHRONO_VERSION_FULL
@@ -2879,6 +2880,88 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         std::string_view wasm_sv(reinterpret_cast<const char *>(chrono::webui::kUlac256Wasm),
                                  chrono::webui::kUlac256WasmSize);
         queue_http_response(c, 200, "OK", "application/wasm", wasm_sv, keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/download/ChronoIEM-Monitor.apk") {
+        const char *apk_paths[] = { "/var/lib/chrono/ChronoIEM-Monitor.apk", "/usr/share/chrono/ChronoIEM-Monitor.apk" };
+        std::string apk_data;
+        for (const char *ap : apk_paths) {
+            int fd = ::open(ap, O_RDONLY);
+            if (fd >= 0) {
+                struct stat st{};
+                if (::fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < 16 * 1024 * 1024) {
+                    apk_data.resize(static_cast<size_t>(st.st_size));
+                    ssize_t rd = ::read(fd, apk_data.data(), apk_data.size());
+                    if (rd != st.st_size) apk_data.clear();
+                }
+                ::close(fd);
+                if (!apk_data.empty()) break;
+            }
+        }
+        if (apk_data.empty()) {
+            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"APK_NOT_STAGED\"}", false);
+        } else {
+            queue_http_response(c, 200, "OK", "application/vnd.android.package-archive", apk_data, false);
+        }
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/iem/qr") {
+        unsigned bus = 1U;
+        auto qpos = c.query.find("bus=");
+        if (qpos != std::string::npos) {
+            unsigned v = static_cast<unsigned>(std::strtoul(c.query.c_str() + qpos + 4, nullptr, 10));
+            if (v >= 1U && v <= 16U) bus = v;
+        }
+        std::string host_ip = "127.0.0.1";
+        auto hit = c.headers.find("host");
+        if (hit != c.headers.end() && !hit->second.empty()) {
+            host_ip = hit->second;
+            auto colon = host_ip.find(':');
+            if (colon != std::string::npos) host_ip.resize(colon);
+        }
+        std::string uri = "chronoiem://" + host_ip + ":50220?ctrl=50221&bus=" + std::to_string(bus) + "&profile=turbo5";
+        const auto qr = chrono::iem::QrEncoder::encode_utf8(uri);
+        const int sz = qr.size;
+        const int dim = (sz + 8) * 6;
+        std::ostringstream svg;
+        svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " << dim << " " << dim << "\" width=\"" << dim << "\" height=\"" << dim << "\">"
+            << "<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>";
+        for (int y = 0; y < sz; ++y) {
+            for (int x = 0; x < sz; ++x) {
+                if (qr.at(x, y)) {
+                    svg << "<rect x=\"" << ((x + 4) * 6) << "\" y=\"" << ((y + 4) * 6) << "\" width=\"6\" height=\"6\" fill=\"#000000\"/>";
+                }
+            }
+        }
+        svg << "</svg>";
+        queue_http_response(c, 200, "OK", "image/svg+xml", svg.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/iem/state") {
+        std::string host_ip = "127.0.0.1";
+        auto hit = c.headers.find("host");
+        if (hit != c.headers.end() && !hit->second.empty()) {
+            host_ip = hit->second;
+            auto colon = host_ip.find(':');
+            if (colon != std::string::npos) host_ip.resize(colon);
+        }
+        bool apk_ok = (::access("/var/lib/chrono/ChronoIEM-Monitor.apk", R_OK) == 0 ||
+                       ::access("/usr/share/chrono/ChronoIEM-Monitor.apk", R_OK) == 0);
+        ChronoAudioState ast{};
+        if (bus_) (void)chrono_audio_read(bus_, ast);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"protocol\":\"CMON2\",\"audio_port\":50220,\"ctrl_port\":50221"
+           << ",\"server_ip\":\"" << host_ip << "\",\"apk_available\":" << (apk_ok ? "true" : "false")
+           << ",\"apk_url\":\"/download/ChronoIEM-Monitor.apk\",\"active_mask\":" << ast.iem_active_mask << ",\"buses\":[";
+        for (uint32_t b = 0; b < CHRONO_MAX_AUX_BUSES; ++b) {
+            if (b > 0) js << ",";
+            js << "{\"bus\":" << (b + 1U)
+               << ",\"active\":" << (((ast.iem_active_mask & (1U << b)) != 0U) ? "true" : "false")
+               << ",\"tx_packets\":" << ast.iem_tx_packets[b]
+               << ",\"qr_url\":\"/api/v1/iem/qr?bus=" << (b + 1U) << "\"}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
     if (c.method == "GET" && c.path == "/api/v1/health") {
