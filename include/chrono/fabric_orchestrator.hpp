@@ -38,14 +38,34 @@ struct NodeDevice {
     std::string backend;
 };
 
+struct MidiPortDesc {
+    uint8_t     port_id   = 0u;
+    bool        is_input  = true;
+    bool        is_output = false;
+    bool        is_synth  = false;
+    std::string name;
+};
+
+struct MidiRouteSpec {
+    uint32_t    route_id       = 0u;
+    std::string src_node;
+    uint8_t     src_port_id    = 0u;
+    std::string dst_node;
+    uint8_t     dst_port_id    = 0u;
+    uint8_t     ch_filter      = 0u; /* 0 = Omni, 1..16 = specific MIDI channel */
+    int32_t     offset_samples = 0;  /* -24000..+24000 (-+500 ms) */
+    std::string label;
+};
+
 struct FabricNode {
-    std::string             node_id;
-    std::string             ip;
-    bool                    is_stagebox    = false;
-    bool                    allow_central  = true;
-    uint64_t                last_seen_unix = 0u;
-    uint64_t                last_seq_nonce = 0u;
-    std::vector<NodeDevice> devices;
+    std::string               node_id;
+    std::string               ip;
+    bool                      is_stagebox    = false;
+    bool                      allow_central  = true;
+    uint64_t                  last_seen_unix = 0u;
+    uint64_t                  last_seq_nonce = 0u;
+    std::vector<NodeDevice>   devices;
+    std::vector<MidiPortDesc> midi_ports;
 };
 
 struct CompiledRoute {
@@ -76,6 +96,9 @@ public:
         sb.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
         sb.devices.push_back({ 0u, static_cast<uint8_t>(DeviceKind::PhysicalAlsa), 64u, 64u, true, true, -120.0, "Stagebox ALSA Direct MMAP", "alsa-mmap" });
         sb.devices.push_back({ 1u, static_cast<uint8_t>(DeviceKind::VirtualSystemShm), 256u, 256u, true, false, -120.0, "Virtual Soundcheck & 512x512 Matrix", "chrono-rt" });
+        sb.midi_ports.push_back({ 0u, true,  true,  false, "Xeon USB-MIDI 0..15" });
+        sb.midi_ports.push_back({ 1u, false, true,  true,  "Xeon 256-Voice ECC RAM Synth (Inst 1..16)" });
+        sb.midi_ports.push_back({ 2u, true,  false, false, "Xeon Server SMF (.mid) Sequencer Out" });
         nodes_[sb.node_id] = std::move(sb);
     }
 
@@ -197,6 +220,33 @@ public:
         return false;
     }
 
+    bool add_midi_route(MidiRouteSpec req, MidiRouteSpec &out) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (midi_routes_.size() >= 256u) return false;
+        req.route_id = next_midi_route_id_++;
+        if (req.offset_samples < -24000) req.offset_samples = -24000;
+        if (req.offset_samples >  24000) req.offset_samples =  24000;
+        midi_routes_.push_back(req);
+        out = req;
+        return true;
+    }
+
+    bool remove_midi_route(uint32_t route_id) {
+        std::lock_guard<std::mutex> lk(m_);
+        for (size_t i = 0u; i < midi_routes_.size(); ++i) {
+            if (midi_routes_[i].route_id == route_id) {
+                midi_routes_.erase(midi_routes_.begin() + static_cast<std::ptrdiff_t>(i));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint64_t trigger_midi_panic() {
+        std::lock_guard<std::mutex> lk(m_);
+        return ++midi_panic_count_;
+    }
+
     uint32_t active_tx_trunks() const {
         std::lock_guard<std::mutex> lk(m_);
         uint32_t c = 0u;
@@ -267,7 +317,30 @@ public:
                    << ",\"name\":\"" << esc(d.name)
                    << "\",\"backend\":\"" << esc(d.backend) << "\"}";
             }
+            ss << "],\"midi_ports\":[";
+            for (size_t i = 0u; i < n.midi_ports.size(); ++i) {
+                if (i > 0u) ss << ",";
+                const auto &mp = n.midi_ports[i];
+                ss << "{\"port_id\":" << static_cast<unsigned>(mp.port_id)
+                   << ",\"in\":" << (mp.is_input ? "true" : "false")
+                   << ",\"out\":" << (mp.is_output ? "true" : "false")
+                   << ",\"synth\":" << (mp.is_synth ? "true" : "false")
+                   << ",\"name\":\"" << esc(mp.name) << "\"}";
+            }
             ss << "]}";
+        }
+        ss << "],\"midi_panic_count\":" << midi_panic_count_ << ",\"midi_routes\":[";
+        for (size_t i = 0u; i < midi_routes_.size(); ++i) {
+            if (i > 0u) ss << ",";
+            const auto &mr = midi_routes_[i];
+            ss << "{\"route_id\":" << mr.route_id
+               << ",\"src_node\":\"" << esc(mr.src_node)
+               << "\",\"src_port_id\":" << static_cast<unsigned>(mr.src_port_id)
+               << ",\"dst_node\":\"" << esc(mr.dst_node)
+               << "\",\"dst_port_id\":" << static_cast<unsigned>(mr.dst_port_id)
+               << ",\"ch_filter\":" << static_cast<unsigned>(mr.ch_filter)
+               << ",\"offset_samples\":" << mr.offset_samples
+               << ",\"label\":\"" << esc(mr.label) << "\"}";
         }
         ss << "],\"routes\":[";
         for (size_t i = 0u; i < routes_.size(); ++i) {
@@ -326,9 +399,12 @@ private:
     bool                            loop_guard_ = true;
     std::map<std::string, FabricNode> nodes_;
     std::vector<CompiledRoute>      routes_;
+    std::vector<MidiRouteSpec>      midi_routes_;
     std::array<bool, 256>           tx_trunk_used_{};
     std::array<bool, 256>           rx_trunk_used_{};
     uint32_t                        next_route_id_ = 1u;
+    uint32_t                        next_midi_route_id_ = 1u;
+    uint64_t                        midi_panic_count_ = 0u;
 };
 
 } /* namespace chrono::fabric */

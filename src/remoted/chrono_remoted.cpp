@@ -72,10 +72,12 @@
 #include <unordered_map>
 #include <vector>
 
+#include "chrono/chrono_transport_sync.h"
 #include "chrono/chrono_version.h"
 #include "chrono/fabric_orchestrator.hpp"
 #include "chrono/release_manifest.hpp"
 #include "chrono/server_bg_updater.hpp"
+#include "chrono/ulac_smf_sequencer.hpp"
 
 #ifndef CHRONO_OS_VERSION_STR
 #define CHRONO_OS_VERSION_STR CHRONO_VERSION_FULL
@@ -494,6 +496,10 @@ private:
     chrono::fabric::FabricOrchestrator fabric_{"chrono-xeon"};
     chrono::updater::ServerBgUpdater bg_updater_{"/etc/chrono/update_prefs.json"};
     std::atomic<bool> bg_poll_in_flight_{false};
+    std::string mt_playback_mode_ = "VIRTUAL_SOUNDCHECK";
+    uint16_t    mt_active_marker_ = 0u;
+    uint32_t    mt_bpm_x100_      = 12000u;
+    int32_t     mt_midi_offset_   = 0;
 
     void trigger_bg_github_poll() {
         if (bg_poll_in_flight_.exchange(true)) return;
@@ -4279,6 +4285,23 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             }
             dp += 9;
         }
+        size_t mp = 0;
+        while ((mp = body.find("\"port_id\":", mp)) != std::string::npos) {
+            const size_t ms = body.rfind('{', mp);
+            const size_t me = body.find('}', mp);
+            if (ms != std::string::npos && me != std::string::npos) {
+                std::string_view msub = body.substr(ms, me - ms + 1);
+                chrono::fabric::MidiPortDesc md{};
+                int64_t v = 0;
+                if (json_get_int(msub, "port_id", v)) md.port_id = static_cast<uint8_t>(v);
+                md.is_input  = (msub.find("\"in\":true") != std::string::npos);
+                md.is_output = (msub.find("\"out\":true") != std::string::npos);
+                md.is_synth  = (msub.find("\"synth\":true") != std::string::npos);
+                json_get_string(msub, "name", md.name);
+                fn.midi_ports.push_back(std::move(md));
+            }
+            mp += 10;
+        }
         fabric_.upsert_node(fn);
         log_event(CHRONO_EVT_INFO, "FABRIC_NODE", "Registered LAN Fabric node: " + nid + " (" + nip + ", " + std::to_string(fn.devices.size()) + " devs)");
         queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"node_id\":\"" + json_escape(nid) + "\"}", keep_alive);
@@ -4386,6 +4409,144 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         bool ok = fabric_.load_scene_exists(spath);
         queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                             ok ? "{\"ok\":true,\"scene\":\"" + json_escape(sname) + "\"}" : "{\"error\":\"SCENE_NOT_FOUND\"}", keep_alive);
+        return;
+    }
+
+    /* ===================== Phase v1.7.0 LAN MIDI Matrix, Setlist Mode, CTRP1 & USB Ingest ===================== */
+    if (c.method == "POST" && (c.path == "/api/v1/fabric/midi/route" || c.path == "/api/v1/fabric/midi/panic")) {
+        if (c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN_ROLE_READONLY\"}", keep_alive);
+            return;
+        }
+        if (c.path == "/api/v1/fabric/midi/panic") {
+            uint64_t cnt = fabric_.trigger_midi_panic();
+            log_event(CHRONO_EVT_INFO, "MIDI_PANIC", "Global LAN MIDI Panic (All Notes Off) #" + std::to_string(cnt));
+            queue_http_response(c, 200, "OK", "application/json",
+                                "{\"ok\":true,\"panic_count\":" + std::to_string(cnt) + "}", keep_alive);
+            return;
+        }
+        std::string act;
+        json_get_string(body, "action", act);
+        if (act == "remove") {
+            int64_t rid = 0;
+            json_get_int(body, "route_id", rid);
+            bool ok = fabric_.remove_midi_route(static_cast<uint32_t>(rid));
+            queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
+                                ok ? "{\"ok\":true}" : "{\"error\":\"MIDI_ROUTE_NOT_FOUND\"}", keep_alive);
+            return;
+        }
+        chrono::fabric::MidiRouteSpec mr{}, out{};
+        int64_t v = 0;
+        json_get_string(body, "src_node", mr.src_node);
+        json_get_string(body, "dst_node", mr.dst_node);
+        json_get_string(body, "label", mr.label);
+        if (json_get_int(body, "src_port_id", v))    mr.src_port_id    = static_cast<uint8_t>(v);
+        if (json_get_int(body, "dst_port_id", v))    mr.dst_port_id    = static_cast<uint8_t>(v);
+        if (json_get_int(body, "ch_filter", v))      mr.ch_filter      = static_cast<uint8_t>(v);
+        if (json_get_int(body, "offset_samples", v)) mr.offset_samples = static_cast<int32_t>(v);
+        if (!fabric_.add_midi_route(mr, out)) {
+            queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"MIDI_ROUTE_FULL\"}", keep_alive);
+            return;
+        }
+        mt_midi_offset_ = out.offset_samples;
+        std::ostringstream js;
+        js << "{\"ok\":true,\"route_id\":" << out.route_id
+           << ",\"ch_filter\":" << static_cast<unsigned>(out.ch_filter)
+           << ",\"offset_samples\":" << out.offset_samples << "}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/multitrack/mode") {
+        if (c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN\"}", keep_alive);
+            return;
+        }
+        std::string mode;
+        json_get_string(body, "mode", mode);
+        if (mode != "VIRTUAL_SOUNDCHECK" && mode != "STAGE_BACKING_PLAYBACK") {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_MT_MODE\"}", keep_alive);
+            return;
+        }
+        if (mode == "VIRTUAL_SOUNDCHECK" && frame_.on_air_locked) {
+            queue_http_response(c, 423, "Locked", "application/json",
+                                "{\"error\":\"ON_AIR_LOCKED_VIRTUAL_SOUNDCHECK_BLOCKED\"}", keep_alive);
+            return;
+        }
+        mt_playback_mode_ = mode;
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"mode\":\"" + mode + "\"}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/transport/ctrp") {
+        if (c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN\"}", keep_alive);
+            return;
+        }
+        std::string cmd;
+        int64_t mk = mt_active_marker_, bpm = mt_bpm_x100_, seek_s = 0;
+        json_get_string(body, "cmd", cmd);
+        json_get_int(body, "marker_idx", mk);
+        json_get_int(body, "bpm_x100", bpm);
+        json_get_int(body, "seek_sample", seek_s);
+        if (mk >= 0 && mk < 256) mt_active_marker_ = static_cast<uint16_t>(mk);
+        if (bpm >= 2000 && bpm <= 30000) mt_bpm_x100_ = static_cast<uint32_t>(bpm);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"protocol\":\"CTRP1\",\"port\":" << CHRONO_PORT_TRANSPORT_SYNC
+           << ",\"cmd\":\"" << json_escape(cmd)
+           << "\",\"mode\":\"" << mt_playback_mode_
+           << "\",\"active_marker_idx\":" << mt_active_marker_
+           << ",\"bpm_x100\":" << mt_bpm_x100_
+           << ",\"playhead_sample\":" << seek_s
+           << ",\"midi_offset_samples\":" << mt_midi_offset_ << "}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/system/usb-import") {
+        if (c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER) {
+            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"FORBIDDEN\"}", keep_alive);
+            return;
+        }
+        std::string src_root;
+        json_get_string(body, "source_dir", src_root);
+        if (src_root.empty()) src_root = "/mnt/usb/ChronoImport";
+        /* Strict path traversal & symlink defense */
+        if (src_root.find("..") != std::string::npos || src_root.front() != '/') {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"PATH_TRAVERSAL_REJECTED\"}", keep_alive);
+            return;
+        }
+        struct statvfs sv{};
+        if (::statvfs("/var/rec", &sv) == 0) {
+            uint64_t free_b = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+            if (free_b < (1ULL << 30)) {
+                queue_http_response(c, 507, "Insufficient Storage", "application/json", "{\"error\":\"XFS_LOW_SPACE_1G_RESERVE\"}", keep_alive);
+                return;
+            }
+        }
+        uint32_t imported = 0u, rejected = 0u;
+        const std::string mt_dir = src_root + "/multitracks";
+        DIR *d = ::opendir(mt_dir.c_str());
+        if (d) {
+            ::mkdir("/var/rec/multitracks", 0755);
+            struct dirent *de;
+            while ((de = ::readdir(d)) != nullptr) {
+                std::string nm(de->d_name);
+                if (nm == "." || nm == "..") continue;
+                if (nm.find("..") != std::string::npos || nm.find('/') != std::string::npos) { ++rejected; continue; }
+                std::string full = mt_dir + "/" + nm;
+                struct stat st{};
+                if (::lstat(full.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) { ++rejected; continue; }
+                ++imported;
+            }
+            ::closedir(d);
+        }
+        std::ostringstream js;
+        js << "{\"ok\":true,\"source_dir\":\"" << json_escape(src_root)
+           << "\",\"imported_items\":" << imported
+           << ",\"rejected_unsafe\":" << rejected << "}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
 

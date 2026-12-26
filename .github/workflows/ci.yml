@@ -60,6 +60,10 @@ jobs:
           "$B/bin/test_server_bg_auto_updater"
 
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+              -I/work/include /work/tests/test_ulac_smf_sequencer_and_chase.cpp -o "$B/bin/test_ulac_smf_sequencer_and_chase"
+          "$B/bin/test_ulac_smf_sequencer_and_chase"
+
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
               -I/work/include /work/tests/test_drm_cyrillic_font.cpp -o "$B/bin/test_drm_cyrillic_font"
           "$B/bin/test_drm_cyrillic_font"
 
