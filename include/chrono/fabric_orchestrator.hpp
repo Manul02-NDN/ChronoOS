@@ -96,6 +96,7 @@ public:
         sb.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
         sb.devices.push_back({ 0u, static_cast<uint8_t>(DeviceKind::PhysicalAlsa), 64u, 64u, true, true, -120.0, "Stagebox ALSA Direct MMAP", "alsa-mmap" });
         sb.devices.push_back({ 1u, static_cast<uint8_t>(DeviceKind::VirtualSystemShm), 256u, 256u, true, false, -120.0, "Virtual Soundcheck & 512x512 Matrix", "chrono-rt" });
+        sb.devices.push_back({ 2u, static_cast<uint8_t>(DeviceKind::VirtualSystemShm), 0u, 32u, true, false, -120.0, "ChronoIEM Phone 1..16 (L/R)", "chrono-iem-wifi" });
         sb.midi_ports.push_back({ 0u, true,  true,  false, "Xeon USB-MIDI 0..15" });
         sb.midi_ports.push_back({ 1u, false, true,  true,  "Xeon 256-Voice ECC RAM Synth (Inst 1..16)" });
         sb.midi_ports.push_back({ 2u, true,  false, false, "Xeon Server SMF (.mid) Sequencer Out" });
@@ -117,19 +118,19 @@ public:
         auto it = nodes_.find(stagebox_id_);
         if (it == nodes_.end()) return;
         it->second.last_seen_unix = static_cast<uint64_t>(std::time(nullptr));
-        /* Keep core devices 0 and 1, append live USB/PCIe ALSA cards as dev_id 2+ */
+        /* Keep core devices 0, 1, 2 (ALSA MMAP, Virtual Soundcheck, ChronoIEM 1..16), append live USB/PCIe ALSA cards as dev_id 3+ */
         std::vector<NodeDevice> rebuilt;
         for (const auto &d : it->second.devices) {
-            if (d.dev_id <= 1u) rebuilt.push_back(d);
+            if (d.dev_id <= 2u) rebuilt.push_back(d);
         }
-        uint8_t next_id = 2u;
+        uint8_t next_id = 3u;
         for (const auto &c : extra_cards) {
             if (next_id >= CHRONO_FABRIC_MAX_DEVS_PER_NODE) break;
             NodeDevice nd = c;
             nd.dev_id = next_id++;
             /* Preserve previous attach/primary state if same card name already existed */
             for (const auto &old : it->second.devices) {
-                if (old.dev_id >= 2u && old.name == nd.name) {
+                if (old.dev_id >= 3u && old.name == nd.name) {
                     nd.is_attached = old.is_attached;
                     nd.is_primary_out = old.is_primary_out;
                     break;

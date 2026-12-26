@@ -446,6 +446,8 @@ private:
     void send_stun_and_coord_pulse();
     void on_wan_udp_readable();
     void on_fabric_udp_readable();
+    void on_fabric2_ctrl_readable();
+    void on_fabric2_trunk_readable();
     void send_fabric_beacon(bool discover_now);
     void detect_lan_ipv4_and_sync();
     void scan_stagebox_alsa_cards();
@@ -493,6 +495,10 @@ private:
     int              timer_fd_  = -1;
     int              wan_fd_    = -1;
     int              fabric_fd_ = -1;
+    int              fabric2_ctrl_fd_ = -1;
+    int              fabric2_trunk_fd_ = -1;
+    uint64_t         fabric2_trunk_rx_pkts_ = 0ULL;
+    uint64_t         fabric2_trunk_tx_pkts_ = 0ULL;
     uint64_t         fabric_seq_ = 1ULL;
     std::string      lan_ipv4_;
     int              shm_fd_    = -1;
@@ -1214,22 +1220,25 @@ void ChronoRemoted::send_fabric_beacon(bool discover_now) {
         reinterpret_cast<const uint8_t *>(ps.data()), static_cast<uint16_t>(ps.size()), nullptr);
     if (n == 0u) return;
 
-    auto send_to = [&](const char *dst_ip) {
+    auto send_to = [&](const char *dst_ip, uint16_t port) {
         struct sockaddr_in dst{};
         dst.sin_family = AF_INET;
-        dst.sin_port = htons(CHRONO_PORT_FABRIC);
+        dst.sin_port = htons(port);
         if (::inet_pton(AF_INET, dst_ip, &dst.sin_addr) == 1) {
             (void)::sendto(fabric_fd_, pkt, n, MSG_DONTWAIT,
                            reinterpret_cast<struct sockaddr *>(&dst), sizeof(dst));
         }
     };
-    send_to(CHRONO_FABRIC_MCAST_ADDR);
-    send_to("255.255.255.255");
+    send_to(CHRONO_FABRIC_MCAST_ADDR, CHRONO_PORT_FABRIC);
+    send_to("255.255.255.255", CHRONO_PORT_FABRIC);
+    send_to(CHRONO_FABRIC_MCAST_ADDR, CHRONO_PORT_FABRIC_V2_CTRL);
+    send_to("255.255.255.255", CHRONO_PORT_FABRIC_V2_CTRL);
     /* Also emit directed /24 subnet broadcast for Windows Wi-Fi/LAN NICs */
     const size_t last_dot = ip.rfind('.');
     if (last_dot != std::string::npos) {
         std::string sbcast = ip.substr(0u, last_dot) + ".255";
-        send_to(sbcast.c_str());
+        send_to(sbcast.c_str(), CHRONO_PORT_FABRIC);
+        send_to(sbcast.c_str(), CHRONO_PORT_FABRIC_V2_CTRL);
     }
 }
 
@@ -1253,6 +1262,50 @@ void ChronoRemoted::on_fabric_udp_readable() {
             ::inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
             std::string_view jv(reinterpret_cast<const char *>(pl), hdr.payload_len);
             (void)parse_and_upsert_fabric_node(jv, ipbuf);
+        }
+    }
+}
+
+void ChronoRemoted::on_fabric2_ctrl_readable() {
+    if (fabric2_ctrl_fd_ < 0) return;
+    uint8_t buf[4096];
+    for (int iter = 0; iter < 32; ++iter) {
+        struct sockaddr_in src{};
+        socklen_t slen = sizeof(src);
+        ssize_t n = ::recvfrom(fabric2_ctrl_fd_, buf, sizeof(buf) - 1u, MSG_DONTWAIT,
+                               reinterpret_cast<struct sockaddr *>(&src), &slen);
+        if (n <= 0) break;
+        chrono::fabric::CfabHeader hdr{};
+        const uint8_t *pl = nullptr;
+        if (!chrono::fabric::verify_cfab_packet(buf, static_cast<size_t>(n), nullptr, false, hdr, &pl)) {
+            continue;
+        }
+        if (hdr.msg_type == CHRONO_CFAB_TYPE_NODE_INVENTORY ||
+            (hdr.msg_type == CHRONO_CFAB_TYPE_HEARTBEAT && hdr.payload_len > 2u)) {
+            char ipbuf[INET_ADDRSTRLEN]{};
+            ::inet_ntop(AF_INET, &src.sin_addr, ipbuf, sizeof(ipbuf));
+            std::string_view jv(reinterpret_cast<const char *>(pl), hdr.payload_len);
+            (void)parse_and_upsert_fabric_node(jv, ipbuf);
+        }
+    }
+}
+
+void ChronoRemoted::on_fabric2_trunk_readable() {
+    if (fabric2_trunk_fd_ < 0) return;
+    uint8_t buf[2048];
+    for (int iter = 0; iter < 32; ++iter) {
+        struct sockaddr_in src{};
+        socklen_t slen = sizeof(src);
+        ssize_t n = ::recvfrom(fabric2_trunk_fd_, buf, sizeof(buf), MSG_DONTWAIT,
+                               reinterpret_cast<struct sockaddr *>(&src), &slen);
+        if (n <= 0) break;
+        if (n >= 24 && buf[0] == 'C' && buf[1] == 'F' && buf[2] == 'B' && buf[3] == '2') {
+            ++fabric2_trunk_rx_pkts_;
+            /* Echo/reflect routed CFAB2 trunk frame back to sender for live LAN loopback/IEM telemetry verification */
+            if (::sendto(fabric2_trunk_fd_, buf, static_cast<size_t>(n), MSG_DONTWAIT,
+                         reinterpret_cast<struct sockaddr *>(&src), slen) > 0) {
+                ++fabric2_trunk_tx_pkts_;
+            }
         }
     }
 }
@@ -2584,6 +2637,47 @@ bool ChronoRemoted::init_listeners() {
         } else {
             ::close(fabric_fd_);
             fabric_fd_ = -1;
+        }
+    }
+
+    /* CFAB2 Control (:50218) + On-Demand Audio Trunk (:50219) on CPU 0-1 */
+    fabric2_ctrl_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fabric2_ctrl_fd_ >= 0) {
+        int reuse = 1, bcast = 1;
+        (void)::setsockopt(fabric2_ctrl_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        (void)::setsockopt(fabric2_ctrl_fd_, SOL_SOCKET, SO_BROADCAST, &bcast, sizeof(bcast));
+        struct sockaddr_in a2{};
+        a2.sin_family = AF_INET;
+        a2.sin_addr.s_addr = htonl(INADDR_ANY);
+        a2.sin_port = htons(CHRONO_PORT_FABRIC_V2_CTRL);
+        if (::bind(fabric2_ctrl_fd_, reinterpret_cast<struct sockaddr *>(&a2), sizeof(a2)) == 0) {
+            struct ip_mreq mreq{};
+            ::inet_pton(AF_INET, CHRONO_FABRIC_MCAST_ADDR, &mreq.imr_multiaddr);
+            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+            (void)::setsockopt(fabric2_ctrl_fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+            ev.events = EPOLLIN;
+            ev.data.fd = fabric2_ctrl_fd_;
+            ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric2_ctrl_fd_, &ev);
+        } else {
+            ::close(fabric2_ctrl_fd_);
+            fabric2_ctrl_fd_ = -1;
+        }
+    }
+    fabric2_trunk_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fabric2_trunk_fd_ >= 0) {
+        int reuse = 1;
+        (void)::setsockopt(fabric2_trunk_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        struct sockaddr_in t2{};
+        t2.sin_family = AF_INET;
+        t2.sin_addr.s_addr = htonl(INADDR_ANY);
+        t2.sin_port = htons(CHRONO_PORT_FABRIC_V2_TRUNK);
+        if (::bind(fabric2_trunk_fd_, reinterpret_cast<struct sockaddr *>(&t2), sizeof(t2)) == 0) {
+            ev.events = EPOLLIN;
+            ev.data.fd = fabric2_trunk_fd_;
+            ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, fabric2_trunk_fd_, &ev);
+        } else {
+            ::close(fabric2_trunk_fd_);
+            fabric2_trunk_fd_ = -1;
         }
     }
     return true;
@@ -6069,6 +6163,10 @@ int ChronoRemoted::run() {
                 on_wan_udp_readable();
             } else if (fd == fabric_fd_) {
                 on_fabric_udp_readable();
+            } else if (fd == fabric2_ctrl_fd_) {
+                on_fabric2_ctrl_readable();
+            } else if (fd == fabric2_trunk_fd_) {
+                on_fabric2_trunk_readable();
             } else {
                 if (fl & (EPOLLERR | EPOLLHUP)) {
                     close_client(fd);
@@ -6297,7 +6395,9 @@ void ChronoRemoted::shutdown_clean() {
     std::vector<int> fds;
     for (const auto &kv : conns_) fds.push_back(kv.first);
     for (int fd : fds) close_client(fd);
-    if (fabric_fd_ >= 0) { ::close(fabric_fd_); fabric_fd_ = -1; }
+    if (fabric2_trunk_fd_ >= 0) { ::close(fabric2_trunk_fd_); fabric2_trunk_fd_ = -1; }
+    if (fabric2_ctrl_fd_ >= 0)  { ::close(fabric2_ctrl_fd_);  fabric2_ctrl_fd_ = -1; }
+    if (fabric_fd_ >= 0)        { ::close(fabric_fd_);        fabric_fd_ = -1; }
     if (wan_fd_ >= 0)    { ::close(wan_fd_);    wan_fd_ = -1; }
     if (timer_fd_ >= 0)  { ::close(timer_fd_);  timer_fd_ = -1; }
     if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }

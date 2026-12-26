@@ -157,7 +157,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <div class="brand">
     <div class="logo">~</div>
     <div>
-      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.2.2</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
+      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.3.0</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
       <div class="brand-sub"><span class="ws-led" id="wsPulseDot"></span><span id="liveSummary">Онлайн • 48 кГц • RT &lt; 10 мкс • Очікування підключення</span></div>
     </div>
   </div>

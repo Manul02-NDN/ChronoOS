@@ -13,6 +13,8 @@
 #include <stdint.h>
 
 #define CHRONO_PORT_FABRIC              50217U
+#define CHRONO_PORT_FABRIC_V2_CTRL      50218U
+#define CHRONO_PORT_FABRIC_V2_TRUNK     50219U
 #define CHRONO_FABRIC_MCAST_ADDR        "239.255.50.200"
 #define CHRONO_CFAB_MAGIC_0             'C'
 #define CHRONO_CFAB_MAGIC_1             'F'
