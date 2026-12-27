@@ -3305,8 +3305,10 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
     if (c.method == "GET" && c.path == "/api/v1/fabric/topology") {
+        ChronoAudioState ast{};
+        if (bus_) (void)chrono_audio_read(bus_, ast);
         queue_http_response(c, 200, "OK", "application/json",
-                            fabric_.to_json(fabric2_trunk_rx_pkts_, fabric2_trunk_tx_pkts_, frame_.audio.iem_active_mask),
+                            fabric_.to_json(fabric2_trunk_rx_pkts_, fabric2_trunk_tx_pkts_, ast.iem_active_mask),
                             keep_alive);
         return;
     }
@@ -4693,8 +4695,10 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
 
     /* ===================== Phase v1.6.0 Centralized LAN Audio Fabric (CFAB1 / CFAB2) ===================== */
     if (c.method == "GET" && c.path == "/api/v1/fabric/topology") {
+        ChronoAudioState ast{};
+        if (bus_) (void)chrono_audio_read(bus_, ast);
         queue_http_response(c, 200, "OK", "application/json",
-                            fabric_.to_json(fabric2_trunk_rx_pkts_, fabric2_trunk_tx_pkts_, frame_.audio.iem_active_mask),
+                            fabric_.to_json(fabric2_trunk_rx_pkts_, fabric2_trunk_tx_pkts_, ast.iem_active_mask),
                             keep_alive);
         return;
     }
