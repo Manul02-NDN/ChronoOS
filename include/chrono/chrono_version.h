@@ -7,9 +7,9 @@
 
 #define CHRONO_VERSION_MAJOR 2
 #define CHRONO_VERSION_MINOR 3
-#define CHRONO_VERSION_PATCH 0
+#define CHRONO_VERSION_PATCH 1
 
-#define CHRONO_VERSION_SHORT "2.3.0"
-#define CHRONO_VERSION_FULL  "2.3.0-lan-fabric"
+#define CHRONO_VERSION_SHORT "2.3.1"
+#define CHRONO_VERSION_FULL  "2.3.1-carbon-rt"
 
 #endif /* CHRONO_VERSION_H */

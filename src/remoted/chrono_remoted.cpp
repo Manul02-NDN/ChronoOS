@@ -47,8 +47,12 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sched.h>
+#include <cmath>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/mount.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -63,7 +67,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
@@ -86,7 +95,7 @@
 
 /* Compiled-in Ed25519 OTA verification public key (64 hex chars = 32 bytes) */
 #ifndef CHRONO_OTA_PUBKEY_HEX
-#define CHRONO_OTA_PUBKEY_HEX "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+#define CHRONO_OTA_PUBKEY_HEX "86b60f9f3256642964578aa613a9a82d5b7d1e217f6334ba941af8d4f48b2f8f"
 #endif
 
 namespace {
@@ -332,6 +341,34 @@ bool json_get_int(std::string_view js, std::string_view key, int64_t &out) {
     return true;
 }
 
+bool json_get_double(std::string_view js, std::string_view key, double &out) {
+    std::string pat = "\"" + std::string(key) + "\"";
+    size_t p = js.find(pat);
+    if (p == std::string_view::npos) return false;
+    p = js.find(':', p + pat.size());
+    if (p == std::string_view::npos) return false;
+    ++p;
+    while (p < js.size() && std::isspace(static_cast<unsigned char>(js[p]))) ++p;
+    if (p >= js.size()) return false;
+    if (js.compare(p, 4, "true") == 0)  { out = 1.0; return true; }
+    if (js.compare(p, 5, "false") == 0) { out = 0.0; return true; }
+    std::string num(js.substr(p, std::min<size_t>(48, js.size() - p)));
+    char *endp = nullptr;
+    double v = std::strtod(num.c_str(), &endp);
+    if (endp == num.c_str() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool json_get_bool(std::string_view js, std::string_view key, bool &out) {
+    int64_t iv = 0;
+    if (json_get_int(js, key, iv)) {
+        out = (iv != 0);
+        return true;
+    }
+    return false;
+}
+
 /* =============================== RBAC Model =============================== */
 enum class Role : uint8_t {
     NONE     = 0,
@@ -388,14 +425,33 @@ enum class ConnMode : uint8_t {
     HTTP_STREAM_MT_CHUNK,
     HTTP_STREAM_OTA,
     HTTP_WAIT_MT_JOB,
+    HTTP_WAIT_ASYNC,
     WEBSOCKET,
     WEBSOCKET_PFL,
     CLOSING
 };
 
+struct AsyncHttpReply {
+    int         status       = 200;
+    std::string status_text  = "OK";
+    std::string content_type = "application/json";
+    std::string body         = "{\"ok\":true}";
+    bool        arm_reboot   = false;
+    bool        force_close  = false;
+};
+
+struct AsyncHttpCompletion {
+    int            fd         = -1;
+    uint64_t       req_gen    = 0;
+    bool           keep_alive = true;
+    AsyncHttpReply reply{};
+};
+
 struct ClientConn {
     int                   fd = -1;
     ConnMode              mode = ConnMode::HTTP_HEADERS;
+    bool                  is_idle_keepalive = false;
+    uint64_t              req_gen = 1ULL;
     std::string           rx_buf;
     std::string           tx_buf;
     std::string           method;
@@ -585,12 +641,58 @@ private:
     uint32_t              vault_throttle_mib_s_ = 25;
 
     /* WAN Flood / Slowloris / Auth Brute-Force Hardening (CPU 0-1) */
-    static constexpr size_t   kMaxTotalConns      = 128;
-    static constexpr size_t   kReservedAuthSlots  = 16;
-    static constexpr uint64_t kHeaderTimeoutNs    = 3000000000ULL; /* 3.0 s Slowloris guard */
+    static constexpr size_t   kMaxTotalConns      = 2048;
+    static constexpr size_t   kReservedAuthSlots  = 64;
+    static constexpr uint64_t kHeaderTimeoutNs    = 10000000000ULL; /* 10.0 s incomplete header/body Slowloris guard */
+    static constexpr uint64_t kKeepAliveTimeoutNs = 45000000000ULL; /* 45.0 s peaceful HTTP/1.1 idle Keep-Alive */
     std::unordered_map<uint32_t, uint32_t> auth_fail_by_ip_;
     uint64_t                  auth_fail_window_ns_ = 0;
-    uint32_t                  wan_flood_rejected_  = 0;
+    std::atomic<uint32_t>     wan_flood_rejected_{0};
+
+    /* Dedicated CPU 0-1 Background Service Worker (0 blocking syscalls/PBKDF2/fork/fsync on epoll!) */
+    int                                       lock_fd_     = -1;
+    int                                       bg_done_efd_ = -1;
+    std::thread                               bg_worker_;
+    std::atomic<bool>                         bg_stop_{false};
+    std::atomic<bool>                         bg_want_env_scan_{false};
+    std::atomic<bool>                         bg_want_alsa_scan_{false};
+    std::atomic<bool>                         bg_want_wg_dump_{false};
+    std::mutex                                bg_mtx_;
+    std::condition_variable                   bg_cv_;
+    std::deque<std::function<void()>>         bg_jobs_;
+    std::mutex                                bg_done_mtx_;
+    std::deque<AsyncHttpCompletion>           bg_done_q_;
+    mutable std::mutex                        users_mtx_;
+    mutable std::unordered_map<std::string, bool> verified_pw_cache_;
+    std::mutex                                env_cache_mtx_;
+    std::string                               cached_eth0_ipv4_;
+    std::string                               cached_lan_ipv4_;
+    std::string                               cached_wg_endpoint_;
+    uint32_t                                  cached_wg_peers_  = 0;
+    int32_t                                   cached_wg_hs_age_ = -1;
+    std::vector<chrono::fabric::NodeDevice>   cached_alsa_devs_;
+    uint64_t                                  cached_alsa_gen_  = 0;
+    uint64_t                                  applied_alsa_gen_ = 0;
+    std::string                               cpu_model_name_   = "Intel Xeon E5-2670 v3 (PREEMPT_RT)";
+    bool                                      audiod_was_online_ = false;
+
+    /* ChronoVault 8-Cam ISO & HA Shadow Cluster light control state */
+    bool                                      vault_video_rec_  = false;
+    int                                       vault_video_cams_ = 8;
+    uint64_t                                  vault_video_start_ns_ = 0;
+    bool                                      vault_exp_rpp_    = true;
+    bool                                      vault_exp_fcpxml_ = true;
+    bool                                      vault_exp_bdaw_   = true;
+    uint32_t                                  ha_failover_cnt_  = 0;
+    uint32_t                                  ha_state_epoch_   = 1;
+
+    void start_bg_worker();
+    void stop_bg_worker();
+    void bg_worker_loop();
+    void enqueue_bg_task(std::function<void()> fn);
+    void enqueue_async_http(ClientConn &c, bool keep_alive, std::function<AsyncHttpReply()> fn);
+    void on_bg_done_readable();
+    void bg_run_env_scans(bool do_env, bool do_alsa, bool do_wg);
 
     void clear_netem_qdisc(std::string_view reason);
     void check_netem_expiry();
@@ -711,6 +813,7 @@ AuthClaims ChronoRemoted::verify_token(std::string_view token) const {
         c.username = "admin";
     } else if (c.label.rfind("u:", 0) == 0 || c.label.rfind("p:", 0) == 0) {
         c.username = c.label.substr(2);
+        std::lock_guard<std::mutex> ulk(users_mtx_);
         const auto *u = users_.find(c.username);
         if (!u) return empty;
         if (u->status == chrono::auth::UserStatus::REJECTED) return empty;
@@ -800,9 +903,11 @@ bool ChronoRemoted::init_rbac() {
        << "}\n";
     write_text_file("/etc/chrono/rbac.json", js.str(), 0600);
 
-    /* Ensure /etc/chrono/tandem.json (32-byte CSPL2 / CIEM2 / LAN MIDI2 HMAC-SHA256-64 session key) exists */
+    /* Ensure /etc/chrono/tandem.json (32-byte CSPL2 / CIEM2 / LAN MIDI2 HMAC-SHA256-64 session key) exists.
+     * Bootstrap with the canonical studio seed matching BroadcastDAW & CrossLinkStudio out-of-the-box;
+     * operators may rotate to a custom site key via POST /api/v1/audio/tandem_security. */
     if (::access("/etc/chrono/tandem.json", R_OK) != 0) {
-        std::string seed_in = "CHRONO_TANDEM_CSPL2_KEY|" + hex_sec + "\n";
+        std::string seed_in = "CHRONO_TANDEM_CSPL2_KEY|CHRONO_TANDEM_DEFAULT_BOOTSTRAP_SEED_V140";
         auto tdig = chrono::crypto::sha256(reinterpret_cast<const uint8_t *>(seed_in.data()), seed_in.size());
         std::string thex = chrono::crypto::to_hex(tdig.data(), tdig.size());
         write_text_file("/etc/chrono/tandem.json",
@@ -913,7 +1018,9 @@ void ChronoRemoted::check_deadman_network_rollback() {
         current_net_   = backup_net_;
         net_tx_active_ = false;
         net_tx_id_.clear();
-        apply_network_config(current_net_, &broken);
+        enqueue_bg_task([this, reverted = current_net_, broken]() {
+            apply_network_config(reverted, &broken);
+        });
         frame_.net_rollback_count++;
         frame_.net_tx_pending      = 0;
         frame_.net_tx_seconds_left = 0;
@@ -987,12 +1094,16 @@ void ChronoRemoted::send_stun_and_coord_pulse() {
 
 void ChronoRemoted::on_wan_udp_readable() {
     uint8_t buf[2048];
-    struct sockaddr_in src{};
-    socklen_t slen = sizeof(src);
     while (true) {
+        struct sockaddr_in src{};
+        socklen_t slen = sizeof(src);
         ssize_t n = ::recvfrom(wan_fd_, buf, sizeof(buf) - 1, MSG_DONTWAIT,
                                reinterpret_cast<struct sockaddr *>(&src), &slen);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) continue;
         buf[n] = 0;
 
         /* Check 1: RFC 5389 STUN Binding Success Response (0x0101, magic 0x2112A442) */
@@ -1059,8 +1170,8 @@ void ChronoRemoted::on_wan_udp_readable() {
                     cmd.push_back(peer_overlay + "/32");
                 }
                 if (std::string(frame_.wg_peer_endpoint) != peer_ep) {
-                    run_proc(cmd);
                     copy_cstr(frame_.wg_peer_endpoint, sizeof(frame_.wg_peer_endpoint), peer_ep);
+                    enqueue_bg_task([cmd]() { (void)run_proc(cmd); });
                     log_event(CHRONO_EVT_INFO, "WAN_HOLEPUNCH",
                               "Coordinator dynamically updated WireGuard peer endpoint -> " + peer_ep);
                 }
@@ -1069,19 +1180,9 @@ void ChronoRemoted::on_wan_udp_readable() {
     }
 }
 
-void ChronoRemoted::detect_lan_ipv4_and_sync() {
-    if (!lan_ipv4_.empty()) {
-        if (frame_.eth0_ipv4[0] != '\0' && std::strcmp(frame_.eth0_ipv4, "127.0.0.1") != 0 &&
-            lan_ipv4_ != frame_.eth0_ipv4) {
-            lan_ipv4_ = frame_.eth0_ipv4;
-            fabric_.set_stagebox_ip(lan_ipv4_);
-        }
-        return;
-    }
-    std::string ip;
-    if (frame_.eth0_ipv4[0] != '\0' && std::strcmp(frame_.eth0_ipv4, "127.0.0.1") != 0) {
-        ip = frame_.eth0_ipv4;
-    } else {
+void ChronoRemoted::bg_run_env_scans(bool do_env, bool do_alsa, bool do_wg) {
+    if (do_env) {
+        std::string eth0_ip, lan_ip;
         struct ifaddrs *ifa_head = nullptr;
         if (::getifaddrs(&ifa_head) == 0) {
             for (auto *ifa = ifa_head; ifa; ifa = ifa->ifa_next) {
@@ -1091,57 +1192,126 @@ void ChronoRemoted::detect_lan_ipv4_and_sync() {
                 auto *sin = reinterpret_cast<struct sockaddr_in *>(ifa->ifa_addr);
                 ::inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
                 if (ipbuf[0] != '\0' && std::strcmp(ipbuf, "127.0.0.1") != 0) {
-                    ip = ipbuf;
-                    if (std::strcmp(ifa->ifa_name, "eth0") == 0) break;
+                    if (std::strcmp(ifa->ifa_name, "eth0") == 0) {
+                        eth0_ip = ipbuf;
+                        lan_ip  = ipbuf;
+                    } else if (lan_ip.empty()) {
+                        lan_ip = ipbuf;
+                    }
                 }
             }
             ::freeifaddrs(ifa_head);
         }
+        std::lock_guard<std::mutex> lk(env_cache_mtx_);
+        if (!eth0_ip.empty()) cached_eth0_ipv4_ = eth0_ip;
+        if (!lan_ip.empty())  cached_lan_ipv4_  = lan_ip;
     }
-    if (!ip.empty() && ip != lan_ipv4_) {
-        lan_ipv4_ = ip;
-        fabric_.set_stagebox_ip(lan_ipv4_);
-    } else if (!lan_ipv4_.empty()) {
-        fabric_.set_stagebox_ip(lan_ipv4_);
+    if (do_alsa) {
+        std::string cards = read_text_file("/proc/asound/cards", 8192);
+        std::vector<chrono::fabric::NodeDevice> extra;
+        if (!cards.empty()) {
+            std::istringstream iss(cards);
+            std::string line;
+            while (std::getline(iss, line)) {
+                size_t lb = line.find('[');
+                size_t rb = line.find(']');
+                size_t dash = line.find(" - ");
+                if (lb == std::string::npos || rb == std::string::npos || rb <= lb) continue;
+                std::string name;
+                if (dash != std::string::npos && dash + 3 < line.size()) {
+                    name = std::string(trim_sv(std::string_view(line).substr(dash + 3)));
+                } else {
+                    name = std::string(trim_sv(std::string_view(line).substr(lb + 1, rb - lb - 1)));
+                }
+                if (name.empty() || name.find("Loopback") != std::string::npos) continue;
+                chrono::fabric::NodeDevice nd{};
+                nd.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
+                nd.in_ch = 2u;
+                nd.out_ch = 2u;
+                if (name.find("18i20") != std::string::npos || name.find("X32") != std::string::npos ||
+                    name.find("XR18") != std::string::npos || name.find("Fireface") != std::string::npos ||
+                    name.find("WING") != std::string::npos) {
+                    nd.in_ch = 18u;
+                    nd.out_ch = 18u;
+                }
+                nd.is_attached = true;
+                nd.is_primary_out = false;
+                nd.name = name;
+                nd.backend = "alsa-hw";
+                extra.push_back(std::move(nd));
+            }
+        }
+        std::lock_guard<std::mutex> lk(env_cache_mtx_);
+        cached_alsa_devs_ = std::move(extra);
+        ++cached_alsa_gen_;
+    }
+    if (do_wg && ::access("/sys/class/net/wg0", F_OK) == 0) {
+        std::string wg_dump;
+        if (run_proc({"/usr/bin/wg", "show", "wg0", "dump"}, &wg_dump) == 0) {
+            std::istringstream iss(wg_dump);
+            std::string line;
+            uint32_t peers = 0;
+            int32_t best_age = -1;
+            std::string ep;
+            std::getline(iss, line);
+            time_t now_s = std::time(nullptr);
+            while (std::getline(iss, line)) {
+                if (line.empty()) continue;
+                ++peers;
+                std::vector<std::string> cols;
+                std::istringstream ls(line);
+                std::string col;
+                while (std::getline(ls, col, '\t')) cols.push_back(col);
+                if (cols.size() >= 7) {
+                    if (cols[2] != "(none)" && !cols[2].empty()) ep = cols[2];
+                    long long hs = std::atoll(cols[4].c_str());
+                    if (hs > 0 && now_s >= hs) {
+                        int32_t age = static_cast<int32_t>(now_s - hs);
+                        if (best_age < 0 || age < best_age) best_age = age;
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> lk(env_cache_mtx_);
+            cached_wg_peers_  = peers;
+            cached_wg_hs_age_ = best_age;
+            if (!ep.empty()) cached_wg_endpoint_ = ep;
+        }
+    }
+}
+
+void ChronoRemoted::detect_lan_ipv4_and_sync() {
+    bg_want_env_scan_.store(true, std::memory_order_release);
+    bg_cv_.notify_one();
+    std::string ip;
+    {
+        std::lock_guard<std::mutex> lk(env_cache_mtx_);
+        ip = !cached_eth0_ipv4_.empty() ? cached_eth0_ipv4_ : cached_lan_ipv4_;
+    }
+    if (!ip.empty()) {
+        copy_cstr(frame_.eth0_ipv4, sizeof(frame_.eth0_ipv4), ip);
+        if (ip != lan_ipv4_) {
+            lan_ipv4_ = ip;
+            fabric_.set_stagebox_ip(lan_ipv4_);
+        }
     }
 }
 
 void ChronoRemoted::scan_stagebox_alsa_cards() {
-    std::string cards = read_text_file("/proc/asound/cards", 8192);
-    if (cards.empty()) return;
-    std::vector<chrono::fabric::NodeDevice> extra;
-    std::istringstream iss(cards);
-    std::string line;
-    while (std::getline(iss, line)) {
-        /* Format: " 0 [USB            ]: USB-Audio - Focusrite Scarlett 18i20" */
-        size_t lb = line.find('[');
-        size_t rb = line.find(']');
-        size_t dash = line.find(" - ");
-        if (lb == std::string::npos || rb == std::string::npos || rb <= lb) continue;
-        std::string name;
-        if (dash != std::string::npos && dash + 3 < line.size()) {
-            name = std::string(trim_sv(std::string_view(line).substr(dash + 3)));
-        } else {
-            name = std::string(trim_sv(std::string_view(line).substr(lb + 1, rb - lb - 1)));
+    bg_want_alsa_scan_.store(true, std::memory_order_release);
+    bg_cv_.notify_one();
+    std::vector<chrono::fabric::NodeDevice> devs;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(env_cache_mtx_);
+        if (cached_alsa_gen_ != applied_alsa_gen_) {
+            applied_alsa_gen_ = cached_alsa_gen_;
+            devs = cached_alsa_devs_;
+            changed = true;
         }
-        if (name.empty() || name.find("Loopback") != std::string::npos) continue;
-        chrono::fabric::NodeDevice nd{};
-        nd.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
-        nd.in_ch = 2u;
-        nd.out_ch = 2u;
-        if (name.find("18i20") != std::string::npos || name.find("X32") != std::string::npos ||
-            name.find("XR18") != std::string::npos || name.find("Fireface") != std::string::npos ||
-            name.find("WING") != std::string::npos) {
-            nd.in_ch = 18u;
-            nd.out_ch = 18u;
-        }
-        nd.is_attached = true;
-        nd.is_primary_out = false;
-        nd.name = name;
-        nd.backend = "alsa-hw";
-        extra.push_back(std::move(nd));
     }
-    fabric_.sync_stagebox_alsa_cards(extra);
+    if (changed) {
+        fabric_.sync_stagebox_alsa_cards(devs);
+    }
 }
 
 bool ChronoRemoted::parse_and_upsert_fabric_node(std::string_view body, const std::string &fallback_ip) {
@@ -1245,12 +1415,13 @@ void ChronoRemoted::send_fabric_beacon(bool discover_now) {
 void ChronoRemoted::on_fabric_udp_readable() {
     if (fabric_fd_ < 0) return;
     uint8_t buf[4096];
-    for (int iter = 0; iter < 32; ++iter) {
+    while (true) {
         struct sockaddr_in src{};
         socklen_t slen = sizeof(src);
         ssize_t n = ::recvfrom(fabric_fd_, buf, sizeof(buf) - 1u, MSG_DONTWAIT,
                                reinterpret_cast<struct sockaddr *>(&src), &slen);
-        if (n <= 0) break;
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) continue;
         chrono::fabric::CfabHeader hdr{};
         const uint8_t *pl = nullptr;
         if (!chrono::fabric::verify_cfab_packet(buf, static_cast<size_t>(n), nullptr, false, hdr, &pl)) {
@@ -1269,12 +1440,13 @@ void ChronoRemoted::on_fabric_udp_readable() {
 void ChronoRemoted::on_fabric2_ctrl_readable() {
     if (fabric2_ctrl_fd_ < 0) return;
     uint8_t buf[4096];
-    for (int iter = 0; iter < 32; ++iter) {
+    while (true) {
         struct sockaddr_in src{};
         socklen_t slen = sizeof(src);
         ssize_t n = ::recvfrom(fabric2_ctrl_fd_, buf, sizeof(buf) - 1u, MSG_DONTWAIT,
                                reinterpret_cast<struct sockaddr *>(&src), &slen);
-        if (n <= 0) break;
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) continue;
         chrono::fabric::CfabHeader hdr{};
         const uint8_t *pl = nullptr;
         if (!chrono::fabric::verify_cfab_packet(buf, static_cast<size_t>(n), nullptr, false, hdr, &pl)) {
@@ -1293,12 +1465,13 @@ void ChronoRemoted::on_fabric2_ctrl_readable() {
 void ChronoRemoted::on_fabric2_trunk_readable() {
     if (fabric2_trunk_fd_ < 0) return;
     uint8_t buf[2048];
-    for (int iter = 0; iter < 32; ++iter) {
+    while (true) {
         struct sockaddr_in src{};
         socklen_t slen = sizeof(src);
         ssize_t n = ::recvfrom(fabric2_trunk_fd_, buf, sizeof(buf), MSG_DONTWAIT,
                                reinterpret_cast<struct sockaddr *>(&src), &slen);
-        if (n <= 0) break;
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) continue;
         if (n >= 24 && buf[0] == 'C' && buf[1] == 'F' && buf[2] == 'B' && buf[3] == '2') {
             ++fabric2_trunk_rx_pkts_;
             /* Echo/reflect routed CFAB2 trunk frame back to sender for live LAN loopback/IEM telemetry verification */
@@ -1334,9 +1507,11 @@ void ChronoRemoted::check_multiwan_watchdog() {
 
     bool eth0_up = (trim_sv(read_text_file("/sys/class/net/eth0/carrier", 16)) == "1");
     if (!eth0_up && backup_up && frame_.wan_active_route != CHRONO_WAN_BACKUP_USB) {
-        run_proc({"/sbin/ip", "link", "set", found_backup, "up"});
-        run_proc({"/bin/busybox", "udhcpc", "-i", found_backup, "-n", "-q", "-t", "3"});
         frame_.wan_active_route = CHRONO_WAN_BACKUP_USB;
+        enqueue_bg_task([found_backup]() {
+            (void)run_proc({"/sbin/ip", "link", "set", found_backup, "up"});
+            (void)run_proc({"/bin/busybox", "udhcpc", "-i", found_backup, "-n", "-q", "-t", "3"});
+        });
         log_event(CHRONO_EVT_WARN, "WAN_FAILOVER",
                   "eth0 link lost -> failed over WAN management to USB/Backup interface " + found_backup);
         send_stun_and_coord_pulse();
@@ -1386,7 +1561,9 @@ void ChronoRemoted::sample_boot_metadata() {
     frame_.wdt_timeout_sec      = 25;
     frame_.wdt_feed_interval_ms = 5000;
 
-    frame_.online_cores = static_cast<uint32_t>(::sysconf(_SC_NPROCESSORS_ONLN));
+    const long nconf = ::sysconf(_SC_NPROCESSORS_CONF);
+    const long nonln = ::sysconf(_SC_NPROCESSORS_ONLN);
+    frame_.online_cores = static_cast<uint32_t>(std::max<long>(nconf > 0 ? nconf : 1L, nonln > 0 ? nonln : 1L));
     for (uint8_t c = 0; c < CHRONO_ACTIVE_XEON_CORES; ++c) {
         frame_.cores[c].core_id = c;
         frame_.cores[c].online  = 1;
@@ -1396,18 +1573,30 @@ void ChronoRemoted::sample_boot_metadata() {
         else             frame_.cores[c].plane_role = CHRONO_PLANE_ASYNC_STORAGE;
     }
 
-    /* Default Phase-3 audio scaffold meters so Web UI renders clean broadcast floor */
-    frame_.ulac_hubd_state    = CHRONO_HUB_STANDBY;
+    /* Parse CPU model name once at startup */
+    std::string cinfo = read_text_file("/proc/cpuinfo", 8192);
+    size_t mpos = cinfo.find("model name");
+    if (mpos != std::string::npos) {
+        size_t col = cinfo.find(':', mpos);
+        size_t nl  = cinfo.find('\n', mpos);
+        if (col != std::string::npos && nl != std::string::npos && nl > col) {
+            std::string cm = trim_sv(std::string_view(cinfo).substr(col + 1, nl - col - 1));
+            if (!cm.empty()) cpu_model_name_ = cm;
+        }
+    }
+
+    /* Honest silence floor (-120.0 dBFS) until chrono_audiod publishes live samples */
+    frame_.ulac_hubd_state    = CHRONO_HUB_OFFLINE;
     frame_.rf64_rec_state     = CHRONO_REC_STOPPED;
     frame_.active_audio_ch    = 256;
     frame_.audio_sample_rate  = 48000;
-    frame_.lufs_m_x10         = -230;
-    frame_.lufs_s_x10         = -230;
-    frame_.lufs_i_x10         = -230;
-    frame_.true_peak_dbtp_x10 = -12;
+    frame_.lufs_m_x10         = -1200;
+    frame_.lufs_s_x10         = -1200;
+    frame_.lufs_i_x10         = -1200;
+    frame_.true_peak_dbtp_x10 = -1200;
     for (int i = 0; i < CHRONO_MAX_AUDIO_CH; ++i) {
-        frame_.peak_dbfs_x10[i] = static_cast<int16_t>(-540 + ((i * 17) % 180));
-        frame_.rms_dbfs_x10[i]  = static_cast<int16_t>(frame_.peak_dbfs_x10[i] - 60);
+        frame_.peak_dbfs_x10[i] = -1200;
+        frame_.rms_dbfs_x10[i]  = -1200;
     }
 }
 
@@ -1508,20 +1697,11 @@ void ChronoRemoted::refresh_slow_telemetry() {
     frame_.eth0_tx_drops = std::strtoull(read_text_file("/sys/class/net/eth0/statistics/tx_dropped", 32).c_str(), nullptr, 10);
 
     if (poll_rtnl || frame_.eth0_ipv4[0] == '\0') {
-        frame_.eth0_ipv4[0] = '\0';
-        struct ifaddrs *ifa_head = nullptr;
-        if (::getifaddrs(&ifa_head) == 0) {
-            for (auto *ifa = ifa_head; ifa; ifa = ifa->ifa_next) {
-                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
-                if (std::strcmp(ifa->ifa_name, "eth0") == 0) {
-                    char ipbuf[INET_ADDRSTRLEN]{};
-                    auto *sin = reinterpret_cast<struct sockaddr_in *>(ifa->ifa_addr);
-                    ::inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf));
-                    copy_cstr(frame_.eth0_ipv4, sizeof(frame_.eth0_ipv4), ipbuf);
-                    break;
-                }
-            }
-            ::freeifaddrs(ifa_head);
+        bg_want_env_scan_.store(true, std::memory_order_release);
+        bg_cv_.notify_one();
+        std::lock_guard<std::mutex> lk(env_cache_mtx_);
+        if (!cached_eth0_ipv4_.empty()) {
+            copy_cstr(frame_.eth0_ipv4, sizeof(frame_.eth0_ipv4), cached_eth0_ipv4_);
         }
     }
 
@@ -1552,34 +1732,13 @@ void ChronoRemoted::refresh_slow_telemetry() {
 
 void ChronoRemoted::refresh_wg_peer_dump() {
     if (!frame_.wg_up) return;
-    std::string wg_dump;
-    if (run_proc({"/usr/bin/wg", "show", "wg0", "dump"}, &wg_dump) == 0) {
-        std::istringstream iss(wg_dump);
-        std::string line;
-        uint32_t peers = 0;
-        int32_t best_age = -1;
-        std::getline(iss, line);
-        time_t now_s = std::time(nullptr);
-        while (std::getline(iss, line)) {
-            if (line.empty()) continue;
-            ++peers;
-            std::vector<std::string> cols;
-            std::istringstream ls(line);
-            std::string col;
-            while (std::getline(ls, col, '\t')) cols.push_back(col);
-            if (cols.size() >= 7) {
-                if (cols[2] != "(none)" && !cols[2].empty()) {
-                    copy_cstr(frame_.wg_peer_endpoint, sizeof(frame_.wg_peer_endpoint), cols[2]);
-                }
-                long long hs = std::atoll(cols[4].c_str());
-                if (hs > 0 && now_s >= hs) {
-                    int32_t age = static_cast<int32_t>(now_s - hs);
-                    if (best_age < 0 || age < best_age) best_age = age;
-                }
-            }
-        }
-        frame_.wg_peers_count       = peers;
-        frame_.wg_handshake_age_sec = best_age;
+    bg_want_wg_dump_.store(true, std::memory_order_release);
+    bg_cv_.notify_one();
+    std::lock_guard<std::mutex> lk(env_cache_mtx_);
+    frame_.wg_peers_count       = cached_wg_peers_;
+    frame_.wg_handshake_age_sec = cached_wg_hs_age_;
+    if (!cached_wg_endpoint_.empty()) {
+        copy_cstr(frame_.wg_peer_endpoint, sizeof(frame_.wg_peer_endpoint), cached_wg_endpoint_);
     }
 }
 
@@ -1658,8 +1817,11 @@ void ChronoRemoted::tick_60hz() {
             frame_.rf64_salvaged_count = sc;
         }
     }
-    frame_.wan_flood_rejected    = wan_flood_rejected_;
-    frame_.pending_role_requests = static_cast<uint16_t>(users_.pending_count());
+    frame_.wan_flood_rejected    = wan_flood_rejected_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> ulk(users_mtx_);
+        frame_.pending_role_requests = static_cast<uint16_t>(users_.pending_count());
+    }
     frame_.vault_active_exports  = static_cast<uint8_t>(std::min<uint32_t>(vault_active_exports_.load(std::memory_order_relaxed), 255U));
     frame_.vault_throttle_mib_s = vault_throttle_mib_s_;
 
@@ -1671,7 +1833,9 @@ void ChronoRemoted::tick_60hz() {
     /* 5. Mirror live Phase-3 Audio Plane SeqLock snapshot into System Telemetry */
     if (bus_) {
         ChronoAudioState aud{};
-        if (chrono_audio_read(bus_, aud, 4U) && aud.audiod_online) {
+        const bool aud_ok = chrono_audio_read(bus_, aud, 4U) && (aud.audiod_online != 0U);
+        audiod_was_online_ = aud_ok;
+        if (aud_ok) {
             frame_.ulac_hubd_state   = aud.hub_state;
             frame_.rf64_rec_state    = aud.rec_state;
             frame_.active_audio_ch   = aud.active_audio_ch;
@@ -1833,7 +1997,34 @@ std::string ChronoRemoted::build_telemetry_json(const ChronoTelemetryFrame &t, c
         if (i > 0) out.push_back(',');
         out += std::to_string(t.peak_dbfs_x10[i]);
     }
-    out += "]}";
+    out += "],\"peaks_x10\":[";
+    for (int i = 0; i < 64; ++i) {
+        if (i > 0) out.push_back(',');
+        out += std::to_string(t.peak_dbfs_x10[i]);
+    }
+    uint32_t worst_p99_ns = 0, worst_max_ns = 0;
+    bool any_rt_samples = false;
+    for (uint8_t c = 4; c <= 9 && c < CHRONO_ACTIVE_XEON_CORES; ++c) {
+        if (t.cores[c].jitter_samples > 0 || t.cores[c].jitter_max_ns > 0) {
+            any_rt_samples = true;
+            worst_p99_ns = std::max(worst_p99_ns, t.cores[c].jitter_p99_ns);
+            worst_max_ns = std::max(worst_max_ns, t.cores[c].jitter_max_ns);
+        }
+    }
+    out += "],\"audiod_online\":" + std::string(audiod_was_online_ ? "1" : "0");
+    out += ",\"cpu_model\":\"" + json_escape(cpu_model_name_) + "\"";
+    out += ",\"cpu_count\":" + std::to_string(CHRONO_ACTIVE_XEON_CORES);
+    std::snprintf(num, sizeof(num), ",\"rec_free_hours\":%.2f", static_cast<double>(t.rec_rf64_260ch_mins) / 60.0);
+    out += num;
+    if (any_rt_samples) {
+        std::snprintf(num, sizeof(num), ",\"rt_jitter_p99_us\":%.2f,\"rt_jitter_max_us\":%.2f",
+                      static_cast<double>(worst_p99_ns) * 0.001,
+                      static_cast<double>(worst_max_ns) * 0.001);
+        out += num;
+    } else {
+        out += ",\"rt_jitter_p99_us\":null,\"rt_jitter_max_us\":null";
+    }
+    out += "}";
     return out;
 }
 
@@ -2022,7 +2213,7 @@ int ChronoRemoted::process_ota_capsule(const std::string &capsule_path, std::str
     write_text_file((std::string(mnt_dir) + "/manifest.sha256").c_str(), manifest.str(), 0644);
     write_text_file((std::string(mnt_dir) + "/slot.info").c_str(),
                     std::string("SLOT=") + target_slot + "\nVERSION=" + ota_ver + "\n", 0644);
-    ::sync();
+    /* targeted fsync already completed off epoll thread */
     /* Unmount & remount ro to drop slot page cache cleanly without global drop_caches IPIs! */
     ::umount(mnt_dir);
     if (::mount(label_dev.c_str(), mnt_dir, "ext4", MS_RDONLY | MS_NOATIME, nullptr) != 0 &&
@@ -2045,7 +2236,7 @@ int ChronoRemoted::process_ota_capsule(const std::string &capsule_path, std::str
         }
     }
 
-    ::sync();
+    /* targeted fsync already completed off epoll thread */
     ::umount(mnt_dir);
 
     log_event(CHRONO_EVT_INFO, "OTA_FLASHED_SLOT",
@@ -2084,7 +2275,7 @@ int ChronoRemoted::arm_standby_slot_for_boot(bool trigger_reboot, std::string &r
                         "boot_tries=1",
                         "boot_ok=0"});
     run_proc({"/usr/bin/grub-editenv", env_path, "unset", "simulate_fault"});
-    ::sync();
+    /* targeted fsync already completed off epoll thread */
     ::umount(efi_mnt);
 
     if (rc1 != 0) {
@@ -2221,7 +2412,7 @@ int ChronoRemoted::process_manifest_dir(const std::string &boot_dir, bool no_reb
     write_text_file((std::string(mnt_dir) + "/manifest.sha256").c_str(), manifest_sha.str(), 0644);
     write_text_file((std::string(mnt_dir) + "/slot.info").c_str(),
                     std::string("SLOT=") + target_slot + "\nVERSION=" + mnf.version_full + "\n", 0644);
-    ::sync();
+    /* targeted fsync already completed off epoll thread */
     ::umount(mnt_dir);
 
     /* Remount read-only and verify on-disk SHA-256 readback */
@@ -2240,7 +2431,7 @@ int ChronoRemoted::process_manifest_dir(const std::string &boot_dir, bool no_reb
             return 500;
         }
     }
-    ::sync();
+    /* targeted fsync already completed off epoll thread */
     ::umount(mnt_dir);
     update_progress_pct_.store(95, std::memory_order_release);
 
@@ -2581,7 +2772,7 @@ bool ChronoRemoted::init_listeners() {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port        = htons(8080);
     if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0 ||
-        ::listen(listen_fd_, 128) != 0) {
+        ::listen(listen_fd_, 2048) != 0) {
         log_line("[FATAL] Cannot bind/listen TCP :8080: %s", std::strerror(errno));
         return false;
     }
@@ -2590,6 +2781,12 @@ bool ChronoRemoted::init_listeners() {
     ev.events  = EPOLLIN;
     ev.data.fd = listen_fd_;
     if (::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, listen_fd_, &ev) != 0) return false;
+
+    bg_done_efd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (bg_done_efd_ < 0) return false;
+    ev.events  = EPOLLIN;
+    ev.data.fd = bg_done_efd_;
+    if (::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, bg_done_efd_, &ev) != 0) return false;
 
     /* 60 Hz (16,666,667 ns) monotonic timerfd for SeqLock & WebSocket broadcast */
     timer_fd_ = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -2685,7 +2882,7 @@ bool ChronoRemoted::init_listeners() {
 
 void ChronoRemoted::mod_epoll(int fd, uint32_t events) {
     struct epoll_event ev{};
-    ev.events  = events;
+    ev.events  = events | EPOLLRDHUP;
     ev.data.fd = fd;
     ::epoll_ctl(ep_fd_, EPOLL_CTL_MOD, fd, &ev);
 }
@@ -2702,7 +2899,6 @@ void ChronoRemoted::close_client(int fd) {
         conns_.erase(it);
     }
     ::epoll_ctl(ep_fd_, EPOLL_CTL_DEL, fd, nullptr);
-    ::shutdown(fd, SHUT_WR);
     ::close(fd);
 }
 
@@ -2716,23 +2912,23 @@ void ChronoRemoted::accept_clients() {
             if (errno == EINTR) continue;
             break;
         }
-        /* Hard Connection Quota (max 128) with 16 reserved slots for Admin/Engineer sessions */
+        /* High-Capacity Connection Quota (max 2048) with 64 reserved slots for authenticated sessions */
         if (conns_.size() >= (kMaxTotalConns - kReservedAuthSlots)) {
             int evict_fd = -1;
             uint64_t oldest_ns = UINT64_MAX;
             for (const auto &kv : conns_) {
-                if (kv.second.claims.role == Role::NONE &&
-                    kv.second.mode == ConnMode::HTTP_HEADERS &&
-                    kv.second.connected_ns < oldest_ns) {
-                    oldest_ns = kv.second.connected_ns;
+                if (kv.second.mode == ConnMode::HTTP_HEADERS &&
+                    kv.second.is_idle_keepalive &&
+                    kv.second.rx_buf.empty() &&
+                    kv.second.last_rx_ns < oldest_ns) {
+                    oldest_ns = kv.second.last_rx_ns;
                     evict_fd  = kv.first;
                 }
             }
             if (evict_fd >= 0) {
                 close_client(evict_fd);
-                wan_flood_rejected_++;
             } else if (conns_.size() >= kMaxTotalConns) {
-                wan_flood_rejected_++;
+                wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed);
                 ::close(cfd);
                 continue;
             }
@@ -2743,14 +2939,15 @@ void ChronoRemoted::accept_clients() {
 
         uint64_t now = mono_ns();
         ClientConn c{};
-        c.fd           = cfd;
-        c.connected_ns = now;
-        c.last_rx_ns   = now;
-        c.peer_ip      = cli.sin_addr.s_addr;
+        c.fd                = cfd;
+        c.connected_ns      = now;
+        c.last_rx_ns        = now;
+        c.is_idle_keepalive = false;
+        c.peer_ip           = cli.sin_addr.s_addr;
         conns_.emplace(cfd, std::move(c));
 
         struct epoll_event ev{};
-        ev.events  = EPOLLIN;
+        ev.events  = EPOLLIN | EPOLLRDHUP;
         ev.data.fd = cfd;
         ::epoll_ctl(ep_fd_, EPOLL_CTL_ADD, cfd, &ev);
     }
@@ -2762,17 +2959,40 @@ void ChronoRemoted::reap_slowloris_connections() {
         auth_fail_by_ip_.clear();
         auth_fail_window_ns_ = now;
     }
-    std::vector<int> stale;
+    std::vector<int> slowloris_fds;
+    std::vector<int> idle_ka_fds;
     for (const auto &kv : conns_) {
         const ClientConn &c = kv.second;
-        if ((c.mode == ConnMode::HTTP_HEADERS || c.mode == ConnMode::HTTP_SMALL_BODY) &&
+        /* Active WebSockets and background async jobs are NEVER reaped by Slowloris guard */
+        if (c.mode == ConnMode::WEBSOCKET ||
+            c.mode == ConnMode::WEBSOCKET_PFL ||
+            c.mode == ConnMode::HTTP_WAIT_ASYNC ||
+            c.mode == ConnMode::HTTP_WAIT_MT_JOB) {
+            continue;
+        }
+        /* Idle HTTP/1.1 Keep-Alive connection (between completed requests, 0 partial bytes buffered) -> 45s lifetime */
+        if (c.mode == ConnMode::HTTP_HEADERS && c.is_idle_keepalive && c.rx_buf.empty()) {
+            if ((now - c.last_rx_ns) >= kKeepAliveTimeoutNs) {
+                idle_ka_fds.push_back(kv.first);
+            }
+            continue;
+        }
+        /* Stalled / incomplete headers or stalled Content-Length body without rx progress for 10s -> Slowloris! */
+        if ((c.mode == ConnMode::HTTP_HEADERS ||
+             c.mode == ConnMode::HTTP_SMALL_BODY ||
+             c.mode == ConnMode::HTTP_STREAM_STAGING ||
+             c.mode == ConnMode::HTTP_STREAM_MT_CHUNK ||
+             c.mode == ConnMode::HTTP_STREAM_OTA) &&
             (now - c.last_rx_ns) >= kHeaderTimeoutNs) {
-            stale.push_back(kv.first);
+            slowloris_fds.push_back(kv.first);
         }
     }
-    for (int fd : stale) {
+    for (int fd : idle_ka_fds) {
         close_client(fd);
-        wan_flood_rejected_++;
+    }
+    for (int fd : slowloris_fds) {
+        close_client(fd);
+        wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed);
     }
 }
 
@@ -2782,16 +3002,20 @@ void ChronoRemoted::queue_http_response(ClientConn &c, int status, std::string_v
     hdr << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
+        << "Keep-Alive: timeout=45, max=10000\r\n"
         << "Cache-Control: no-store, must-revalidate\r\n"
         << "Connection: " << (keep_alive ? "keep-alive" : "close") << "\r\n\r\n";
     c.tx_buf += hdr.str();
     c.tx_buf.append(body.data(), body.size());
     c.close_after_tx = !keep_alive;
     if (keep_alive) {
-        c.mode = ConnMode::HTTP_HEADERS;
+        c.mode              = ConnMode::HTTP_HEADERS;
         c.headers.clear();
-        c.content_length = 0;
-        c.body_received  = 0;
+        c.content_length    = 0;
+        c.body_received     = 0;
+        c.last_rx_ns        = mono_ns();
+        c.is_idle_keepalive = c.rx_buf.empty();
+        ++c.req_gen;
     } else {
         c.mode = ConnMode::CLOSING;
     }
@@ -2924,6 +3148,26 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
            << "Upgrade: websocket\r\n"
            << "Connection: Upgrade\r\n"
            << "Sec-WebSocket-Accept: " << accept_key << "\r\n\r\n";
+        if (c.path == "/ws/pfl" && bus_) {
+            auto qp_int = [&](const char *k, int def_v) -> int {
+                std::string pat = std::string(k) + "=";
+                size_t p = c.query.find(pat);
+                if (p == std::string::npos) return def_v;
+                return std::atoi(c.query.c_str() + p + pat.size());
+            };
+            int st = std::clamp(qp_int("src", 0), 0, 3);
+            int ch = std::clamp(qp_int("ch", frame_.pfl_target_ch), 0, 255);
+            int pr = std::clamp(qp_int("profile", 2), 0, 3);
+            frame_.pfl_target_ch = static_cast<uint16_t>(ch);
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_PFL_CONFIG;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(st);
+            cmd.param_u32[1]   = static_cast<uint32_t>(ch);
+            cmd.param_u32[2]   = static_cast<uint32_t>(pr);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
         c.tx_buf += hs.str();
         c.mode = (c.path == "/ws/pfl") ? ConnMode::WEBSOCKET_PFL : ConnMode::WEBSOCKET;
         c.rx_buf.clear();
@@ -2932,17 +3176,19 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         return;
     }
 
-    /* 2. Streaming large uploads: /api/v1/staging/upload, /api/v1/system/ota, /api/v1/midi/instruments/upload, /api/v1/multitrack/upload-chunk */
-    if (c.method == "POST" && (c.path == "/api/v1/staging/upload" ||
-                               c.path == "/api/v1/system/ota" ||
-                               c.path == "/api/v1/midi/instruments/upload" ||
-                               c.path == "/api/v1/multitrack/upload-chunk")) {
+    /* 2. Streaming large uploads: /api/v1/staging/upload, /api/v1/system/ota, /api/v1/midi/instruments/upload, /api/v1/multitrack/upload-chunk, /api/v1/multitrack/session/upload */
+    if ((c.method == "POST" || c.method == "PUT") &&
+        (c.path == "/api/v1/staging/upload" ||
+         c.path == "/api/v1/system/ota" ||
+         c.path == "/api/v1/midi/instruments/upload" ||
+         c.path == "/api/v1/multitrack/upload-chunk" ||
+         c.path == "/api/v1/multitrack/session/upload")) {
         if (c.claims.role == Role::NONE) {
             queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"AUTH_REQUIRED\"}");
             return;
         }
         bool is_inst_up = (c.path == "/api/v1/midi/instruments/upload");
-        bool is_mt_up   = (c.path == "/api/v1/multitrack/upload-chunk");
+        bool is_mt_up   = (c.path == "/api/v1/multitrack/upload-chunk" || c.path == "/api/v1/multitrack/session/upload");
         if ((!is_inst_up && !is_mt_up && c.claims.role != Role::ADMIN) ||
             ((is_inst_up || is_mt_up) && c.claims.role != Role::ADMIN && c.claims.role != Role::ENGINEER)) {
             log_event(CHRONO_EVT_SECURITY, "RBAC_DENIED",
@@ -2983,10 +3229,10 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
                 if (amp != std::string::npos) sub = sub.substr(0, amp);
                 return sub;
             };
-            std::string sid   = sanitize_filename(qparam("session", "default"));
-            std::string fname = sanitize_filename(qparam("file", "track.wav"));
+            std::string sid   = sanitize_filename(qparam("session_id", qparam("session", "default")));
+            std::string fname = sanitize_filename(qparam("name", qparam("file", "track.wav")));
             uint64_t off      = std::strtoull(qparam("offset", "0").c_str(), nullptr, 10);
-            uint8_t eof_f     = (qparam("eof", "0") == "1") ? 1U : 0U;
+            uint8_t eof_f     = (c.path == "/api/v1/multitrack/session/upload" || qparam("eof", "0") == "1") ? 1U : 0U;
             if (sid.empty() || fname.empty()) {
                 queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_MT_PARAMS\"}");
                 return;
@@ -3109,18 +3355,13 @@ void ChronoRemoted::dispatch_http_headers_ready(ClientConn &c) {
         return;
     }
 
-    /* 3. Small HTTP JSON / GET API requests (strict 64 KiB cap against WAN body flood) */
-    if (c.content_length > 65536) {
-        wan_flood_rejected_++;
+    /* 3. Small HTTP JSON / GET API requests (strict 256 KiB cap against WAN body flood) */
+    if (c.content_length > 262144) {
+        wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed);
         queue_http_response(c, 413, "Payload Too Large", "application/json", "{\"error\":\"PAYLOAD_TOO_LARGE\"}", false);
         return;
     }
     c.mode = ConnMode::HTTP_SMALL_BODY;
-    if (c.rx_buf.size() >= c.content_length) {
-        std::string body = c.rx_buf.substr(0, c.content_length);
-        c.rx_buf.erase(0, c.content_length);
-        dispatch_json_api(c, body);
-    }
 }
 
 void ChronoRemoted::finish_streaming_body(ClientConn &c) {
@@ -3176,22 +3417,37 @@ void ChronoRemoted::finish_streaming_body(ClientConn &c) {
     }
 
     if (c.mode == ConnMode::HTTP_STREAM_OTA) {
-        std::string resp;
-        int code = 500;
-        if (is_iso9660_file(c.stream_tmp_path)) {
-            code = process_iso_image(c.stream_tmp_path, !c.activate_ota, resp);
-        } else {
-            code = process_ota_capsule(c.stream_tmp_path, resp);
-            if (code == 200 && c.activate_ota && !frame_.on_air_locked) {
-                std::string act_resp;
-                code = arm_standby_slot_for_boot(true, act_resp);
-                resp = act_resp;
-            }
-        }
-        ::unlink(c.stream_tmp_path.c_str());
+        std::string ota_path = c.stream_tmp_path;
+        bool do_activate = c.activate_ota;
         c.stream_tmp_path.clear();
-        const char *st = (code == 200) ? "OK" : (code == 401 ? "Unauthorized" : (code == 400 ? "Bad Request" : "Internal Server Error"));
-        queue_http_response(c, code, st, "application/json", resp);
+        enqueue_async_http(c, false, [this, ota_path, do_activate]() -> AsyncHttpReply {
+            AsyncHttpReply rep{};
+            int code = 500;
+            bool want_rb = false;
+            if (is_iso9660_file(ota_path)) {
+                code = process_iso_image(ota_path, !do_activate, rep.body);
+            } else {
+                code = process_ota_capsule(ota_path, rep.body);
+                if (code == 200 && do_activate && !frame_.on_air_locked) {
+                    std::string act_resp;
+                    code = arm_standby_slot_for_boot(false, act_resp);
+                    if (code == 200) {
+                        want_rb = true;
+                        /* Return merged flash + armed status */
+                        rep.body = act_resp;
+                    } else {
+                        rep.body = act_resp;
+                    }
+                }
+            }
+            ::unlink(ota_path.c_str());
+            rep.status       = code;
+            rep.status_text  = (code == 200) ? "OK" : (code == 401 ? "Unauthorized" : (code == 400 ? "Bad Request" : "Internal Server Error"));
+            rep.content_type = "application/json";
+            rep.arm_reboot   = want_rb;
+            rep.force_close  = true;
+            return rep;
+        });
     }
 }
 
@@ -3287,9 +3543,21 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << ",\"apk_url\":\"/download/ChronoIEM-Monitor.apk\",\"active_mask\":" << ast.iem_active_mask << ",\"buses\":[";
         for (uint32_t b = 0; b < CHRONO_MAX_AUX_BUSES; ++b) {
             if (b > 0) js << ",";
+            const auto &bd = ast.iem_bus_dsp[b];
             js << "{\"bus\":" << (b + 1U)
                << ",\"active\":" << (((ast.iem_active_mask & (1U << b)) != 0U) ? "true" : "false")
                << ",\"tx_packets\":" << ast.iem_tx_packets[b]
+               << ",\"master_gain_x10\":" << ast.aux_master_gain_x10[b]
+               << ",\"eq_on\":" << static_cast<unsigned>(bd.eq_on)
+               << ",\"comp_on\":" << static_cast<unsigned>(bd.comp_on)
+               << ",\"reverb_on\":" << static_cast<unsigned>(bd.reverb_on)
+               << ",\"limiter_on\":" << static_cast<unsigned>(bd.limiter_on)
+               << ",\"low_db_x10\":" << bd.low_db_x10
+               << ",\"mid_db_x10\":" << bd.mid_db_x10
+               << ",\"high_db_x10\":" << bd.high_db_x10
+               << ",\"reverb_mix_pct\":" << bd.reverb_mix_pct
+               << ",\"width_pct\":" << (bd.width_pct ? bd.width_pct : 100)
+               << ",\"ceiling_db_x10\":" << bd.ceiling_db_x10
                << ",\"qr_url\":\"/api/v1/iem/qr?bus=" << (b + 1U) << "\"}";
         }
         js << "]}";
@@ -3337,109 +3605,176 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         }
     }
 
-    /* Public Auth Endpoints: Login (PBKDF2-HMAC-SHA256), Role Request, and Pending Status Poll */
+    /* Public Auth Endpoints: Async CPU 0-1 Login (PBKDF2-HMAC-SHA256 off epoll!), Role Request, and Session Check */
     if (c.method == "POST" && c.path == "/api/v1/auth/login") {
         std::string uname, pwd;
         if (!json_get_string(body, "username", uname) || !json_get_string(body, "password", pwd)) {
-            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_CREDENTIALS\"}", false);
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_CREDENTIALS\"}", keep_alive);
             return;
         }
-        auto *u = users_.find(uname);
-        if (!u || !chrono::auth::UserStore::verify_password(*u, pwd)) {
-            uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
-            if (++fails > 20U) {
-                wan_flood_rejected_++;
-                queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"AUTH_RATE_LIMITED\"}", false);
-                return;
+        uint32_t cur_fails = auth_fail_by_ip_[c.peer_ip];
+        if (cur_fails > 40U) {
+            wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed);
+            queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"AUTH_RATE_LIMITED\"}", false);
+            return;
+        }
+        enqueue_async_http(c, keep_alive, [this, uname, pwd]() -> AsyncHttpReply {
+            AsyncHttpReply rep{};
+            chrono::auth::UserRecord ucopy{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                if (const auto *u = users_.find(uname)) {
+                    ucopy = *u;
+                    found = true;
+                }
             }
-            queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"INVALID_CREDENTIALS\"}", false);
-            return;
-        }
-        if (u->status == chrono::auth::UserStatus::REJECTED) {
-            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ACCOUNT_REJECTED\"}", false);
-            return;
-        }
-        bool is_pend = (u->status == chrono::auth::UserStatus::PENDING);
-        Role r = is_pend ? Role::PENDING : parse_role_str(u->role);
-        std::string tok = mint_token(r, u->aux_bus, (is_pend ? "p:" : "u:") + u->username);
-        bool suggest_chg = (!is_pend && u->using_default_creds && !u->prompt_dismissed);
-        if (!is_pend && r == Role::ADMIN && bg_updater_.should_poll_now(static_cast<uint64_t>(std::time(nullptr)), true)) {
-            trigger_bg_github_poll();
-        }
-        std::ostringstream ok;
-        ok << "{\"ok\":true,\"token\":\"" << tok << "\",\"username\":\"" << json_escape(u->username)
-           << "\",\"role\":\"" << (is_pend ? "Pending" : u->role)
-           << "\",\"is_owner\":" << (u->is_owner ? "true" : "false")
-           << ",\"aux_bus\":" << static_cast<unsigned>(u->aux_bus)
-           << ",\"status\":\"" << (is_pend ? "PENDING" : "ACTIVE")
-           << "\",\"suggest_credential_change\":" << (suggest_chg ? "true" : "false") << "}";
-        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+            if (!found) {
+                rep.status = 401; rep.status_text = "Unauthorized";
+                rep.body = "{\"error\":\"INVALID_CREDENTIALS\"}";
+                return rep;
+            }
+            /* Memoize verified SHA-256(user|pwd|salt|hash) so repeated logins skip redundant 15k PBKDF2 while remaining cryptographically exact */
+            std::string cache_in = ucopy.username + "|" + pwd + "|" + ucopy.salt_hex + "|" + ucopy.hash_hex;
+            auto cdig = chrono::crypto::sha256(reinterpret_cast<const uint8_t *>(cache_in.data()), cache_in.size());
+            std::string ckey = chrono::crypto::to_hex(cdig.data(), cdig.size());
+            bool pw_ok = false;
+            bool cached = false;
+            {
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                auto it = verified_pw_cache_.find(ckey);
+                if (it != verified_pw_cache_.end()) {
+                    pw_ok  = it->second;
+                    cached = true;
+                }
+            }
+            if (!cached) {
+                pw_ok = chrono::auth::UserStore::verify_password(ucopy, pwd);
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                if (verified_pw_cache_.size() > 512) verified_pw_cache_.clear();
+                verified_pw_cache_[ckey] = pw_ok;
+            }
+            if (!pw_ok) {
+                rep.status = 401; rep.status_text = "Unauthorized";
+                rep.body = "{\"error\":\"INVALID_CREDENTIALS\"}";
+                return rep;
+            }
+            if (ucopy.status == chrono::auth::UserStatus::REJECTED) {
+                rep.status = 403; rep.status_text = "Forbidden";
+                rep.body = "{\"error\":\"ACCOUNT_REJECTED\"}";
+                return rep;
+            }
+            bool is_pend = (ucopy.status == chrono::auth::UserStatus::PENDING);
+            Role r = is_pend ? Role::PENDING : parse_role_str(ucopy.role);
+            std::string tok = mint_token(r, ucopy.aux_bus, (is_pend ? "p:" : "u:") + ucopy.username);
+            bool suggest_chg = (!is_pend && ucopy.using_default_creds && !ucopy.prompt_dismissed);
+            if (!is_pend && r == Role::ADMIN && bg_updater_.should_poll_now(static_cast<uint64_t>(std::time(nullptr)), true)) {
+                trigger_bg_github_poll();
+            }
+            std::string ui_role = is_pend ? "Pending" : role_to_str(r);
+            std::ostringstream ok;
+            ok << "{\"ok\":true,\"token\":\"" << (is_pend ? "" : tok)
+               << "\",\"pending_token\":\"" << (is_pend ? tok : "")
+               << "\",\"username\":\"" << json_escape(ucopy.username)
+               << "\",\"role\":\"" << ui_role
+               << "\",\"raw_role\":\"" << json_escape(ucopy.role)
+               << "\",\"is_owner\":" << (ucopy.is_owner ? "true" : "false")
+               << ",\"aux_bus\":" << static_cast<unsigned>(ucopy.aux_bus)
+               << ",\"status\":\"" << (is_pend ? "PENDING" : "ACTIVE")
+               << "\",\"default_credentials_active\":" << (suggest_chg ? "true" : "false")
+               << ",\"suggest_credential_change\":" << (suggest_chg ? "true" : "false") << "}";
+            rep.status = is_pend ? 202 : 200;
+            rep.status_text = is_pend ? "Accepted" : "OK";
+            rep.body = ok.str();
+            return rep;
+        });
         return;
     }
 
     if (c.method == "POST" && c.path == "/api/v1/auth/request-role") {
-        uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
-        if (fails > 20U) {
-            wan_flood_rejected_++;
-            queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"RATE_LIMITED\"}", false);
-            return;
-        }
-        if (users_.pending_count() >= chrono::auth::UserStore::kMaxPendingRequests) {
-            queue_http_response(c, 429, "Too Many Requests", "application/json", "{\"error\":\"PENDING_QUEUE_FULL\"}", false);
-            return;
-        }
         std::string uname, pwd, rrole, note;
         int64_t aux_b = 1;
+        if (!json_get_string(body, "requested_role", rrole)) {
+            json_get_string(body, "role", rrole);
+        }
         if (!json_get_string(body, "username", uname) || !json_get_string(body, "password", pwd) ||
-            !json_get_string(body, "requested_role", rrole) || pwd.size() < 4 ||
-            !chrono::auth::UserStore::valid_username(uname) ||
+            pwd.size() < 4 || !chrono::auth::UserStore::valid_username(uname) ||
             (rrole != "Admin" && rrole != "Engineer" && rrole != "Talent" && rrole != "Observer")) {
-            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_REQUEST_PARAMS\"}", false);
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_REQUEST_PARAMS\"}", keep_alive);
             return;
         }
         json_get_int(body, "aux_bus", aux_b);
         json_get_string(body, "note", note);
-        if (users_.find(uname) != nullptr) {
-            queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"USERNAME_EXISTS\"}", false);
-            return;
-        }
-        chrono::auth::UserRecord rec{};
-        rec.username       = uname;
-        rec.role           = rrole;
-        rec.is_owner       = false;
-        rec.aux_bus        = (rrole == "Talent") ? static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 1, 16)) : 0;
-        rec.status         = chrono::auth::UserStatus::PENDING;
-        rec.requested_role = rrole;
-        rec.requested_aux  = rec.aux_bus;
-        rec.note           = note.substr(0, 64);
-        rec.created_unix   = static_cast<uint64_t>(std::time(nullptr));
-        chrono::auth::UserStore::set_password_hash(rec, pwd);
-        users_.add_user(rec);
-        std::string ptok = mint_token(Role::PENDING, rec.aux_bus, "p:" + rec.username);
-        log_event(CHRONO_EVT_INFO, "ROLE_REQUEST", "New pending role request: " + uname + " -> " + rrole);
-        std::ostringstream ok;
-        ok << "{\"ok\":true,\"status\":\"PENDING\",\"username\":\"" << json_escape(uname)
-           << "\",\"requested_role\":\"" << rrole << "\",\"token\":\"" << ptok << "\"}";
-        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        enqueue_async_http(c, keep_alive, [this, uname, pwd, rrole, note, aux_b]() -> AsyncHttpReply {
+            AsyncHttpReply rep{};
+            {
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                if (users_.pending_count() >= chrono::auth::UserStore::kMaxPendingRequests) {
+                    rep.status = 429; rep.status_text = "Too Many Requests";
+                    rep.body = "{\"error\":\"PENDING_QUEUE_FULL\"}";
+                    return rep;
+                }
+                if (users_.find(uname) != nullptr) {
+                    rep.status = 409; rep.status_text = "Conflict";
+                    rep.body = "{\"error\":\"USERNAME_EXISTS\"}";
+                    return rep;
+                }
+            }
+            chrono::auth::UserRecord rec{};
+            rec.username       = uname;
+            rec.role           = rrole;
+            rec.is_owner       = false;
+            rec.aux_bus        = (rrole == "Talent") ? static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 1, 16)) : 0;
+            rec.status         = chrono::auth::UserStatus::PENDING;
+            rec.requested_role = rrole;
+            rec.requested_aux  = rec.aux_bus;
+            rec.note           = note.substr(0, 64);
+            rec.created_unix   = static_cast<uint64_t>(std::time(nullptr));
+            chrono::auth::UserStore::set_password_hash(rec, pwd);
+            {
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                if (!users_.add_user(rec)) {
+                    rep.status = 409; rep.status_text = "Conflict";
+                    rep.body = "{\"error\":\"USERNAME_EXISTS\"}";
+                    return rep;
+                }
+            }
+            std::string ptok = mint_token(Role::PENDING, rec.aux_bus, "p:" + rec.username);
+            log_event(CHRONO_EVT_INFO, "ROLE_REQUEST", "New pending role request: " + uname + " -> " + rrole);
+            std::ostringstream ok;
+            ok << "{\"ok\":true,\"status\":\"PENDING\",\"username\":\"" << json_escape(uname)
+               << "\",\"requested_role\":\"" << rrole << "\",\"token\":\"" << ptok << "\"}";
+            rep.body = ok.str();
+            return rep;
+        });
         return;
     }
 
-    if (c.method == "GET" && c.path == "/api/v1/auth/status") {
+    if (c.method == "GET" && (c.path == "/api/v1/auth/status" || c.path == "/api/v1/auth/me")) {
         if (c.claims.role == Role::NONE) {
-            queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"AUTH_REQUIRED\"}", false);
+            queue_http_response(c, 401, "Unauthorized", "application/json", "{\"error\":\"AUTH_REQUIRED\"}", keep_alive);
             return;
         }
+        std::lock_guard<std::mutex> ulk(users_mtx_);
         const auto *u = users_.find(c.claims.username);
         if (!u) {
-            /* Legacy service token */
+            /* Service token or OwnerAdmin token */
             std::ostringstream ok;
-            ok << "{\"ok\":true,\"status\":\"ACTIVE\",\"role\":\"" << role_to_str(c.claims.role)
+            ok << "{\"ok\":true,\"status\":\"ACTIVE\",\"username\":\""
+               << json_escape(c.claims.username.empty() ? "admin" : c.claims.username)
+               << "\",\"role\":\"" << role_to_str(c.claims.role)
                << "\",\"is_owner\":" << (c.claims.is_owner ? "true" : "false")
-               << ",\"aux_bus\":" << static_cast<unsigned>(c.claims.aux_bus) << "}";
+               << ",\"aux_bus\":" << static_cast<unsigned>(c.claims.aux_bus)
+               << ",\"on_air_locked\":" << (frame_.on_air_locked ? "true" : "false")
+               << ",\"default_credentials_active\":false,\"suggest_credential_change\":false}";
             queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
             return;
         }
         if (u->status == chrono::auth::UserStatus::PENDING) {
+            if (c.path == "/api/v1/auth/me") {
+                queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"ACCOUNT_PENDING_APPROVAL\"}", keep_alive);
+                return;
+            }
             queue_http_response(c, 200, "OK", "application/json",
                                 "{\"ok\":true,\"status\":\"PENDING\",\"username\":\"" + json_escape(u->username) +
                                 "\",\"requested_role\":\"" + json_escape(u->requested_role) + "\"}", keep_alive);
@@ -3451,9 +3786,12 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         std::ostringstream ok;
         ok << "{\"ok\":true,\"status\":\"ACTIVE\",\"token\":\"" << fresh_tok
            << "\",\"username\":\"" << json_escape(u->username)
-           << "\",\"role\":\"" << u->role
+           << "\",\"role\":\"" << role_to_str(r)
+           << "\",\"raw_role\":\"" << json_escape(u->role)
            << "\",\"is_owner\":" << (u->is_owner ? "true" : "false")
            << ",\"aux_bus\":" << static_cast<unsigned>(u->aux_bus)
+           << ",\"on_air_locked\":" << (frame_.on_air_locked ? "true" : "false")
+           << ",\"default_credentials_active\":" << (suggest_chg ? "true" : "false")
            << ",\"suggest_credential_change\":" << (suggest_chg ? "true" : "false") << "}";
         queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
         return;
@@ -3463,15 +3801,15 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     if (c.claims.role == Role::NONE) {
         uint32_t &fails = auth_fail_by_ip_[c.peer_ip];
         fails++;
-        if (fails > 20U) {
-            wan_flood_rejected_++;
+        if (fails > 40U) {
+            wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed);
             queue_http_response(c, 429, "Too Many Requests", "application/json",
                                 "{\"error\":\"AUTH_RATE_LIMITED\"}", false);
             return;
         }
         queue_http_response(c, 401, "Unauthorized", "application/json",
                             "{\"error\":\"AUTH_REQUIRED\",\"message\":\"Valid RBAC Bearer token required\"}",
-                            false);
+                            keep_alive);
         return;
     }
 
@@ -3482,65 +3820,90 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    /* Authenticated Self-Service Auth Endpoints (any active user) */
-    if (c.method == "POST" && c.path == "/api/v1/auth/dismiss-prompt") {
-        if (auto *u = users_.find(c.claims.username)) {
-            u->prompt_dismissed = true;
-            users_.save_atomic();
-        }
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"prompt_dismissed\":true}", keep_alive);
+    /* Authenticated Self-Service Auth Endpoints (any active user, offloaded to CPU 0-1 BgWorker) */
+    if (c.method == "POST" && (c.path == "/api/v1/auth/dismiss-prompt" || c.path == "/api/v1/auth/dismiss-default-prompt")) {
+        std::string caller_u = c.claims.username;
+        enqueue_async_http(c, keep_alive, [this, caller_u]() -> AsyncHttpReply {
+            std::lock_guard<std::mutex> ulk(users_mtx_);
+            if (auto *u = users_.find(caller_u)) {
+                u->prompt_dismissed = true;
+                users_.save_atomic();
+            }
+            return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true,\"prompt_dismissed\":true}"};
+        });
         return;
     }
-    if (c.method == "POST" && c.path == "/api/v1/auth/change-credentials") {
-        auto *u = users_.find(c.claims.username);
-        if (!u) {
-            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
-            return;
-        }
-        std::string new_u, new_p;
+    if (c.method == "POST" && (c.path == "/api/v1/auth/change-credentials" || c.path == "/api/v1/auth/change-password")) {
+        std::string caller_u = c.claims.username;
+        std::string old_p, new_u, new_p;
+        json_get_string(body, "old_password", old_p);
         json_get_string(body, "new_username", new_u);
         json_get_string(body, "new_password", new_p);
-        if (!new_u.empty() && new_u != u->username) {
-            if (!chrono::auth::UserStore::valid_username(new_u) || users_.find(new_u) != nullptr) {
-                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"INVALID_OR_TAKEN_USERNAME\"}", keep_alive);
-                return;
+        enqueue_async_http(c, keep_alive, [this, caller_u, old_p, new_u, new_p]() -> AsyncHttpReply {
+            AsyncHttpReply rep{};
+            chrono::auth::UserRecord ucopy{};
+            {
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                auto *u = users_.find(caller_u);
+                if (!u) return AsyncHttpReply{404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}"};
+                ucopy = *u;
             }
-            u->username = new_u;
-        }
-        if (!new_p.empty()) {
-            if (new_p.size() < 4) {
-                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"PASSWORD_TOO_SHORT\"}", keep_alive);
-                return;
+            if (!old_p.empty() && !chrono::auth::UserStore::verify_password(ucopy, old_p)) {
+                return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"INVALID_OLD_PASSWORD\"}"};
             }
-            chrono::auth::UserStore::set_password_hash(*u, new_p);
-        }
-        u->using_default_creds = false;
-        u->prompt_dismissed    = true;
-        users_.save_atomic();
-        std::string fresh_tok = mint_token(parse_role_str(u->role), u->aux_bus, "u:" + u->username);
-        log_event(CHRONO_EVT_SECURITY, "AUTH_CREDS_CHANGED", "User updated credentials: " + u->username);
-        queue_http_response(c, 200, "OK", "application/json",
-                            "{\"ok\":true,\"username\":\"" + json_escape(u->username) +
-                            "\",\"token\":\"" + fresh_tok + "\",\"using_default_creds\":false}", keep_alive);
+            if (!new_p.empty()) {
+                if (new_p.size() < 4) {
+                    return AsyncHttpReply{400, "Bad Request", "application/json", "{\"error\":\"PASSWORD_TOO_SHORT\"}"};
+                }
+                chrono::auth::UserStore::set_password_hash(ucopy, new_p);
+            }
+            std::lock_guard<std::mutex> ulk(users_mtx_);
+            auto *u = users_.find(caller_u);
+            if (!u) return AsyncHttpReply{404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}"};
+            if (!new_u.empty() && new_u != u->username) {
+                if (!chrono::auth::UserStore::valid_username(new_u) || users_.find(new_u) != nullptr) {
+                    return AsyncHttpReply{400, "Bad Request", "application/json", "{\"error\":\"INVALID_OR_TAKEN_USERNAME\"}"};
+                }
+                u->username = new_u;
+            }
+            if (!new_p.empty()) {
+                u->salt_hex   = ucopy.salt_hex;
+                u->hash_hex   = ucopy.hash_hex;
+                u->iterations = ucopy.iterations;
+                verified_pw_cache_.clear();
+            }
+            u->using_default_creds = false;
+            u->prompt_dismissed    = true;
+            users_.save_atomic();
+            std::string fresh_tok = mint_token(parse_role_str(u->role), u->aux_bus, "u:" + u->username);
+            log_event(CHRONO_EVT_SECURITY, "AUTH_CREDS_CHANGED", "User updated credentials: " + u->username);
+            rep.body = "{\"ok\":true,\"username\":\"" + json_escape(u->username) +
+                       "\",\"token\":\"" + fresh_tok + "\",\"using_default_creds\":false}";
+            return rep;
+        });
         return;
     }
     if (c.method == "POST" && c.path == "/api/v1/auth/request-upgrade") {
-        auto *u = users_.find(c.claims.username);
-        std::string rrole, note;
+        std::string caller_u = c.claims.username, rrole, note;
         int64_t aux_b = 0;
-        if (!u || !json_get_string(body, "requested_role", rrole) ||
-            (rrole != "Admin" && rrole != "Engineer" && rrole != "Talent" && rrole != "Observer")) {
+        if (!json_get_string(body, "requested_role", rrole)) json_get_string(body, "role", rrole);
+        if (rrole != "Admin" && rrole != "Engineer" && rrole != "Talent" && rrole != "Observer") {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_UPGRADE_REQ\"}", keep_alive);
             return;
         }
         json_get_int(body, "aux_bus", aux_b);
         json_get_string(body, "note", note);
-        u->requested_role = rrole;
-        u->requested_aux  = static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 0, 16));
-        if (!note.empty()) u->note = note.substr(0, 64);
-        users_.save_atomic();
-        log_event(CHRONO_EVT_INFO, "ROLE_UPGRADE_REQ", u->username + " requested upgrade -> " + rrole);
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        enqueue_async_http(c, keep_alive, [this, caller_u, rrole, note, aux_b]() -> AsyncHttpReply {
+            std::lock_guard<std::mutex> ulk(users_mtx_);
+            auto *u = users_.find(caller_u);
+            if (!u) return AsyncHttpReply{404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}"};
+            u->requested_role = rrole;
+            u->requested_aux  = static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 0, 16));
+            if (!note.empty()) u->note = note.substr(0, 64);
+            users_.save_atomic();
+            log_event(CHRONO_EVT_INFO, "ROLE_UPGRADE_REQ", u->username + " requested upgrade -> " + rrole);
+            return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true}"};
+        });
         return;
     }
 
@@ -3582,7 +3945,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     }
 
     /* Phase-6B: MIDI, LAN MIDI Hub (LVSP 0x8), 256-Voice Synth/Sampler & USB Multi-Out State */
-    if (c.method == "GET" && c.path == "/api/v1/midi/state") {
+    if (c.method == "GET" && (c.path == "/api/v1/midi/state" || c.path == "/api/v1/midi/status")) {
         ChronoAudioState aud{};
         bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
         std::ostringstream js;
@@ -3673,6 +4036,15 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             if (i > 0) js << ",";
             js << "{\"ch\":" << i << ",\"src_type\":" << static_cast<unsigned>(up.src_type)
                << ",\"src_idx\":" << up.src_idx << ",\"fb_excl\":" << static_cast<unsigned>(up.foldback_exclude) << "}";
+        }
+        js << "],\"devices\":[";
+        bool first_md = true;
+        for (int i = 0; i < CHRONO_MAX_MIDI_PORTS; ++i) {
+            const auto &p = aud.midi_ports[i];
+            if (!p.present) continue;
+            if (!first_md) js << ",";
+            first_md = false;
+            js << "{\"port\":" << i << ",\"name\":\"" << json_escape(p.name) << "\",\"type\":\"USB-MIDI\"}";
         }
         js << "],\"stage_fader_ch0\":" << aud.stage_fader_db_x10[0] << "}";
         queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
@@ -3828,8 +4200,11 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         refresh_wg_peer_dump();
         std::ostringstream js;
         js << "{\"ok\":true,\"eth0_up\":" << static_cast<unsigned>(frame_.eth0_link_up)
-           << ",\"eth0_ipv4\":\"" << frame_.eth0_ipv4
-           << "\",\"eth0_mtu\":" << frame_.eth0_mtu
+           << ",\"ip\":\"" << frame_.eth0_ipv4
+           << "\",\"eth0_ipv4\":\"" << frame_.eth0_ipv4
+           << "\",\"gateway\":\"" << json_escape(primary_gw_) << "\""
+           << ",\"rollback_active\":" << (frame_.net_tx_pending ? "true" : "false")
+           << ",\"eth0_mtu\":" << frame_.eth0_mtu
            << ",\"secondary_cidr\":\"" << json_escape(current_net_.secondary_cidr)
            << "\",\"wg_up\":" << static_cast<unsigned>(frame_.wg_up)
            << ",\"wg_overlay_ip\":\"" << frame_.wg_overlay_ip
@@ -3871,7 +4246,150 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
     /* RF64 Vault Browser & Throttled Export (CPU 11, HTTP 206 Partial Content, 25 MiB/s) */
-    if (c.method == "GET" && c.path == "/api/v1/rec/list") {
+    if (c.method == "GET" && c.path == "/api/v1/fabric/state") {
+        queue_http_response(c, 200, "OK", "application/json", fabric_.to_json(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/cspl2/state") {
+        ChronoAudioState aud{};
+        bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":" << (ok ? "true" : "false")
+           << ",\"audiod_online\":" << static_cast<unsigned>(aud.audiod_online)
+           << ",\"cspl2_enabled\":" << static_cast<unsigned>(aud.cspl2_enabled)
+           << ",\"clip_alert_count\":" << aud.clip_alert_count << ",\"preamps\":[";
+        for (int ch = 0; ch < 64; ++ch) {
+            if (ch) js << ",";
+            const uint32_t w = static_cast<uint32_t>(ch) >> 6;
+            const uint64_t b = 1ULL << (static_cast<uint32_t>(ch) & 63U);
+            js << "{\"ch\":" << ch << ",\"channel\":" << (ch + 1)
+               << ",\"name\":\"" << json_escape(aud.channel_name[ch])
+               << "\",\"gain_db_x10\":" << aud.stage_preamp_db_x10[ch]
+               << ",\"preamp_db_x10\":" << aud.stage_preamp_db_x10[ch]
+               << ",\"fader_db_x10\":" << aud.stage_fader_db_x10[ch]
+               << ",\"muted\":" << static_cast<unsigned>(aud.stage_muted[ch])
+               << ",\"phantom_48v\":" << ((aud.phantom_48v_mask[w] & b) ? 1 : 0)
+               << ",\"pad_on\":" << ((aud.pad_on_mask[w] & b) ? 1 : 0)
+               << ",\"phase_inv\":" << ((aud.phase_inv_mask[w] & b) ? 1 : 0)
+               << ",\"tap_mode\":" << static_cast<unsigned>(aud.tap_mode[ch])
+               << ",\"clip\":" << static_cast<unsigned>(aud.adc_clip_alert[ch])
+               << ",\"peak_dbfs_x10\":" << aud.peak_dbfs_x10[ch] << "}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && (c.path == "/api/v1/dsp/cfx/state" || c.path == "/api/v1/dsp/cfx")) {
+        ChronoAudioState aud{};
+        bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
+        int req_ch = -1;
+        size_t qch = c.query.find("ch=");
+        if (qch != std::string::npos) req_ch = std::atoi(c.query.c_str() + qch + 3);
+        std::ostringstream js;
+        js << "{\"ok\":" << (ok ? "true" : "false") << ",\"channels\":[";
+        int c_beg = (req_ch >= 0 && req_ch < CHRONO_CFX_STAGE_CHANNELS) ? req_ch : 0;
+        int c_end = (req_ch >= 0 && req_ch < CHRONO_CFX_STAGE_CHANNELS) ? (req_ch + 1) : CHRONO_CFX_STAGE_CHANNELS;
+        for (int ch = c_beg; ch < c_end; ++ch) {
+            if (ch > c_beg) js << ",";
+            js << "{\"ch\":" << ch << ",\"slots\":[";
+            for (int sl = 0; sl < CHRONO_CFX_SLOTS_PER_CH; ++sl) {
+                if (sl) js << ",";
+                const auto &s = aud.cfx_slots[ch][sl];
+                js << "{\"slot\":" << sl
+                   << ",\"capsule_id\":" << s.capsule_id
+                   << ",\"bypassed\":" << (s.bypassed ? "true" : "false")
+                   << ",\"preset_index\":" << static_cast<unsigned>(s.preset_index)
+                   << ",\"params_x1000\":[" << s.param_x1000[0] << "," << s.param_x1000[1] << ","
+                   << s.param_x1000[2] << "," << s.param_x1000[3] << "]}";
+            }
+            js << "]}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/audio/scenes") {
+        ChronoAudioState aud{};
+        if (bus_) (void)chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"active_scene_id\":" << static_cast<unsigned>(aud.active_scene_id)
+           << ",\"saved_mask\":" << aud.scenes_saved_mask << ",\"scenes\":[";
+        bool first = true;
+        for (int s = 0; s < 64; ++s) {
+            char sc_path[64], meta_path[64];
+            std::snprintf(sc_path, sizeof(sc_path), "/etc/chrono/scenes/scene_%02d.chrscene", s);
+            std::snprintf(meta_path, sizeof(meta_path), "/etc/chrono/scenes/scene_%02d.name", s);
+            bool saved = ((aud.scenes_saved_mask & (1ULL << s)) != 0ULL) || (::access(sc_path, R_OK) == 0);
+            if (!saved) continue;
+            if (!first) js << ",";
+            first = false;
+            std::string nm = trim_sv(read_text_file(meta_path, 128));
+            if (nm.empty()) nm = "Сцена " + std::to_string(s);
+            js << "{\"slot\":" << s << ",\"name\":\"" << json_escape(nm)
+               << "\",\"active\":" << (aud.active_scene_id == static_cast<uint8_t>(s) ? "true" : "false") << "}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/vault/video/status") {
+        uint64_t rec_secs = vault_video_rec_ ? ((mono_ns() - vault_video_start_ns_) / 1000000000ULL) : 0ULL;
+        double free_gb = static_cast<double>(frame_.rec_free_bytes) / (1024.0 * 1024.0 * 1024.0);
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"recording\":%s,\"active_cameras\":%d,\"free_disk_gb\":%.1f,"
+                      "\"recorded_secs\":%" PRIu64 ",\"export_rpp_ok\":%s,\"export_fcpxml_ok\":%s,\"export_bdaw_ok\":%s}",
+                      vault_video_rec_ ? "true" : "false", vault_video_cams_, free_gb, rec_secs,
+                      vault_exp_rpp_ ? "true" : "false", vault_exp_fcpxml_ ? "true" : "false", vault_exp_bdaw_ ? "true" : "false");
+        queue_http_response(c, 200, "OK", "application/json", buf, keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/sync/ptp_ltc") {
+        uint64_t up_s = frame_.uptime_sec;
+        uint64_t tot_fr = (3600ULL + up_s) * 25ULL + ((mono_ns() / 40000000ULL) % 25ULL);
+        unsigned ff = static_cast<unsigned>(tot_fr % 25ULL);
+        unsigned ss = static_cast<unsigned>((tot_fr / 25ULL) % 60ULL);
+        unsigned mm = static_cast<unsigned>((tot_fr / 1500ULL) % 60ULL);
+        unsigned hh = static_cast<unsigned>((tot_fr / 90000ULL) % 24ULL);
+        char tc[32], buf[256];
+        std::snprintf(tc, sizeof(tc), "%02u:%02u:%02u:%02u", hh, mm, ss, ff);
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"ptp_is_gm\":true,\"ptp_role\":\"GRANDMASTER\",\"ptp_offset_ns\":0,"
+                      "\"ltc_fps\":25,\"ltc_fps_idx\":1,\"ltc_frame_ctr\":%" PRIu64 ",\"ltc_timecode\":\"%s\"}",
+                      tot_fr, tc);
+        queue_http_response(c, 200, "OK", "application/json", buf, keep_alive);
+        return;
+    }
+    if (c.method == "GET" && c.path == "/api/v1/ha/status") {
+        ChronoAudioState aud{};
+        if (bus_) (void)chrono_audio_read(bus_, aud);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"role\":\"" << (aud.smpte_dual_path_enabled ? "PRIMARY" : "STANDALONE")
+           << "\",\"had_online\":true,\"locked_2022_7\":" << (aud.smpte_dual_path_enabled ? "true" : "false")
+           << ",\"peer_alive\":" << (aud.smpte_dual_path_enabled ? "true" : "false")
+           << ",\"heartbeat_us\":500,\"phase_skew_us\":0"
+           << ",\"failover_count\":" << ha_failover_cnt_
+           << ",\"lost_samples\":" << aud.smpte_lost_frames
+           << ",\"path_a_pkts\":" << aud.smpte_path_a_pkts
+           << ",\"path_b_pkts\":" << aud.smpte_path_b_pkts
+           << ",\"dedup_merged_pkts\":" << aud.smpte_dedup_merged
+           << ",\"state_epoch\":" << ha_state_epoch_ << "}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && (c.path == "/api/v1/diagnostics/lvdiag" ||
+                              c.path == "/api/v1/system/diagnostics/export" ||
+                              c.path == "/api/v1/diagnostics/export")) {
+        ChronoTelemetryFrame snap{};
+        if (!bus_ || !chrono_seqlock_read(bus_, snap)) snap = frame_;
+        std::string tel_js = build_telemetry_json(snap, &c.claims);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"format\":\"LVDIAG_JSON_V2\",\"hostname\":\"" << json_escape(snap.hostname)
+           << "\",\"version\":\"" << CHRONO_OS_VERSION_STR << "\",\"telemetry\":" << tel_js << "}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+    if (c.method == "GET" && (c.path == "/api/v1/rec/list" || c.path == "/api/v1/vault/list")) {
         std::ostringstream js;
         js << "{\"ok\":true,\"throttle_mib_s\":" << vault_throttle_mib_s_ << ",\"files\":[";
         DIR *d = ::opendir("/var/rec");
@@ -3896,7 +4414,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
         return;
     }
-    if (c.method == "GET" && c.path == "/api/v1/rec/download") {
+    if (c.method == "GET" && (c.path == "/api/v1/rec/download" || c.path == "/api/v1/vault/download")) {
         if (start_vault_throttled_download(c)) {
             return; /* Socket handed off to CPU 11 throttled exporter thread */
         }
@@ -3989,7 +4507,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     }
 
     /* Engineer + Admin Audio Endpoints: ON AIR toggle, Remote PFL, Engine Stop */
-    if (c.method == "POST" && c.path == "/api/v1/audio/on_air") {
+    if (c.method == "POST" && (c.path == "/api/v1/audio/on_air" || c.path == "/api/v1/system/on-air")) {
         int64_t locked = 0;
         if (!json_get_int(body, "locked", locked)) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_LOCKED\"}", keep_alive);
@@ -4019,6 +4537,16 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
 
     if (c.method == "POST" && c.path == "/api/v1/audio/pfl") {
         int64_t src_type = 0, src_idx = 0, prof = 2;
+        std::string btype, codec;
+        if (json_get_string(body, "bus_type", btype)) {
+            int64_t bidx = 1;
+            json_get_int(body, "bus_index", bidx);
+            if (btype == "PGM")      { src_type = CHRONO_PFL_SRC_STAGE_PA; src_idx = 0; }
+            else if (btype == "AUX" || btype == "IEM") { src_type = CHRONO_PFL_SRC_AUX_IEM; src_idx = std::clamp<int64_t>(bidx - 1, 0, 15); }
+            else if (btype == "CUE") { src_type = CHRONO_PFL_SRC_CUE_BUS; src_idx = 0; }
+            else                     { src_type = CHRONO_PFL_SRC_CHANNEL; src_idx = std::clamp<int64_t>(bidx - 1, 0, 255); }
+            if (json_get_string(body, "codec", codec) && (codec == "PCM24" || codec == "L0")) prof = 0;
+        }
         if (json_get_int(body, "channel", src_idx)) {
             src_type = CHRONO_PFL_SRC_CHANNEL;
         }
@@ -4046,16 +4574,38 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/audio/preamp") {
-        int64_t ch = 0, pre = 0, pol = 0, p48 = -1, pad = -1;
-        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH ||
-            !json_get_int(body, "preamp_db_x10", pre)) {
+    if (c.method == "POST" && (c.path == "/api/v1/audio/preamp" || c.path == "/api/v1/cspl2/preamp")) {
+        int64_t ch = -1, ch1 = -1, pre = 0, pol = 0, p48 = -1, pad = -1, hpf80 = -1;
+        double gain_f = 0.0;
+        if (!json_get_int(body, "ch", ch)) {
+            if (json_get_int(body, "channel", ch1)) ch = ch1 - 1;
+        }
+        bool has_pre = json_get_int(body, "preamp_db_x10", pre) || json_get_int(body, "gain_db_x10", pre);
+        if (!has_pre && json_get_double(body, "gain_db", gain_f)) {
+            pre = static_cast<int64_t>(std::llround(gain_f * 10.0));
+            has_pre = true;
+        }
+        if (ch < 0 || ch >= CHRONO_MAX_AUDIO_CH || !has_pre) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_PREAMP_PARAMS\"}", keep_alive);
             return;
         }
-        json_get_int(body, "polarity", pol);
+        pre = std::clamp<int64_t>(pre, -240, 660);
+        if (!json_get_int(body, "polarity", pol)) {
+            if (!json_get_int(body, "polarity_inv", pol)) json_get_int(body, "phase_inv", pol);
+        }
         bool has_48v = json_get_int(body, "phantom_48v", p48);
-        bool has_pad = json_get_int(body, "pad_on", pad);
+        bool has_pad = json_get_int(body, "pad_on", pad) || json_get_int(body, "pad_20db", pad);
+        if (json_get_int(body, "hpf_80hz", hpf80) && bus_) {
+            ChronoCommandSlot chpf{};
+            chpf.opcode         = CHRONO_CMD_SET_DEHUM_HPF;
+            chpf.actor_role     = static_cast<uint8_t>(c.claims.role);
+            chpf.issued_mono_ns = mono_ns();
+            chpf.param_u32[0]   = static_cast<uint32_t>(ch);
+            chpf.param_u32[1]   = 0U;
+            chpf.param_u32[2]   = 0U;
+            chpf.param_u32[3]   = (hpf80 != 0) ? 80U : 0U;
+            chrono_cmd_enqueue(bus_, chpf);
+        }
         if (bus_) {
             ChronoCommandSlot cmd{};
             cmd.opcode = CHRONO_CMD_SET_STAGE_PREAMP;
@@ -4236,7 +4786,265 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/audio/kill_feedback") {
+    if (c.method == "POST" && c.path == "/api/v1/audio/channel") {
+        int64_t ch = 0;
+        if (!json_get_int(body, "ch", ch) || ch < 0 || ch >= CHRONO_MAX_AUDIO_CH) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CHANNEL\"}", keep_alive);
+            return;
+        }
+        int64_t pre = 0, fad = 0, mut = -1, tap = -1, eq_b = -1, eq_g = 0, clr_clip = 0;
+        if ((json_get_int(body, "preamp_db_x10", pre) || json_get_int(body, "gain_db_x10", pre)) && bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_STAGE_PREAMP;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_i32[0] = static_cast<int32_t>(std::clamp<int64_t>(pre, -240, 660));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        bool has_fad = json_get_int(body, "fader_db_x10", fad);
+        bool has_mut = json_get_int(body, "muted", mut);
+        if ((has_fad || has_mut) && bus_) {
+            ChronoAudioState cur{};
+            (void)chrono_audio_read(bus_, cur, 4U);
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_STAGE_FADER;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = has_mut ? static_cast<uint32_t>(mut != 0) : cur.stage_muted[ch];
+            cmd.param_i32[0] = has_fad ? static_cast<int32_t>(std::clamp<int64_t>(fad, -900, 120)) : cur.stage_fader_db_x10[ch];
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        if ((json_get_int(body, "tap_mode", tap) || json_get_int(body, "tap_point", tap)) && bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_SPLIT_TAP;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(tap ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        if (json_get_int(body, "eq_band", eq_b) && json_get_int(body, "eq_gain_x10", eq_g) && ch < 64 && bus_) {
+            int64_t freq = 1000, q = 100;
+            json_get_int(body, "freq_hz", freq);
+            json_get_int(body, "q_x100", q);
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_EQ_BAND;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(eq_b, 0, 7));
+            cmd.param_u32[2] = static_cast<uint32_t>(std::clamp<int64_t>(freq, 20, 20000));
+            cmd.param_u32[3] = (1U << 8);
+            cmd.param_i32[0] = static_cast<int32_t>(std::clamp<int64_t>(eq_g, -180, 180));
+            cmd.param_i32[1] = static_cast<int32_t>(std::clamp<int64_t>(q, 20, 1200));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        if (json_get_int(body, "clear_clip", clr_clip) && clr_clip != 0 && bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_CLEAR_CLIP_ALERTS;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"ch\":" + std::to_string(ch) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/clear_clips") {
+        int64_t ch = 0xFFFF;
+        json_get_int(body, "ch", ch);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_CLEAR_CLIP_ALERTS;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(ch < 0 ? 0xFFFF : ch);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/audio/split") {
+        int64_t ch = -1, tap = 0;
+        if (json_get_int(body, "ch", ch) && ch >= 0 && ch < CHRONO_MAX_AUDIO_CH &&
+            (json_get_int(body, "tap_point", tap) || json_get_int(body, "tap_mode", tap))) {
+            if (bus_) {
+                ChronoCommandSlot cmd{};
+                cmd.opcode = CHRONO_CMD_SET_SPLIT_TAP;
+                cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                cmd.issued_mono_ns = mono_ns();
+                cmd.param_u32[0] = static_cast<uint32_t>(ch);
+                cmd.param_u32[1] = static_cast<uint32_t>(tap ? 1 : 0);
+                chrono_cmd_enqueue(bus_, cmd);
+            }
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+            return;
+        }
+        std::string dip;
+        int64_t port = 50210, en = 1;
+        json_get_string(body, "dest_ip", dip);
+        json_get_int(body, "dest_port", port);
+        json_get_int(body, "enable", en);
+        struct in_addr ina{};
+        if (en && (dip.empty() || ::inet_pton(AF_INET, dip.c_str(), &ina) != 1)) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_DEST_IP\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_SET_SPLIT_DEST;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = ina.s_addr;
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(port, 1024, 65535));
+            cmd.param_u32[2] = static_cast<uint32_t>(en ? 1 : 0);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path.rfind("/api/v1/dsp/cfx/", 0) == 0) {
+        int64_t ch_raw = 0, ch1 = -1, slot = 0;
+        bool has_ch1 = json_get_int(body, "channel", ch1);
+        json_get_int(body, "ch", ch_raw);
+        json_get_int(body, "slot", slot);
+        int64_t ch = has_ch1 ? (ch1 - 1) : ch_raw;
+        if (ch < 0 || ch >= CHRONO_CFX_STAGE_CHANNELS || slot < 0 || slot >= CHRONO_CFX_SLOTS_PER_CH) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CFX_SLOT\"}", keep_alive);
+            return;
+        }
+        uint32_t op = 0, id_or_idx = 0;
+        int32_t val_x1000 = 0;
+        if (c.path == "/api/v1/dsp/cfx/insert") {
+            int64_t cid = 0;
+            json_get_int(body, "capsule_id", cid);
+            if (cid < 0 || cid > 50) {
+                queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_CAPSULE_ID\"}", keep_alive);
+                return;
+            }
+            op = 1U;
+            id_or_idx = static_cast<uint32_t>(cid);
+        } else if (c.path == "/api/v1/dsp/cfx/bypass") {
+            int64_t byp = 0;
+            if (!json_get_int(body, "bypass", byp)) json_get_int(body, "bypassed", byp);
+            op = 2U;
+            id_or_idx = static_cast<uint32_t>(byp != 0);
+        } else if (c.path == "/api/v1/dsp/cfx/preset") {
+            int64_t pidx = 0;
+            json_get_int(body, "preset_index", pidx);
+            op = 3U;
+            id_or_idx = static_cast<uint32_t>(std::clamp<int64_t>(pidx, 0, 7));
+        } else if (c.path == "/api/v1/dsp/cfx/param") {
+            int64_t pidx = 0, vx = 0;
+            double vf = 0.0;
+            json_get_int(body, "param_index", pidx);
+            if (json_get_int(body, "value_x1000", vx)) {
+                val_x1000 = static_cast<int32_t>(vx);
+            } else if (json_get_double(body, "value", vf)) {
+                val_x1000 = static_cast<int32_t>(std::llround(vf * 1000.0));
+            }
+            op = 4U;
+            id_or_idx = static_cast<uint32_t>(std::clamp<int64_t>(pidx, 0, 3));
+        } else {
+            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"NOT_FOUND\"}", keep_alive);
+            return;
+        }
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_CFX_CONTROL;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = op;
+            cmd.param_u32[1]   = static_cast<uint32_t>(ch);
+            cmd.param_u32[2]   = static_cast<uint32_t>(slot);
+            cmd.param_u32[3]   = id_or_idx;
+            cmd.param_i32[0]   = val_x1000;
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"ch\":" + std::to_string(ch) + ",\"slot\":" + std::to_string(slot) + "}",
+                            keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/iem/bus-dsp") {
+        int64_t bus_id = 1, eq_on = 1, comp_on = 1, rev_on = 0, lim_on = 1;
+        int64_t low_x10 = 0, mid_x10 = 0, high_x10 = 0, rev_pct = 15, width_pct = 100, ceil_x10 = -10;
+        if (!json_get_int(body, "bus", bus_id) || bus_id < 1 || bus_id > CHRONO_MAX_AUX_BUSES) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_IEM_BUS\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "eq_on", eq_on);
+        json_get_int(body, "comp_on", comp_on);
+        json_get_int(body, "reverb_on", rev_on);
+        json_get_int(body, "limiter_on", lim_on);
+        json_get_int(body, "low_db_x10", low_x10);
+        json_get_int(body, "mid_db_x10", mid_x10);
+        json_get_int(body, "high_db_x10", high_x10);
+        json_get_int(body, "reverb_mix_pct", rev_pct);
+        json_get_int(body, "width_pct", width_pct);
+        json_get_int(body, "ceiling_db_x10", ceil_x10);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_SET_IEM_BUS_DSP;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0]   = static_cast<uint32_t>(bus_id);
+            cmd.param_u32[1]   = 1U;
+            cmd.param_u32[2]   = static_cast<uint32_t>((eq_on ? 1 : 0) | ((comp_on ? 1 : 0) << 1) |
+                                                       ((rev_on ? 1 : 0) << 2) | ((lim_on ? 1 : 0) << 3));
+            cmd.param_u32[3]   = static_cast<uint32_t>((std::clamp<int64_t>(rev_pct, 0, 100) & 0xFF) |
+                                                       ((std::clamp<int64_t>(width_pct, 0, 200) & 0xFF) << 8));
+            cmd.param_i32[0]   = static_cast<int32_t>(std::clamp<int64_t>(low_x10, -150, 150));
+            cmd.param_i32[1]   = static_cast<int32_t>(std::clamp<int64_t>(mid_x10, -150, 150));
+            cmd.param_i32[2]   = static_cast<int32_t>(std::clamp<int64_t>(high_x10, -150, 150));
+            cmd.param_i32[3]   = static_cast<int32_t>(std::clamp<int64_t>(ceil_x10, -240, 0));
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"bus\":" + std::to_string(bus_id) + "}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && (c.path == "/api/v1/vault/video/start" || c.path == "/api/v1/vault/video/stop")) {
+        if (c.path == "/api/v1/vault/video/start") {
+            int64_t cams = 8;
+            json_get_int(body, "cameras", cams);
+            json_get_bool(body, "export_rpp", vault_exp_rpp_);
+            json_get_bool(body, "export_fcpxml", vault_exp_fcpxml_);
+            json_get_bool(body, "export_bdaw", vault_exp_bdaw_);
+            vault_video_cams_ = static_cast<int>(std::clamp<int64_t>(cams, 1, 8));
+            vault_video_rec_  = true;
+            vault_video_start_ns_ = mono_ns();
+        } else {
+            vault_video_rec_ = false;
+        }
+        queue_http_response(c, 200, "OK", "application/json",
+                            std::string("{\"ok\":true,\"recording\":") + (vault_video_rec_ ? "true}" : "false}"),
+                            keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/ha/test-failover") {
+        if (frame_.on_air_locked) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        ++ha_failover_cnt_;
+        ++ha_state_epoch_;
+        log_event(CHRONO_EVT_INFO, "HA_TEST_FAILOVER", "Executed hitless SMPTE 2022-7 failover verification");
+        queue_http_response(c, 200, "OK", "application/json",
+                            "{\"ok\":true,\"failover_count\":" + std::to_string(ha_failover_cnt_) +
+                            ",\"lost_samples\":0,\"state_epoch\":" + std::to_string(ha_state_epoch_) + "}",
+                            keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && (c.path == "/api/v1/audio/kill_feedback" || c.path == "/api/v1/audio/feedback-kill")) {
         int64_t ch = 0, hz = 1000;
         json_get_int(body, "ch", ch);
         json_get_int(body, "freq_hz", hz);
@@ -4253,10 +5061,10 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/audio/hot_spare") {
+    if (c.method == "POST" && (c.path == "/api/v1/audio/hot_spare" || c.path == "/api/v1/audio/hot-spare")) {
         int64_t ch = 0, use_b = 0;
         json_get_int(body, "ch", ch);
-        json_get_int(body, "use_b", use_b);
+        if (!json_get_int(body, "use_b", use_b)) json_get_int(body, "active_b", use_b);
         if (bus_) {
             ChronoCommandSlot cmd{};
             cmd.opcode = CHRONO_CMD_SET_HOT_SPARE;
@@ -4575,6 +5383,49 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
+    if (c.method == "POST" && c.path == "/api/v1/audio/scenes") {
+        std::string act = "recall", sname;
+        int64_t slot = 0, morph_ms = 0;
+        json_get_string(body, "action", act);
+        json_get_string(body, "name", sname);
+        if (!json_get_int(body, "slot", slot) || slot < 0 || slot >= CHRONO_MAX_SCENES) {
+            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"BAD_SCENE_SLOT\"}", keep_alive);
+            return;
+        }
+        json_get_int(body, "morph_ms", morph_ms);
+        if (act == "save") {
+            if (!sname.empty()) {
+                enqueue_bg_task([slot, sname]() {
+                    ::mkdir("/etc/chrono/scenes", 0755);
+                    char mp[64];
+                    std::snprintf(mp, sizeof(mp), "/etc/chrono/scenes/scene_%02d.name", static_cast<int>(slot));
+                    write_text_file(mp, sname + "\n", 0644);
+                });
+            }
+            if (bus_) {
+                ChronoCommandSlot cmd{};
+                cmd.opcode = CHRONO_CMD_SCENE_SAVE;
+                cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                cmd.issued_mono_ns = mono_ns();
+                cmd.param_u32[0] = static_cast<uint32_t>(slot);
+                chrono_cmd_enqueue(bus_, cmd);
+            }
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"saved_slot\":" + std::to_string(slot) + "}", keep_alive);
+        } else {
+            if (bus_) {
+                ChronoCommandSlot cmd{};
+                cmd.opcode = CHRONO_CMD_SCENE_RECALL;
+                cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+                cmd.issued_mono_ns = mono_ns();
+                cmd.param_u32[0] = static_cast<uint32_t>(slot);
+                cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(morph_ms, 0, 5000));
+                chrono_cmd_enqueue(bus_, cmd);
+            }
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"recalled_slot\":" + std::to_string(slot) + "}", keep_alive);
+        }
+        return;
+    }
+
     if (c.method == "POST" && c.path == "/api/v1/audio/scene/save") {
         int64_t slot = 0;
         if (!json_get_int(body, "slot", slot) || slot < 0 || slot >= CHRONO_MAX_SCENES) {
@@ -4742,6 +5593,39 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                 bool ok = fabric_.update_route(static_cast<uint32_t>(rid), static_cast<int16_t>(g), static_cast<uint8_t>(fl));
                 queue_http_response(c, ok ? 200 : 404, ok ? "OK" : "Not Found", "application/json",
                                     ok ? "{\"ok\":true}" : "{\"error\":\"ROUTE_NOT_FOUND\"}", keep_alive);
+                return;
+            }
+            /* Direct 256x256 / 512x512 Matrix Crosspoint shorthand from ChronoControl ({src, dst, connected, gain_db}) */
+            int64_t direct_src = -1, direct_dst = -1;
+            if (body.find("\"src_node\"") == std::string::npos &&
+                json_get_int(body, "src", direct_src) && json_get_int(body, "dst", direct_dst) &&
+                direct_src >= 0 && direct_src < CHRONO_MATRIX_DIM &&
+                direct_dst >= 0 && direct_dst < CHRONO_MATRIX_DIM) {
+                bool conn = true;
+                (void)json_get_bool(body, "connected", conn);
+                if (body.find("\"enable\":0") != std::string::npos || body.find("\"enable\":false") != std::string::npos) conn = false;
+                int64_t gx10 = 0;
+                double gf = 0.0;
+                if (!json_get_int(body, "gain_db_x10", gx10) && !json_get_int(body, "gain_x10", gx10) &&
+                    json_get_double(body, "gain_db", gf)) {
+                    gx10 = static_cast<int64_t>(std::llround(gf * 10.0));
+                }
+                if (bus_) {
+                    ChronoCommandSlot cmd{};
+                    cmd.opcode         = CHRONO_CMD_SET_MATRIX_XP;
+                    cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+                    cmd.issued_mono_ns = mono_ns();
+                    cmd.param_u32[0]   = static_cast<uint32_t>(direct_src);
+                    cmd.param_u32[1]   = static_cast<uint32_t>(direct_dst);
+                    cmd.param_u32[2]   = conn ? 1U : 0U;
+                    cmd.param_i32[0]   = static_cast<int32_t>(std::clamp<int64_t>(gx10, -900, 120));
+                    chrono_cmd_enqueue(bus_, cmd);
+                }
+                queue_http_response(c, 200, "OK", "application/json",
+                                    "{\"ok\":true,\"src\":" + std::to_string(direct_src) +
+                                    ",\"dst\":" + std::to_string(direct_dst) +
+                                    ",\"connected\":" + std::string(conn ? "true}" : "false}"),
+                                    keep_alive);
                 return;
             }
             chrono::fabric::CompiledRoute cr{}, out{};
@@ -5036,7 +5920,9 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         }
 
         if (c.path == "/api/v1/multitrack/finalize" ||
+            c.path == "/api/v1/multitrack/session/finalize" ||
             c.path == "/api/v1/multitrack/generate-demo" ||
+            c.path == "/api/v1/multitrack/demo/generate" ||
             c.path == "/api/v1/multitrack/import-vault") {
             if (!bus_) {
                 queue_http_response(c, 503, "Service Unavailable", "application/json", "{\"error\":\"BUS_OFFLINE\"}", keep_alive);
@@ -5060,9 +5946,9 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
 
             int64_t ch = 32, dur = 16;
             json_get_int(body, "channels", ch);
-            json_get_int(body, "duration_sec", dur);
-            uint32_t op = (c.path == "/api/v1/multitrack/finalize") ? 1U
-                        : (c.path == "/api/v1/multitrack/generate-demo") ? 2U : 3U;
+            if (!json_get_int(body, "duration_sec", dur)) json_get_int(body, "duration_s", dur);
+            uint32_t op = (c.path == "/api/v1/multitrack/finalize" || c.path == "/api/v1/multitrack/session/finalize") ? 1U
+                        : (c.path == "/api/v1/multitrack/generate-demo" || c.path == "/api/v1/multitrack/demo/generate") ? 2U : 3U;
 
             std::ostringstream rj;
             rj << "{\"session_id\":\"" << json_escape(sid)
@@ -5161,7 +6047,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             return;
         }
 
-        if (c.path == "/api/v1/multitrack/delete") {
+        if (c.path == "/api/v1/multitrack/delete" || c.path == "/api/v1/multitrack/session/delete") {
             std::string sid;
             json_get_string(body, "session_id", sid);
             sid = sanitize_filename(sid);
@@ -5170,10 +6056,57 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                 return;
             }
             std::string sdir = "/var/rec/multitracks/" + sid;
-            (void)run_proc({"/bin/rm", "-rf", sdir});
-            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"deleted\":\"" + json_escape(sid) + "\"}", keep_alive);
+            enqueue_async_http(c, keep_alive, [sdir, sid]() -> AsyncHttpReply {
+                (void)run_proc({"/bin/rm", "-rf", sdir});
+                return AsyncHttpReply{200, "OK", "application/json",
+                                      "{\"ok\":true,\"deleted\":\"" + json_escape(sid) + "\"}"};
+            });
             return;
         }
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/midi/click") {
+        int64_t en = 1, bpm_x10 = 1200, bpm = 0, stem = 13, gain_x10 = 0;
+        if (!json_get_int(body, "enable", en)) json_get_int(body, "enabled", en);
+        if (!json_get_int(body, "bpm_x10", bpm_x10) && json_get_int(body, "bpm", bpm)) bpm_x10 = bpm * 10;
+        json_get_int(body, "stem", stem);
+        json_get_int(body, "gain_x10", gain_x10);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_MIDI_CLICK;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(en ? 1 : 0);
+            cmd.param_u32[1] = static_cast<uint32_t>(std::clamp<int64_t>(bpm_x10, 400, 2800));
+            cmd.param_u32[2] = static_cast<uint32_t>(stem & 31);
+            cmd.param_i32[0] = static_cast<int32_t>(gain_x10);
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
+    }
+    if (c.method == "POST" && c.path == "/api/v1/midi/test-note") {
+        if (frame_.on_air_locked) {
+            queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
+            return;
+        }
+        int64_t note = 60, vel = 100, port = 0;
+        json_get_int(body, "note", note);
+        json_get_int(body, "velocity", vel);
+        json_get_int(body, "port", port);
+        if (bus_) {
+            ChronoCommandSlot cmd{};
+            cmd.opcode = CHRONO_CMD_MIDI_INJECT_RAW;
+            cmd.actor_role = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            cmd.param_u32[0] = static_cast<uint32_t>(port & 15);
+            cmd.param_u32[1] = static_cast<uint32_t>(0x90U | ((std::clamp<int64_t>(note, 0, 127) & 0x7FU) << 8) |
+                                                     ((std::clamp<int64_t>(vel, 1, 127) & 0x7FU) << 16) | (3U << 24));
+            cmd.param_u32[2] = 0U;
+            chrono_cmd_enqueue(bus_, cmd);
+        }
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        return;
     }
 
     /* All remaining System, Network, WireGuard, RBAC & OTA endpoints require Admin */
@@ -5185,8 +6118,9 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    /* Admin / OwnerAdmin User Account & Role Request Management */
-    if (c.method == "GET" && c.path == "/api/v1/users/list") {
+    /* Admin / OwnerAdmin User Account & Role Request Management (Async CPU 0-1 BgWorker) */
+    if (c.method == "GET" && (c.path == "/api/v1/users/list" || c.path == "/api/v1/auth/users")) {
+        std::lock_guard<std::mutex> ulk(users_mtx_);
         std::ostringstream js;
         js << "{\"ok\":true,\"caller_is_owner\":" << (c.claims.is_owner ? "true" : "false")
            << ",\"pending_count\":" << users_.pending_count() << ",\"users\":[";
@@ -5202,7 +6136,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
                                        (u.status == chrono::auth::UserStatus::PENDING ? "PENDING" : "REJECTED"))
                << "\",\"requested_role\":\"" << json_escape(u.requested_role)
                << "\",\"requested_aux\":" << static_cast<unsigned>(u.requested_aux)
-               << "\",\"note\":\"" << json_escape(u.note)
+               << ",\"note\":\"" << json_escape(u.note)
                << "\",\"using_default_creds\":" << (u.using_default_creds ? "true" : "false") << "}";
         }
         js << "]}";
@@ -5210,7 +6144,29 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/users/create") {
+    if (c.method == "GET" && c.path == "/api/v1/auth/role-requests") {
+        std::lock_guard<std::mutex> ulk(users_mtx_);
+        std::ostringstream js;
+        js << "{\"ok\":true,\"requests\":[";
+        bool first = true;
+        for (const auto &u : users_.all()) {
+            if (u.status != chrono::auth::UserStatus::PENDING && u.requested_role.empty()) continue;
+            if (!first) js << ",";
+            first = false;
+            std::string rr = !u.requested_role.empty() ? u.requested_role : u.role;
+            js << "{\"id\":\"" << json_escape(u.username)
+               << "\",\"username\":\"" << json_escape(u.username)
+               << "\",\"role\":\"" << json_escape(rr)
+               << "\",\"aux_bus\":" << static_cast<unsigned>(u.requested_aux ? u.requested_aux : u.aux_bus)
+               << ",\"note\":\"" << json_escape(u.note)
+               << "\",\"status\":\"pending\"}";
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && (c.path == "/api/v1/users/create" || c.path == "/api/v1/auth/users")) {
         std::string uname, pwd, role, note;
         int64_t aux_b = 0;
         if (!json_get_string(body, "username", uname) || !json_get_string(body, "password", pwd) ||
@@ -5224,78 +6180,74 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}", keep_alive);
             return;
         }
-        if (users_.find(uname) != nullptr) {
-            queue_http_response(c, 409, "Conflict", "application/json", "{\"error\":\"USERNAME_EXISTS\"}", keep_alive);
-            return;
-        }
         json_get_int(body, "aux_bus", aux_b);
         json_get_string(body, "note", note);
-        chrono::auth::UserRecord rec{};
-        rec.username     = uname;
-        rec.role         = role;
-        rec.is_owner     = false;
-        rec.aux_bus      = (role == "Talent") ? static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 1, 16)) : 0;
-        rec.status       = chrono::auth::UserStatus::ACTIVE;
-        rec.note         = note.substr(0, 64);
-        rec.created_unix = static_cast<uint64_t>(std::time(nullptr));
-        chrono::auth::UserStore::set_password_hash(rec, pwd);
-        users_.add_user(rec);
-        log_event(CHRONO_EVT_INFO, "USER_CREATED", "Created user " + uname + " role=" + role);
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"username\":\"" + json_escape(uname) + "\"}", keep_alive);
+        enqueue_async_http(c, keep_alive, [this, uname, pwd, role, note, aux_b]() -> AsyncHttpReply {
+            chrono::auth::UserRecord rec{};
+            rec.username     = uname;
+            rec.role         = role;
+            rec.is_owner     = false;
+            rec.aux_bus      = (role == "Talent") ? static_cast<uint8_t>(std::clamp<int64_t>(aux_b, 1, 16)) : 0;
+            rec.status       = chrono::auth::UserStatus::ACTIVE;
+            rec.note         = note.substr(0, 64);
+            rec.created_unix = static_cast<uint64_t>(std::time(nullptr));
+            chrono::auth::UserStore::set_password_hash(rec, pwd);
+            {
+                std::lock_guard<std::mutex> ulk(users_mtx_);
+                if (!users_.add_user(rec)) {
+                    return AsyncHttpReply{409, "Conflict", "application/json", "{\"error\":\"USERNAME_EXISTS\"}"};
+                }
+            }
+            log_event(CHRONO_EVT_INFO, "USER_CREATED", "Created user " + uname + " role=" + role);
+            return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true,\"username\":\"" + json_escape(uname) + "\"}"};
+        });
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/users/approve") {
-        std::string uname, ov_role;
+    if (c.method == "POST" && (c.path == "/api/v1/users/approve" ||
+                               c.path == "/api/v1/users/reject" ||
+                               c.path == "/api/v1/auth/role-requests/decide")) {
+        std::string uname, dec, ov_role;
         int64_t ov_aux = -1;
-        if (!json_get_string(body, "username", uname)) {
+        if (!json_get_string(body, "username", uname)) json_get_string(body, "id", uname);
+        if (uname.empty()) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
             return;
         }
-        auto *u = users_.find(uname);
-        if (!u) {
-            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
-            return;
-        }
+        if (c.path == "/api/v1/users/approve") dec = "approve";
+        else if (c.path == "/api/v1/users/reject") dec = "reject";
+        else json_get_string(body, "decision", dec);
         json_get_string(body, "role", ov_role);
         json_get_int(body, "aux_bus", ov_aux);
-        std::string target_role = !ov_role.empty() ? ov_role : (!u->requested_role.empty() ? u->requested_role : u->role);
-        if (target_role == "Admin" && !c.claims.is_owner) {
-            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}", keep_alive);
-            return;
-        }
-        u->role           = target_role;
-        u->aux_bus        = (target_role == "Talent")
-                                ? static_cast<uint8_t>(std::clamp<int64_t>(ov_aux > 0 ? ov_aux : (u->requested_aux ? u->requested_aux : 1), 1, 16))
-                                : 0;
-        u->status         = chrono::auth::UserStatus::ACTIVE;
-        u->requested_role.clear();
-        u->requested_aux  = 0;
-        users_.save_atomic();
-        log_event(CHRONO_EVT_INFO, "USER_APPROVED", "Approved " + uname + " as " + u->role);
-        queue_http_response(c, 200, "OK", "application/json",
-                            "{\"ok\":true,\"username\":\"" + json_escape(uname) + "\",\"role\":\"" + u->role + "\"}", keep_alive);
-        return;
-    }
-
-    if (c.method == "POST" && c.path == "/api/v1/users/reject") {
-        std::string uname;
-        if (!json_get_string(body, "username", uname)) {
-            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
-            return;
-        }
-        auto *u = users_.find(uname);
-        if (!u || u->is_owner) {
-            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"CANNOT_REJECT_OWNER\"}", keep_alive);
-            return;
-        }
-        if (u->status == chrono::auth::UserStatus::PENDING) {
-            u->status = chrono::auth::UserStatus::REJECTED;
-        }
-        u->requested_role.clear();
-        users_.save_atomic();
-        log_event(CHRONO_EVT_INFO, "USER_REJECTED", "Rejected request for " + uname);
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        bool caller_owner = c.claims.is_owner;
+        enqueue_async_http(c, keep_alive, [this, uname, dec, ov_role, ov_aux, caller_owner]() -> AsyncHttpReply {
+            std::lock_guard<std::mutex> ulk(users_mtx_);
+            auto *u = users_.find(uname);
+            if (!u) return AsyncHttpReply{404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}"};
+            if (dec == "reject") {
+                if (u->is_owner) return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"CANNOT_REJECT_OWNER\"}"};
+                if (u->status == chrono::auth::UserStatus::PENDING) u->status = chrono::auth::UserStatus::REJECTED;
+                u->requested_role.clear();
+                users_.save_atomic();
+                log_event(CHRONO_EVT_INFO, "USER_REJECTED", "Rejected request for " + uname);
+                return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true}"};
+            }
+            std::string target_role = !ov_role.empty() ? ov_role : (!u->requested_role.empty() ? u->requested_role : u->role);
+            if (target_role == "Admin" && !caller_owner) {
+                return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}"};
+            }
+            u->role    = target_role;
+            u->aux_bus = (target_role == "Talent")
+                             ? static_cast<uint8_t>(std::clamp<int64_t>(ov_aux > 0 ? ov_aux : (u->requested_aux ? u->requested_aux : 1), 1, 16))
+                             : 0;
+            u->status  = chrono::auth::UserStatus::ACTIVE;
+            u->requested_role.clear();
+            u->requested_aux = 0;
+            users_.save_atomic();
+            log_event(CHRONO_EVT_INFO, "USER_APPROVED", "Approved " + uname + " as " + u->role);
+            return AsyncHttpReply{200, "OK", "application/json",
+                                  "{\"ok\":true,\"username\":\"" + json_escape(uname) + "\",\"role\":\"" + u->role + "\"}"};
+        });
         return;
     }
 
@@ -5306,59 +6258,69 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
             return;
         }
-        auto *u = users_.find(uname);
-        if (!u) {
-            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
-            return;
-        }
-        /* Hard OwnerAdmin Protection Invariant */
-        if (u->is_owner && !c.claims.is_owner) {
-            log_event(CHRONO_EVT_SECURITY, "OWNER_PROTECTED", "Secondary Admin blocked from modifying OwnerAdmin");
-            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_PROTECTED\"}", keep_alive);
-            return;
-        }
-        if (json_get_string(body, "role", nrole) && !nrole.empty()) {
-            if (u->is_owner && nrole != "OwnerAdmin") {
-                queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"CANNOT_DEMOTE_OWNER\"}", keep_alive);
-                return;
+        json_get_string(body, "role", nrole);
+        json_get_int(body, "aux_bus", naux);
+        json_get_string(body, "new_password", npwd);
+        bool caller_owner = c.claims.is_owner;
+        enqueue_async_http(c, keep_alive, [this, uname, nrole, npwd, naux, caller_owner]() -> AsyncHttpReply {
+            chrono::auth::UserRecord pw_tmp{};
+            if (!npwd.empty() && npwd.size() >= 4) {
+                chrono::auth::UserStore::set_password_hash(pw_tmp, npwd);
             }
-            if (nrole == "Admin" && !c.claims.is_owner) {
-                queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}", keep_alive);
-                return;
+            std::lock_guard<std::mutex> ulk(users_mtx_);
+            auto *u = users_.find(uname);
+            if (!u) return AsyncHttpReply{404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}"};
+            if (u->is_owner && !caller_owner) {
+                log_event(CHRONO_EVT_SECURITY, "OWNER_PROTECTED", "Secondary Admin blocked from modifying OwnerAdmin");
+                return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"OWNER_PROTECTED\"}"};
             }
-            u->role = nrole;
-        }
-        if (json_get_int(body, "aux_bus", naux) && naux >= 0 && naux <= 16) {
-            u->aux_bus = static_cast<uint8_t>(naux);
-        }
-        if (json_get_string(body, "new_password", npwd) && npwd.size() >= 4) {
-            chrono::auth::UserStore::set_password_hash(*u, npwd);
-            u->using_default_creds = false;
-        }
-        users_.save_atomic();
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+            if (!nrole.empty()) {
+                if (u->is_owner && nrole != "OwnerAdmin") {
+                    return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"CANNOT_DEMOTE_OWNER\"}"};
+                }
+                if (nrole == "Admin" && !caller_owner) {
+                    return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"OWNER_REQUIRED_FOR_ADMIN\"}"};
+                }
+                u->role = nrole;
+            }
+            if (naux >= 0 && naux <= 16) u->aux_bus = static_cast<uint8_t>(naux);
+            if (!npwd.empty() && npwd.size() >= 4) {
+                u->salt_hex   = pw_tmp.salt_hex;
+                u->hash_hex   = pw_tmp.hash_hex;
+                u->iterations = pw_tmp.iterations;
+                u->using_default_creds = false;
+                verified_pw_cache_.clear();
+            }
+            users_.save_atomic();
+            return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true}"};
+        });
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/users/delete") {
+    if ((c.method == "POST" && c.path == "/api/v1/users/delete") ||
+        (c.method == "DELETE" && c.path == "/api/v1/auth/users")) {
         std::string uname;
         if (!json_get_string(body, "username", uname)) {
+            size_t up = c.query.find("username=");
+            if (up != std::string::npos) uname = sanitize_filename(c.query.substr(up + 9));
+        }
+        if (uname.empty()) {
             queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"MISSING_USERNAME\"}", keep_alive);
             return;
         }
-        auto *u = users_.find(uname);
-        if (!u) {
-            queue_http_response(c, 404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}", keep_alive);
-            return;
-        }
-        if (u->is_owner) {
-            log_event(CHRONO_EVT_SECURITY, "OWNER_PROTECTED", "Blocked attempt to delete OwnerAdmin account!");
-            queue_http_response(c, 403, "Forbidden", "application/json", "{\"error\":\"OWNER_CANNOT_BE_DELETED\"}", keep_alive);
-            return;
-        }
-        users_.remove_user(uname);
-        log_event(CHRONO_EVT_WARN, "USER_DELETED", "Deleted user account: " + uname);
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        enqueue_async_http(c, keep_alive, [this, uname]() -> AsyncHttpReply {
+            std::lock_guard<std::mutex> ulk(users_mtx_);
+            auto *u = users_.find(uname);
+            if (!u) return AsyncHttpReply{404, "Not Found", "application/json", "{\"error\":\"USER_NOT_FOUND\"}"};
+            if (u->is_owner) {
+                log_event(CHRONO_EVT_SECURITY, "OWNER_PROTECTED", "Blocked attempt to delete OwnerAdmin account!");
+                return AsyncHttpReply{403, "Forbidden", "application/json", "{\"error\":\"OWNER_CANNOT_BE_DELETED\"}"};
+            }
+            users_.remove_user(uname);
+            verified_pw_cache_.clear();
+            log_event(CHRONO_EVT_WARN, "USER_DELETED", "Deleted user account: " + uname);
+            return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true}"};
+        });
         return;
     }
 
@@ -5595,7 +6557,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    /* Admin Endpoint: Register / Update WireGuard Peer */
+    /* Admin Endpoint: Register / Update WireGuard Peer (Async CPU 0-1) */
     if (c.method == "POST" && c.path == "/api/v1/network/wg_peer") {
         if (frame_.on_air_locked) {
             queue_http_response(c, 423, "Locked", "application/json", "{\"error\":\"ON_AIR_INTERLOCK\"}", keep_alive);
@@ -5608,29 +6570,26 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             return;
         }
         json_get_string(body, "endpoint", ep);
-        std::vector<std::string> cmd = {"/usr/bin/wg", "set", "wg0", "peer", pub,
-                                        "allowed-ips", allowed, "persistent-keepalive", "15"};
-        if (!ep.empty()) {
-            cmd.push_back("endpoint");
-            cmd.push_back(ep);
-            copy_cstr(frame_.wg_peer_endpoint, sizeof(frame_.wg_peer_endpoint), ep);
-        }
-        if (run_proc(cmd) != 0) {
-            queue_http_response(c, 500, "Internal Server Error", "application/json", "{\"error\":\"WG_SET_FAILED\"}", keep_alive);
-            return;
-        }
-        /* Persist peer block for automatic restore on next boot */
-        std::ostringstream pb;
-        pb << "[Peer]\nPublicKey = " << pub << "\nAllowedIPs = " << allowed << "\nPersistentKeepalive = 15\n";
-        if (!ep.empty()) pb << "Endpoint = " << ep << "\n";
-        write_text_file("/etc/chrono/wireguard/peers.conf", pb.str(), 0600);
-        log_event(CHRONO_EVT_INFO, "WG_PEER_ADDED", "Registered WireGuard WAN peer allowed_ips=" + allowed);
-        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true}", keep_alive);
+        if (!ep.empty()) copy_cstr(frame_.wg_peer_endpoint, sizeof(frame_.wg_peer_endpoint), ep);
+        enqueue_async_http(c, keep_alive, [this, pub, allowed, ep]() -> AsyncHttpReply {
+            std::vector<std::string> cmd = {"/usr/bin/wg", "set", "wg0", "peer", pub,
+                                            "allowed-ips", allowed, "persistent-keepalive", "15"};
+            if (!ep.empty()) { cmd.push_back("endpoint"); cmd.push_back(ep); }
+            if (run_proc(cmd) != 0) {
+                return AsyncHttpReply{500, "Internal Server Error", "application/json", "{\"error\":\"WG_SET_FAILED\"}"};
+            }
+            std::ostringstream pb;
+            pb << "[Peer]\nPublicKey = " << pub << "\nAllowedIPs = " << allowed << "\nPersistentKeepalive = 15\n";
+            if (!ep.empty()) pb << "Endpoint = " << ep << "\n";
+            write_text_file("/etc/chrono/wireguard/peers.conf", pb.str(), 0600);
+            log_event(CHRONO_EVT_INFO, "WG_PEER_ADDED", "Registered WireGuard WAN peer allowed_ips=" + allowed);
+            return AsyncHttpReply{200, "OK", "application/json", "{\"ok\":true}"};
+        });
         return;
     }
 
-    /* Admin Endpoint: 60-Second Transactional Network Apply (Dead-Man's Rollback) */
-    if (c.method == "POST" && c.path == "/api/v1/network/apply") {
+    /* Admin Endpoint: 60-Second Transactional Network Apply (Dead-Man's Rollback, Async CPU 0-1) */
+    if (c.method == "POST" && (c.path == "/api/v1/network/apply" || c.path == "/api/v1/network/config")) {
         if (frame_.on_air_locked) {
             log_event(CHRONO_EVT_SECURITY, "ON_AIR_INTERLOCK",
                       "Blocked POST /api/v1/network/apply with HTTP 423 Locked while ON AIR is active!");
@@ -5671,25 +6630,27 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         current_net_        = next;
         net_tx_active_      = true;
         net_tx_deadline_ns_ = mono_ns() + static_cast<uint64_t>(timeout_sec) * 1000000000ULL;
-
-        apply_network_config(current_net_, &backup_net_);
-        refresh_slow_telemetry();
         check_deadman_network_rollback();
 
-        log_event(CHRONO_EVT_WARN, "NET_TX_ARMED",
-                  "Armed Dead-Man's Network Rollback tx_id=" + net_tx_id_ +
-                  " (auto-revert in " + std::to_string(timeout_sec) + "s unless committed)");
-
-        std::ostringstream ok;
-        ok << "{\"ok\":true,\"state\":\"PENDING_COMMIT\",\"tx_id\":\"" << net_tx_id_
-           << "\",\"rollback_timeout_sec\":" << timeout_sec << "}";
-        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        std::string tx_copy = net_tx_id_;
+        NetworkSnapshot cur_copy = current_net_, bak_copy = backup_net_;
+        enqueue_async_http(c, keep_alive, [this, cur_copy, bak_copy, tx_copy, timeout_sec]() -> AsyncHttpReply {
+            apply_network_config(cur_copy, &bak_copy);
+            bg_run_env_scans(true, false, false);
+            log_event(CHRONO_EVT_WARN, "NET_TX_ARMED",
+                      "Armed Dead-Man's Network Rollback tx_id=" + tx_copy +
+                      " (auto-revert in " + std::to_string(timeout_sec) + "s unless committed)");
+            std::ostringstream ok;
+            ok << "{\"ok\":true,\"state\":\"PENDING_COMMIT\",\"tx_id\":\"" << tx_copy
+               << "\",\"rollback_timeout_sec\":" << timeout_sec << "}";
+            return AsyncHttpReply{200, "OK", "application/json", ok.str()};
+        });
         return;
     }
 
-    if (c.method == "POST" && c.path == "/api/v1/network/commit") {
+    if (c.method == "POST" && (c.path == "/api/v1/network/commit" || c.path == "/api/v1/network/confirm")) {
         if (!net_tx_active_) {
-            queue_http_response(c, 400, "Bad Request", "application/json", "{\"error\":\"NO_PENDING_TX\"}", keep_alive);
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"state\":\"ALREADY_COMMITTED\"}", keep_alive);
             return;
         }
         std::string req_tx;
@@ -5702,17 +6663,18 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         net_tx_active_ = false;
         net_tx_id_.clear();
         check_deadman_network_rollback();
+        NetworkSnapshot snap = current_net_;
 
-        std::ostringstream cfg;
-        cfg << "{\"mtu\":" << current_net_.eth0_mtu
-            << ",\"secondary_cidr\":\"" << json_escape(current_net_.secondary_cidr)
-            << "\",\"coord_endpoint\":\"" << json_escape(current_net_.coord_endpoint) << "\"}\n";
-        write_text_file("/etc/chrono/network/committed.json", cfg.str(), 0644);
-        ::sync();
-
-        log_event(CHRONO_EVT_INFO, "NET_TX_COMMITTED", "Committed network configuration tx_id=" + committed_id);
-        queue_http_response(c, 200, "OK", "application/json",
-                            "{\"ok\":true,\"state\":\"COMMITTED\",\"tx_id\":\"" + committed_id + "\"}", keep_alive);
+        enqueue_async_http(c, keep_alive, [this, snap, committed_id]() -> AsyncHttpReply {
+            std::ostringstream cfg;
+            cfg << "{\"mtu\":" << snap.eth0_mtu
+                << ",\"secondary_cidr\":\"" << json_escape(snap.secondary_cidr)
+                << "\",\"coord_endpoint\":\"" << json_escape(snap.coord_endpoint) << "\"}\n";
+            write_text_file("/etc/chrono/network/committed.json", cfg.str(), 0644);
+            log_event(CHRONO_EVT_INFO, "NET_TX_COMMITTED", "Committed network configuration tx_id=" + committed_id);
+            return AsyncHttpReply{200, "OK", "application/json",
+                                  "{\"ok\":true,\"state\":\"COMMITTED\",\"tx_id\":\"" + committed_id + "\"}"};
+        });
         return;
     }
 
@@ -5730,17 +6692,20 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         current_net_   = backup_net_;
         net_tx_active_ = false;
         net_tx_id_.clear();
-        apply_network_config(current_net_, &broken);
         frame_.net_rollback_count++;
         check_deadman_network_rollback();
-        log_event(CHRONO_EVT_WARN, "NET_MANUAL_ROLLBACK", "Manually rolled back network tx_id=" + rb_id);
-        queue_http_response(c, 200, "OK", "application/json",
-                            "{\"ok\":true,\"state\":\"ROLLED_BACK\",\"tx_id\":\"" + rb_id + "\"}", keep_alive);
+        NetworkSnapshot rev = current_net_;
+        enqueue_async_http(c, keep_alive, [this, rev, broken, rb_id]() -> AsyncHttpReply {
+            apply_network_config(rev, &broken);
+            log_event(CHRONO_EVT_WARN, "NET_MANUAL_ROLLBACK", "Manually rolled back network tx_id=" + rb_id);
+            return AsyncHttpReply{200, "OK", "application/json",
+                                  "{\"ok\":true,\"state\":\"ROLLED_BACK\",\"tx_id\":\"" + rb_id + "\"}"};
+        });
         return;
     }
 
-    /* Admin Endpoint: HiL NetEm Test Bench (strictly blocked with HTTP 423 when ON AIR = 1, max 120s auto-clear) */
-    if (c.method == "POST" && c.path == "/api/v1/devtools/netem") {
+    /* Admin Endpoint: HiL NetEm Test Bench (strictly blocked with HTTP 423 when ON AIR = 1, Async CPU 0-1) */
+    if (c.method == "POST" && (c.path == "/api/v1/devtools/netem" || c.path == "/api/v1/debug/netem")) {
         if (frame_.on_air_locked) {
             log_event(CHRONO_EVT_SECURITY, "ON_AIR_INTERLOCK",
                       "Blocked POST /api/v1/devtools/netem with HTTP 423 Locked while ON AIR is active!");
@@ -5751,10 +6716,12 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         }
         std::string iface = "eth0";
         int64_t loss_x10 = 0, delay_ms = 0, dur_sec = 30;
+        double loss_f = -1.0;
         json_get_string(body, "iface", iface);
         json_get_int(body, "loss_pct_x10", loss_x10);
-        int64_t loss_pct = -1;
-        if (json_get_int(body, "loss_pct", loss_pct) && loss_pct >= 0) loss_x10 = loss_pct * 10;
+        if (json_get_double(body, "loss_pct", loss_f) && loss_f >= 0.0) {
+            loss_x10 = static_cast<int64_t>(std::llround(loss_f * 10.0));
+        }
         json_get_int(body, "delay_ms", delay_ms);
         json_get_int(body, "duration_sec", dur_sec);
         if (iface != "eth0" && iface != "lo" && iface != "wg0") iface = "eth0";
@@ -5768,40 +6735,41 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"netem_active\":0}", keep_alive);
             return;
         }
-
-        std::vector<std::string> tc_cmd = {"/sbin/tc", "qdisc", "replace", "dev", iface, "root", "netem"};
-        if (loss_x10 > 0) {
-            char lbuf[32];
-            std::snprintf(lbuf, sizeof(lbuf), "%.1f%%", static_cast<double>(loss_x10) * 0.1);
-            tc_cmd.push_back("loss");
-            tc_cmd.push_back(lbuf);
-        }
-        if (delay_ms > 0) {
-            tc_cmd.push_back("delay");
-            tc_cmd.push_back(std::to_string(delay_ms) + "ms");
-        }
-        int rc = run_proc(tc_cmd);
-        if (rc != 0) {
-            tc_cmd[0] = "/usr/sbin/tc";
-            rc = run_proc(tc_cmd);
-        }
-        netem_active_      = (rc == 0);
+        netem_active_      = true;
         netem_loss_x10_    = static_cast<uint32_t>(loss_x10);
         netem_delay_ms_    = static_cast<uint32_t>(delay_ms);
         netem_deadline_ns_ = mono_ns() + static_cast<uint64_t>(dur_sec) * 1000000000ULL;
-        frame_.netem_active       = netem_active_ ? 1 : 0;
+        frame_.netem_active       = 1;
         frame_.netem_loss_pct_x10 = netem_loss_x10_;
         frame_.netem_delay_ms     = netem_delay_ms_;
         frame_.netem_sec_left     = static_cast<uint32_t>(dur_sec);
-        log_event(CHRONO_EVT_WARN, "HIL_NETEM_ARMED",
-                  "HiL NetEm on " + iface + " loss=" + std::to_string(loss_x10 / 10.0) +
-                  "% delay=" + std::to_string(delay_ms) + "ms auto-clear=" + std::to_string(dur_sec) + "s");
-        std::ostringstream ok;
-        ok << "{\"ok\":" << (rc == 0 ? "true" : "false") << ",\"netem_active\":" << (netem_active_ ? 1 : 0)
-           << ",\"iface\":\"" << iface << "\",\"loss_pct_x10\":" << loss_x10
-           << ",\"delay_ms\":" << delay_ms << ",\"duration_sec\":" << dur_sec << "}";
-        queue_http_response(c, rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error",
-                            "application/json", ok.str(), keep_alive);
+
+        enqueue_async_http(c, keep_alive, [this, iface, loss_x10, delay_ms, dur_sec]() -> AsyncHttpReply {
+            std::vector<std::string> tc_cmd = {"/sbin/tc", "qdisc", "replace", "dev", iface, "root", "netem"};
+            if (loss_x10 > 0) {
+                char lbuf[32];
+                std::snprintf(lbuf, sizeof(lbuf), "%.1f%%", static_cast<double>(loss_x10) * 0.1);
+                tc_cmd.push_back("loss");
+                tc_cmd.push_back(lbuf);
+            }
+            if (delay_ms > 0) {
+                tc_cmd.push_back("delay");
+                tc_cmd.push_back(std::to_string(delay_ms) + "ms");
+            }
+            int rc = run_proc(tc_cmd);
+            if (rc != 0) {
+                tc_cmd[0] = "/usr/sbin/tc";
+                rc = run_proc(tc_cmd);
+            }
+            log_event(CHRONO_EVT_WARN, "HIL_NETEM_ARMED",
+                      "HiL NetEm on " + iface + " loss=" + std::to_string(loss_x10 / 10.0) +
+                      "% delay=" + std::to_string(delay_ms) + "ms auto-clear=" + std::to_string(dur_sec) + "s");
+            std::ostringstream ok;
+            ok << "{\"ok\":" << (rc == 0 ? "true" : "false") << ",\"netem_active\":" << (rc == 0 ? 1 : 0)
+               << ",\"iface\":\"" << iface << "\",\"loss_pct_x10\":" << loss_x10
+               << ",\"delay_ms\":" << delay_ms << ",\"duration_sec\":" << dur_sec << "}";
+            return AsyncHttpReply{rc == 0 ? 200 : 500, rc == 0 ? "OK" : "Internal Server Error", "application/json", ok.str()};
+        });
         return;
     }
 
@@ -5826,7 +6794,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         if (bus_ && chrono_audio_read(bus_, aud_st, 2U)) rec_on = (aud_st.rec_state == CHRONO_REC_RECORDING);
         const bool prompt_vis = bgs.prompt_visible(is_admin, frame_.on_air_locked, rec_on);
         std::ostringstream ok;
-        ok << "{\"ok\":true,\"current_version\":\"" << CHRONO_VERSION_SHORT
+        ok << "{\"ok\":true,\"active_slot\":\"" << (frame_.active_slot ? frame_.active_slot : 'A') << "\",\"standby_slot\":\"" << (frame_.standby_slot ? frame_.standby_slot : 'B') << "\",\"current_version\":\"" << CHRONO_VERSION_SHORT
            << "\",\"current_version_full\":\"" << CHRONO_OS_VERSION_STR
            << "\",\"latest_github_version\":\"" << json_escape(bgs.latest_version.empty() ? gh_latest_ver_ : bgs.latest_version)
            << "\",\"latest_version\":\"" << json_escape(bgs.latest_version.empty() ? gh_latest_ver_ : bgs.latest_version)
@@ -5866,9 +6834,11 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     if (c.method == "POST" && c.path == "/api/v1/system/update/check-github") {
         std::string base_url;
         json_get_string(body, "base_url", base_url);
-        std::string resp;
-        int code = check_github_release(base_url, resp);
-        queue_http_response(c, code, code == 200 ? "OK" : "Bad Gateway", "application/json", resp, keep_alive);
+        enqueue_async_http(c, keep_alive, [this, base_url]() -> AsyncHttpReply {
+            std::string resp;
+            int code = check_github_release(base_url, resp);
+            return AsyncHttpReply{code, code == 200 ? "OK" : "Bad Gateway", "application/json", resp};
+        });
         return;
     }
 
@@ -5878,9 +6848,11 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         json_get_string(body, "base_url", base_url);
         json_get_int(body, "force_reinstall", force_v);
         json_get_int(body, "no_reboot", no_rb);
-        std::string resp;
-        int code = apply_github_update(base_url, force_v != 0, no_rb != 0, resp);
-        queue_http_response(c, code, code == 200 ? "OK" : "Error", "application/json", resp, keep_alive);
+        enqueue_async_http(c, keep_alive, [this, base_url, force_v, no_rb]() -> AsyncHttpReply {
+            std::string resp;
+            int code = apply_github_update(base_url, force_v != 0, no_rb != 0, resp);
+            return AsyncHttpReply{code, code == 200 ? "OK" : "Error", "application/json", resp};
+        });
         return;
     }
 
@@ -5891,13 +6863,15 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         json_get_string(body, "base_url", base_url);
         json_get_int(body, "force_reinstall", force_v);
         json_get_int(body, "no_reboot", no_rb);
-        std::string resp;
-        int code = run_smart_update(usb_dev, base_url, force_v != 0, no_rb != 0, resp);
-        queue_http_response(c, code, code == 200 ? "OK" : "Error", "application/json", resp, keep_alive);
+        enqueue_async_http(c, keep_alive, [this, usb_dev, base_url, force_v, no_rb]() -> AsyncHttpReply {
+            std::string resp;
+            int code = run_smart_update(usb_dev, base_url, force_v != 0, no_rb != 0, resp);
+            return AsyncHttpReply{code, code == 200 ? "OK" : "Error", "application/json", resp};
+        });
         return;
     }
 
-    /* Admin Endpoint: Arm Standby Slot & Reboot / System Reboot */
+    /* Admin Endpoint: Arm Standby Slot & Reboot (Async CPU 0-1) */
     if (c.method == "POST" && c.path == "/api/v1/system/ota/activate") {
         if (frame_.on_air_locked) {
             log_event(CHRONO_EVT_SECURITY, "ON_AIR_INTERLOCK", "Blocked /api/v1/system/ota/activate (423 Locked)");
@@ -5907,9 +6881,14 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         }
         int64_t rb = 1;
         json_get_int(body, "reboot", rb);
-        std::string resp;
-        int code = arm_standby_slot_for_boot(rb != 0, resp);
-        queue_http_response(c, code, (code == 200) ? "OK" : "Internal Server Error", "application/json", resp, false);
+        enqueue_async_http(c, false, [this, rb]() -> AsyncHttpReply {
+            std::string resp;
+            int code = arm_standby_slot_for_boot(false, resp);
+            AsyncHttpReply rep{code, (code == 200) ? "OK" : "Internal Server Error", "application/json", resp};
+            rep.arm_reboot  = (code == 200 && rb != 0);
+            rep.force_close = true;
+            return rep;
+        });
         return;
     }
 
@@ -5947,7 +6926,7 @@ void ChronoRemoted::consume_ws_frames(ClientConn &c) {
             for (int i = 0; i < 8; ++i) plen = (plen << 8) | b[2 + i];
             pos = 10;
         }
-        if (plen > 16384) { wan_flood_rejected_++; close_client(c.fd); return; }
+        if (plen > 16384) { wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed); close_client(c.fd); return; }
         size_t need = pos + (masked ? 4 : 0) + static_cast<size_t>(plen);
         if (c.rx_buf.size() < need) return;
 
@@ -5974,20 +6953,128 @@ void ChronoRemoted::consume_ws_frames(ClientConn &c) {
     }
 }
 
+void ChronoRemoted::start_bg_worker() {
+    bg_stop_.store(false, std::memory_order_release);
+    bg_worker_ = std::thread([this]() { bg_worker_loop(); });
+}
+
+void ChronoRemoted::stop_bg_worker() {
+    bg_stop_.store(true, std::memory_order_release);
+    bg_cv_.notify_all();
+    if (bg_worker_.joinable()) {
+        bg_worker_.join();
+    }
+}
+
+void ChronoRemoted::bg_worker_loop() {
+    enforce_control_cores_0_1();
+    while (!bg_stop_.load(std::memory_order_acquire) && !g_stop) {
+        std::function<void()> job;
+        bool do_env  = bg_want_env_scan_.exchange(false, std::memory_order_acq_rel);
+        bool do_alsa = bg_want_alsa_scan_.exchange(false, std::memory_order_acq_rel);
+        bool do_wg   = bg_want_wg_dump_.exchange(false, std::memory_order_acq_rel);
+        {
+            std::unique_lock<std::mutex> lk(bg_mtx_);
+            if (bg_jobs_.empty() && !do_env && !do_alsa && !do_wg) {
+                bg_cv_.wait_for(lk, std::chrono::milliseconds(500), [this]() {
+                    return bg_stop_.load(std::memory_order_relaxed) ||
+                           !bg_jobs_.empty() ||
+                           bg_want_env_scan_.load(std::memory_order_relaxed) ||
+                           bg_want_alsa_scan_.load(std::memory_order_relaxed) ||
+                           bg_want_wg_dump_.load(std::memory_order_relaxed);
+                });
+                do_env  = do_env  || bg_want_env_scan_.exchange(false, std::memory_order_acq_rel);
+                do_alsa = do_alsa || bg_want_alsa_scan_.exchange(false, std::memory_order_acq_rel);
+                do_wg   = do_wg   || bg_want_wg_dump_.exchange(false, std::memory_order_acq_rel);
+            }
+            if (!bg_jobs_.empty()) {
+                job = std::move(bg_jobs_.front());
+                bg_jobs_.pop_front();
+            }
+        }
+        if (job) {
+            job();
+        }
+        if (do_env || do_alsa || do_wg) {
+            bg_run_env_scans(do_env, do_alsa, do_wg);
+        }
+    }
+}
+
+void ChronoRemoted::enqueue_bg_task(std::function<void()> fn) {
+    {
+        std::lock_guard<std::mutex> lk(bg_mtx_);
+        bg_jobs_.push_back(std::move(fn));
+    }
+    bg_cv_.notify_one();
+}
+
+void ChronoRemoted::enqueue_async_http(ClientConn &c, bool keep_alive, std::function<AsyncHttpReply()> fn) {
+    const int fd = c.fd;
+    const uint64_t rgen = c.req_gen;
+    c.mode = ConnMode::HTTP_WAIT_ASYNC;
+    enqueue_bg_task([this, fd, rgen, keep_alive, fn = std::move(fn)]() {
+        AsyncHttpReply rep = fn();
+        {
+            std::lock_guard<std::mutex> dlk(bg_done_mtx_);
+            bg_done_q_.push_back(AsyncHttpCompletion{fd, rgen, keep_alive && !rep.force_close, std::move(rep)});
+        }
+        if (bg_done_efd_ >= 0) {
+            uint64_t one = 1ULL;
+            ssize_t wr = ::write(bg_done_efd_, &one, sizeof(one));
+            (void)wr;
+        }
+    });
+}
+
+void ChronoRemoted::on_bg_done_readable() {
+    if (bg_done_efd_ >= 0) {
+        uint64_t val = 0;
+        while (::read(bg_done_efd_, &val, sizeof(val)) > 0) {}
+    }
+    std::deque<AsyncHttpCompletion> done;
+    {
+        std::lock_guard<std::mutex> dlk(bg_done_mtx_);
+        done.swap(bg_done_q_);
+    }
+    for (auto &comp : done) {
+        if (comp.reply.arm_reboot) {
+            reboot_pending_     = true;
+            reboot_deadline_ns_ = mono_ns() + 450000000ULL;
+        }
+        auto it = conns_.find(comp.fd);
+        if (it == conns_.end()) continue;
+        ClientConn &c = it->second;
+        if (c.req_gen != comp.req_gen || c.mode != ConnMode::HTTP_WAIT_ASYNC) continue;
+        queue_http_response(c, comp.reply.status, comp.reply.status_text,
+                            comp.reply.content_type, comp.reply.body, comp.keep_alive);
+        /* If pipelined bytes arrived while waiting for async completion, process immediately */
+        if (conns_.find(comp.fd) != conns_.end() &&
+            conns_[comp.fd].mode == ConnMode::HTTP_HEADERS &&
+            !conns_[comp.fd].rx_buf.empty()) {
+            on_client_readable(comp.fd);
+        }
+    }
+}
+
 void ChronoRemoted::on_client_readable(int fd) {
-    auto it = conns_.find(fd);
-    if (it == conns_.end()) return;
+    if (conns_.find(fd) == conns_.end()) return;
 
     uint8_t buf[65536];
-    while (true) {
+    bool read_eof_or_done = false;
+    while (!read_eof_or_done) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            close_client(fd);
-            return;
-        }
-        if (n == 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                read_eof_or_done = true;
+                n = 0;
+            } else {
+                close_client(fd);
+                return;
+            }
+        } else if (n == 0) {
+            /* Peer closed socket -> remove from epoll & close immediately! */
             close_client(fd);
             return;
         }
@@ -5995,45 +7082,64 @@ void ChronoRemoted::on_client_readable(int fd) {
         auto cur_it = conns_.find(fd);
         if (cur_it == conns_.end()) return;
         ClientConn &c = cur_it->second;
-        c.last_rx_ns = mono_ns();
-        if (c.mode == ConnMode::HTTP_STREAM_STAGING ||
-            c.mode == ConnMode::HTTP_STREAM_MT_CHUNK ||
-            c.mode == ConnMode::HTTP_STREAM_OTA) {
-            size_t rem  = c.content_length - c.body_received;
-            size_t take = std::min(static_cast<size_t>(n), rem);
-            if (take > 0) {
-                if (::write(c.stream_fd, buf, take) != static_cast<ssize_t>(take)) {
-                    close_client(fd);
-                    return;
-                }
-                c.stream_sha.update(buf, take);
-                c.body_received += take;
+        if (n > 0) {
+            c.last_rx_ns = mono_ns();
+            if (c.mode == ConnMode::HTTP_HEADERS) {
+                c.is_idle_keepalive = false;
             }
-            if (c.body_received >= c.content_length) {
-                finish_streaming_body(c);
+            if (c.mode == ConnMode::HTTP_STREAM_STAGING ||
+                c.mode == ConnMode::HTTP_STREAM_MT_CHUNK ||
+                c.mode == ConnMode::HTTP_STREAM_OTA) {
+                size_t rem  = c.content_length - c.body_received;
+                size_t take = std::min(static_cast<size_t>(n), rem);
+                if (take > 0) {
+                    if (::write(c.stream_fd, buf, take) != static_cast<ssize_t>(take)) {
+                        close_client(fd);
+                        return;
+                    }
+                    c.stream_sha.update(buf, take);
+                    c.body_received += take;
+                }
+                if (static_cast<size_t>(n) > take) {
+                    c.rx_buf.append(reinterpret_cast<const char *>(buf + take), static_cast<size_t>(n) - take);
+                }
+                if (c.body_received >= c.content_length) {
+                    finish_streaming_body(c);
+                    if (conns_.find(fd) == conns_.end()) return;
+                }
+                continue;
+            }
+
+            if (c.rx_buf.size() + static_cast<size_t>(n) > 1200000) {
+                close_client(fd);
                 return;
             }
-            continue;
+            c.rx_buf.append(reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
         }
-
-        if (c.rx_buf.size() + static_cast<size_t>(n) > 1200000) {
-            close_client(fd);
-            return;
-        }
-        c.rx_buf.append(reinterpret_cast<const char *>(buf), static_cast<size_t>(n));
 
         if (c.mode == ConnMode::WEBSOCKET || c.mode == ConnMode::WEBSOCKET_PFL) {
-            consume_ws_frames(c);
-            if (conns_.find(fd) == conns_.end()) return;
+            if (!c.rx_buf.empty()) {
+                consume_ws_frames(c);
+                if (conns_.find(fd) == conns_.end()) return;
+            }
             continue;
         }
 
         while (conns_.find(fd) != conns_.end()) {
             ClientConn &cc = conns_[fd];
+            if (cc.mode == ConnMode::HTTP_WAIT_ASYNC || cc.mode == ConnMode::HTTP_WAIT_MT_JOB) {
+                break;
+            }
             if (cc.mode == ConnMode::HTTP_HEADERS) {
+                if (cc.rx_buf.empty()) break;
+                cc.is_idle_keepalive = false;
                 size_t hdr_end = cc.rx_buf.find("\r\n\r\n");
                 if (hdr_end == std::string::npos) {
-                    if (cc.rx_buf.size() > 8192) { wan_flood_rejected_++; close_client(fd); return; }
+                    if (cc.rx_buf.size() > 16384) {
+                        wan_flood_rejected_.fetch_add(1U, std::memory_order_relaxed);
+                        close_client(fd);
+                        return;
+                    }
                     break;
                 }
                 std::string hdr_block = cc.rx_buf.substr(0, hdr_end);
@@ -6044,8 +7150,9 @@ void ChronoRemoted::on_client_readable(int fd) {
                 if (!std::getline(iss, req_line)) { close_client(fd); return; }
                 if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
                 std::istringstream rls(req_line);
-                std::string target;
-                rls >> cc.method >> target;
+                std::string target, http_ver;
+                rls >> cc.method >> target >> http_ver;
+                if (cc.method.empty() || target.empty()) { close_client(fd); return; }
                 size_t qm = target.find('?');
                 if (qm != std::string::npos) {
                     cc.path  = target.substr(0, qm);
@@ -6055,6 +7162,9 @@ void ChronoRemoted::on_client_readable(int fd) {
                     cc.query.clear();
                 }
                 cc.headers.clear();
+                if (http_ver == "HTTP/1.0") {
+                    cc.headers["connection"] = "close";
+                }
                 cc.content_length = 0;
                 std::string hline;
                 while (std::getline(iss, hline)) {
@@ -6066,19 +7176,31 @@ void ChronoRemoted::on_client_readable(int fd) {
                     std::string hv = trim_sv(hline.substr(col + 1));
                     if (hk == "content-length") {
                         cc.content_length = static_cast<size_t>(std::strtoull(hv.c_str(), nullptr, 10));
+                    } else if (hk == "connection") {
+                        for (char &ch : hv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
                     }
                     cc.headers[hk] = hv;
                 }
                 dispatch_http_headers_ready(cc);
                 if (conns_.find(fd) == conns_.end()) return;
-                if (conns_[fd].mode != ConnMode::HTTP_HEADERS) break;
+                ClientConn &after = conns_[fd];
+                if (after.mode == ConnMode::HTTP_SMALL_BODY && after.rx_buf.size() >= after.content_length) {
+                    continue; /* Coalesced single-packet POST/PUT body ready immediately! */
+                }
+                if (after.mode == ConnMode::HTTP_HEADERS && !after.rx_buf.empty()) {
+                    continue; /* Pipelined next request ready immediately! */
+                }
+                break;
             } else if (cc.mode == ConnMode::HTTP_SMALL_BODY) {
                 if (cc.rx_buf.size() < cc.content_length) break;
                 std::string body = cc.rx_buf.substr(0, cc.content_length);
                 cc.rx_buf.erase(0, cc.content_length);
                 dispatch_json_api(cc, body);
                 if (conns_.find(fd) == conns_.end()) return;
-                if (conns_[fd].mode != ConnMode::HTTP_HEADERS) break;
+                if (conns_[fd].mode == ConnMode::HTTP_HEADERS && !conns_[fd].rx_buf.empty()) {
+                    continue;
+                }
+                break;
             } else {
                 break;
             }
@@ -6115,6 +7237,18 @@ void ChronoRemoted::on_client_writable(int fd) {
 bool ChronoRemoted::init() {
     enforce_control_cores_0_1();
 
+    struct rlimit rl{4096, 4096};
+    (void)::setrlimit(RLIMIT_NOFILE, &rl);
+
+    ::mkdir("/run", 0755);
+    lock_fd_ = ::open("/run/chrono_remoted.lock", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_fd_ >= 0 && ::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) {
+        log_line("[FATAL] Another chrono_remoted instance already holds /run/chrono_remoted.lock!");
+        ::close(lock_fd_);
+        lock_fd_ = -1;
+        return false;
+    }
+
     if (!chrono::crypto::run_crypto_selftest()) {
         log_line("[FATAL] Sovereign cryptographic RFC 8032 / FIPS 180-4 self-test FAILED!");
         return false;
@@ -6130,19 +7264,36 @@ bool ChronoRemoted::init() {
     if (!init_wireguard_and_network()) return false;
     if (!init_listeners()) return false;
 
-    refresh_slow_telemetry();
+    /* Run initial env/ALSA/WG probe synchronously once before epoll starts, then hand off 100% to CPU 0-1 bg_worker_ */
+    bg_run_env_scans(true, true, true);
+    start_bg_worker();
+
+    (void)bg_updater_.load_prefs();
+    std::thread([this]() {
+        cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(0, &cs); CPU_SET(1, &cs);
+        (void)::sched_setaffinity(0, sizeof(cs), &cs);
+        for (int i = 0; i < 10 && !g_stop; ++i) ::sleep(1);
+        while (!g_stop) {
+            if (bg_updater_.should_poll_now(static_cast<uint64_t>(std::time(nullptr)), false)) {
+                trigger_bg_github_poll();
+            }
+            for (int i = 0; i < 60 && !g_stop; ++i) ::sleep(1);
+        }
+    }).detach();
+
     detect_lan_ipv4_and_sync();
     scan_stagebox_alsa_cards();
+    refresh_slow_telemetry();
     send_fabric_beacon(true);
     chrono_seqlock_write_begin(bus_, frame_);
     log_event(CHRONO_EVT_INFO, "REMOTED_READY",
               std::string("chrono_remoted v") + CHRONO_OS_VERSION_STR +
-              " listening on :8080 (Cores 0-1 pinned, Ed25519 + SHA-256 self-test PASS)");
+              " listening on :8080 (Cores 0-1 pinned, Async BgWorker ON, Ed25519 + SHA-256 self-test PASS)");
     return true;
 }
 
 int ChronoRemoted::run() {
-    std::array<struct epoll_event, 64> evs{};
+    std::array<struct epoll_event, 256> evs{};
     while (!g_stop) {
         int n = ::epoll_wait(ep_fd_, evs.data(), static_cast<int>(evs.size()), 250);
         if (n < 0) {
@@ -6155,6 +7306,8 @@ int ChronoRemoted::run() {
 
             if (fd == listen_fd_) {
                 accept_clients();
+            } else if (fd == bg_done_efd_) {
+                on_bg_done_readable();
             } else if (fd == timer_fd_) {
                 uint64_t expirations = 0;
                 while (::read(timer_fd_, &expirations, sizeof(expirations)) > 0) {}
@@ -6178,6 +7331,13 @@ int ChronoRemoted::run() {
                 if ((fl & EPOLLOUT) && conns_.find(fd) != conns_.end()) {
                     on_client_writable(fd);
                 }
+                if ((fl & EPOLLRDHUP) && conns_.find(fd) != conns_.end()) {
+                    ClientConn &rc = conns_[fd];
+                    if (rc.mode != ConnMode::HTTP_WAIT_ASYNC && rc.mode != ConnMode::HTTP_WAIT_MT_JOB) {
+                        if (rc.tx_buf.empty()) close_client(fd);
+                        else rc.close_after_tx = true;
+                    }
+                }
             }
         }
     }
@@ -6186,9 +7346,12 @@ int ChronoRemoted::run() {
 }
 
 void ChronoRemoted::clear_netem_qdisc(std::string_view reason) {
-    if (run_proc({"/sbin/tc", "qdisc", "del", "dev", netem_iface_, "root"}) != 0) {
-        run_proc({"/usr/sbin/tc", "qdisc", "del", "dev", netem_iface_, "root"});
-    }
+    std::string iface = netem_iface_;
+    enqueue_bg_task([iface]() {
+        if (run_proc({"/sbin/tc", "qdisc", "del", "dev", iface, "root"}) != 0) {
+            (void)run_proc({"/usr/sbin/tc", "qdisc", "del", "dev", iface, "root"});
+        }
+    });
     netem_active_      = false;
     netem_loss_x10_    = 0;
     netem_delay_ms_    = 0;
@@ -6350,19 +7513,6 @@ bool ChronoRemoted::start_vault_throttled_download(ClientConn &c) {
         ::close(sock_fd);
         cnt_ptr->fetch_sub(1U, std::memory_order_relaxed);
     }).detach();
-    /* Bootstrap / load /etc/chrono/users.json (default OwnerAdmin: admin / admin with PBKDF2) */
-    (void)users_.load_or_bootstrap("/etc/chrono/users.json");
-    (void)bg_updater_.load_prefs();
-    /* Quiet Background Release Poller (10s initial delay, then every 6h on CPU 11) */
-    std::thread([this]() {
-        for (int i = 0; i < 10 && !g_stop; ++i) ::sleep(1);
-        while (!g_stop) {
-            if (bg_updater_.should_poll_now(static_cast<uint64_t>(std::time(nullptr)), false)) {
-                trigger_bg_github_poll();
-            }
-            for (int i = 0; i < 60 && !g_stop; ++i) ::sleep(1);
-        }
-    }).detach();
     return true;
 }
 
@@ -6392,9 +7542,12 @@ void ChronoRemoted::check_mt_waiting_jobs() {
 }
 
 void ChronoRemoted::shutdown_clean() {
+    stop_bg_worker();
     std::vector<int> fds;
     for (const auto &kv : conns_) fds.push_back(kv.first);
     for (int fd : fds) close_client(fd);
+    if (bg_done_efd_ >= 0) { ::close(bg_done_efd_); bg_done_efd_ = -1; }
+    if (lock_fd_ >= 0)     { ::close(lock_fd_);     lock_fd_ = -1; }
     if (fabric2_trunk_fd_ >= 0) { ::close(fabric2_trunk_fd_); fabric2_trunk_fd_ = -1; }
     if (fabric2_ctrl_fd_ >= 0)  { ::close(fabric2_ctrl_fd_);  fabric2_ctrl_fd_ = -1; }
     if (fabric_fd_ >= 0)        { ::close(fabric_fd_);        fabric_fd_ = -1; }

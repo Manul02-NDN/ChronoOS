@@ -27,9 +27,13 @@
 #include <qos2.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -649,6 +653,16 @@ bool ChronoIemServer::start_network(uint16_t audio_port, uint16_t ctrl_port) {
         return false;
     }
 
+    /* Set 50 ms SO_RCVTIMEO on ctrl_sock_ so Linux recvfrom() never hangs in __skb_wait_for_more_packets on SIGTERM! */
+#if defined(_WIN32)
+    DWORD rcv_to_ms = 50;
+    (void)::setsockopt(static_cast<SOCKET>(ctrl_sock_), SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<const char *>(&rcv_to_ms), sizeof(rcv_to_ms));
+#else
+    struct timeval rcv_tv{ 0, 50000 };
+    (void)::setsockopt(static_cast<int>(ctrl_sock_), SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+#endif
+
     /* Configure WMM Voice (AC_VO, DSCP EF 46 = TOS 0xB8) */
     int tos = 0xB8;
     qos_info_.dscp_tos_ok = (::setsockopt(static_cast<int>(audio_sock_), IPPROTO_IP, IP_TOS,
@@ -692,6 +706,7 @@ void ChronoIemServer::stop_network() {
 #if defined(_WIN32)
         ::closesocket(static_cast<SOCKET>(ctrl_sock_));
 #else
+        (void)::shutdown(static_cast<int>(ctrl_sock_), SHUT_RDWR);
         ::close(static_cast<int>(ctrl_sock_));
 #endif
         ctrl_sock_ = -1;
@@ -741,18 +756,34 @@ bool ChronoIemServer::send_bus_packet_udp(uint8_t bus_id, const uint8_t *pkt, si
 }
 
 void ChronoIemServer::ctrl_thread_main() {
+#if !defined(_WIN32) && defined(__linux__)
+    /* Confine CMON2 UDP :50221 control socket thread to NIC/IO Core 3 (never isolated Hard-RT Cores 4-9) */
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(3, &cs);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
+#endif
     uint8_t buf[1024];
     std::vector<uint8_t> reply;
     while (net_running_.load(std::memory_order_acquire)) {
+        const int fd = static_cast<int>(ctrl_sock_);
+        if (fd < 0) break;
         sockaddr_in src{};
         socklen_t slen = sizeof(src);
-        const int n = ::recvfrom(static_cast<int>(ctrl_sock_), reinterpret_cast<char *>(buf),
+        const int n = ::recvfrom(fd, reinterpret_cast<char *>(buf),
                                  static_cast<int>(sizeof(buf)), 0, reinterpret_cast<sockaddr *>(&src), &slen);
-        if (n <= 0) break;
+        if (n <= 0) {
+#if !defined(_WIN32)
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+#else
+            if (n < 0 && WSAGetLastError() == WSAETIMEDOUT) continue;
+#endif
+            break;
+        }
         reply.clear();
         if (handle_control_packet(buf, static_cast<size_t>(n), src.sin_addr.s_addr, ntohs(src.sin_port),
                                   mono_now_ns(), &reply) && !reply.empty()) {
-            ::sendto(static_cast<int>(ctrl_sock_), reinterpret_cast<const char *>(reply.data()),
+            ::sendto(fd, reinterpret_cast<const char *>(reply.data()),
                      static_cast<int>(reply.size()), 0, reinterpret_cast<sockaddr *>(&src), slen);
         }
     }

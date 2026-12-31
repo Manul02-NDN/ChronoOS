@@ -33,7 +33,10 @@
 #define CHRONO_SHM_PATH          "/chrono_bus_v1"
 #define CHRONO_SHM_FS_PATH       "/dev/shm/chrono_bus_v1"
 #define CHRONO_SHM_MAGIC         0x4348524F4E4F5331ULL /* "CHRONOS1" */
-#define CHRONO_SHM_VERSION       0x00080000U           /* v1.4.0-unified */
+#define CHRONO_SHM_VERSION       0x00090000U           /* v2.3.1-carbon-rt */
+
+#define CHRONO_CFX_STAGE_CHANNELS 64
+#define CHRONO_CFX_SLOTS_PER_CH   4
 
 #define CHRONO_MAX_CORES         16
 #define CHRONO_ACTIVE_XEON_CORES 12
@@ -149,7 +152,11 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_SET_AOIP_RX_CFG    = 45, /* u32[0]=asrc_bypass(0/1), [1]=buffer_ms_x10, [2]=allow_single_nic_2022_7(0/1) */
     CHRONO_CMD_MT_LOAD            = 46, /* u32[0]=mode(0=OFF,1=VSC,2=LAN_SPLIT), [1]=pin_to_ram(0/1), [2]=lan_offset, [3]=loop(0/1) */
     CHRONO_CMD_MT_TRANSPORT       = 47, /* u32[0]=act(0=STOP,1=PLAY,2=PAUSE,3=SEEK,4=LOOP,5=TRIM,6=MODE), [1]=p1, [2]=p2, [3]=p3; i32[0]=trim_x10 */
-    CHRONO_CMD_MT_JOB             = 48  /* u32[0]=job_id, [1]=op(1=FINALIZE,2=GEN_DEMO,3=IMPORT_VAULT), [2]=ch, [3]=dur_sec */
+    CHRONO_CMD_MT_JOB             = 48, /* u32[0]=job_id, [1]=op(1=FINALIZE,2=GEN_DEMO,3=IMPORT_VAULT), [2]=ch, [3]=dur_sec */
+    CHRONO_CMD_SET_IEM_BUS_DSP    = 49, /* u32[0]=bus(1..16), [1]=block(1..4), [2]=flags/mode, [3]=p3; i32[0..3]=x100 */
+    CHRONO_CMD_SET_IEM_AUTH       = 50, /* u32[0]=op(1=set_pin,2=set_audio_stream), [1]=bus(1..16), [2]=val */
+    CHRONO_CMD_CFX_CONTROL        = 51, /* u32[0]=op(1=insert,2=bypass,3=preset,4=param), [1]=ch(0..63), [2]=slot(0..3), [3]=id_or_idx; i32[0]=val_x1000 */
+    CHRONO_CMD_CLEAR_CLIP_ALERTS  = 52  /* u32[0]=ch(0..255 or 0xFFFF for all) */
 };
 
 #define CHRONO_MAX_MIDI_PORTS    16
@@ -621,6 +628,29 @@ typedef struct ChronoAudioState {
     uint64_t mt_ram_bytes;           /* Bytes pinned in ECC RAM (if mt_pin_to_ram == 1) */
     char     mt_session_id[48];
     char     mt_title[48];
+
+    /* Stage ChronoFX 50-Plugin Zero-Latency Rack Snapshot (64 ch x 4 slots) & 16-Bus 0-smp IEM DSP */
+    struct {
+        uint16_t capsule_id;    /* 0 = empty, 1..50 = ChronoFX capsule */
+        uint8_t  bypassed;      /* 0 = active, 1 = bypassed */
+        uint8_t  preset_index;  /* 0..7 */
+        int32_t  param_x1000[4];/* 4 parameters * 1000 */
+    } cfx_slots[CHRONO_CFX_STAGE_CHANNELS][CHRONO_CFX_SLOTS_PER_CH];
+
+    struct {
+        uint8_t eq_on;
+        uint8_t comp_on;
+        uint8_t reverb_on;
+        uint8_t limiter_on;
+        int16_t low_db_x10;
+        int16_t mid_db_x10;
+        int16_t high_db_x10;
+        int16_t comp_thresh_x10;
+        int16_t reverb_mix_pct;
+        int16_t width_pct;      /* 0..200 (100 = normal stereo) */
+        int16_t ceiling_db_x10; /* e.g. -10 = -1.0 dBFS */
+        int16_t reserved_pad;
+    } iem_bus_dsp[CHRONO_MAX_AUX_BUSES];
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */
@@ -780,10 +810,11 @@ inline bool chrono_pfl_pop(ChronoSharedBus *bus, ChronoPflSlot &slot_out) noexce
     return true;
 }
 
-/* Lock-free Vyukov Bounded MPSC Command Enqueue (0 mutexes) */
+/* Lock-free Vyukov Bounded MPSC Command Enqueue (0 mutexes, strictly bounded retries — zero infinite spin) */
 inline bool chrono_cmd_enqueue(ChronoSharedBus *bus, const ChronoCommandSlot &cmd_in) noexcept {
+    if (!bus) return false;
     uint64_t pos = bus->cmd_enqueue_pos.load(std::memory_order_relaxed);
-    for (;;) {
+    for (uint32_t attempt = 0; attempt < 64U; ++attempt) {
         ChronoCommandSlot &slot = bus->cmd_ring[pos & (CHRONO_CMD_RING_CAPACITY - 1U)];
         uint64_t seq = slot.seq.load(std::memory_order_acquire);
         intptr_t dif = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
@@ -804,15 +835,19 @@ inline bool chrono_cmd_enqueue(ChronoSharedBus *bus, const ChronoCommandSlot &cm
         } else if (dif < 0) {
             return false; /* Queue full */
         } else {
-            pos = bus->cmd_enqueue_pos.load(std::memory_order_relaxed);
+            uint64_t next_pos = bus->cmd_enqueue_pos.load(std::memory_order_relaxed);
+            if (next_pos == pos) return false;
+            pos = next_pos;
         }
     }
+    return false;
 }
 
-/* Lock-free Bounded Command Dequeue (RT Consumer) */
+/* Lock-free Bounded Command Dequeue (RT Consumer, strictly bounded retries) */
 inline bool chrono_cmd_dequeue(ChronoSharedBus *bus, ChronoCommandSlot &cmd_out) noexcept {
+    if (!bus) return false;
     uint64_t pos = bus->cmd_dequeue_pos.load(std::memory_order_relaxed);
-    for (;;) {
+    for (uint32_t attempt = 0; attempt < 64U; ++attempt) {
         ChronoCommandSlot &slot = bus->cmd_ring[pos & (CHRONO_CMD_RING_CAPACITY - 1U)];
         uint64_t seq = slot.seq.load(std::memory_order_acquire);
         intptr_t dif = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1ULL);
@@ -833,9 +868,12 @@ inline bool chrono_cmd_dequeue(ChronoSharedBus *bus, ChronoCommandSlot &cmd_out)
         } else if (dif < 0) {
             return false; /* Queue empty */
         } else {
-            pos = bus->cmd_dequeue_pos.load(std::memory_order_relaxed);
+            uint64_t next_pos = bus->cmd_dequeue_pos.load(std::memory_order_relaxed);
+            if (next_pos == pos) return false;
+            pos = next_pos;
         }
     }
+    return false;
 }
 #endif /* __cplusplus */
 

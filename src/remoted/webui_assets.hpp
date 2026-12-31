@@ -157,7 +157,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   <div class="brand">
     <div class="logo">~</div>
     <div>
-      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.3.0</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
+      <div class="brand-title">ChronoOS <span class="badge" id="verBadge">v2.3.1</span> <span class="badge mono" id="lastActPill" style="display:none"></span></div>
       <div class="brand-sub"><span class="ws-led" id="wsPulseDot"></span><span id="liveSummary">Онлайн • 48 кГц • RT &lt; 10 мкс • Очікування підключення</span></div>
     </div>
   </div>
@@ -396,6 +396,11 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
         <button class="btn sm" id="mxActiveBtn" onclick="mxToggleActiveOnly()">Тільки активні</button>
         <button class="btn sm" id="mxStereoBtn" onclick="mxToggleStereo()">Поканально</button>
         <button class="btn sm" id="mxDensBtn" onclick="mxCycleDensity()">26px</button>
+        <select id="mxChCapSel" style="width:auto" onchange="mxSetChCap(this.value)" title="Кількість видимих каналів на пристрій">
+          <option value="24">24 кан./пристр.</option>
+          <option value="64">64 кан./пристр.</option>
+          <option value="256">256 кан. (Повна 512×512)</option>
+        </select>
         <button class="btn sm" onclick="vbExpandAll(false)">Розгорнути всі</button>
         <button class="btn sm" onclick="vbExpandAll(true)">Згорнути всі</button>
         <button class="btn sm ok" onclick="mxPaintDiagPreset()" data-write="1">Діагональ 1:1</button>
@@ -410,10 +415,12 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
     </div>
   </section>
 
-  <!-- TAB 2: СЦЕНА ТА MIDI (3 SUB-PILLS) -->
+  <!-- TAB 2: СЦЕНА, ПЛАГІНИ .CFX, CHRONOIEM ТА MIDI (5 SUB-PILLS) -->
   <section class="tab-pane" id="tab-2">
     <div class="sub-pill">
-      <button class="sub-btn active" id="s2-0" onclick="showSub(2,0)">Мікрофони та Обробка</button>
+      <button class="sub-btn active" id="s2-0" onclick="showSub(2,0)">Мікрофони та Преампи</button>
+      <button class="sub-btn" id="s2-3" onclick="showSub(2,3)">Сценічні плагіни .CFX (50)</button>
+      <button class="sub-btn" id="s2-4" onclick="showSub(2,4)">Лінії ChronoIEM (1..16)</button>
       <button class="sub-btn" id="s2-1" onclick="showSub(2,1)">Звукові карти Auto-Air</button>
       <button class="sub-btn" id="s2-2" onclick="showSub(2,2)">MIDI та Метроном</button>
     </div>
@@ -427,7 +434,15 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
         <canvas id="meterCanvas" width="1200" height="96" style="width:100%;height:96px;background:var(--bg-inset);border-radius:8px;border:1px solid var(--border);margin-bottom:12px"></canvas>
         <div class="grid2">
           <div>
-            <div class="field"><label>Канал сцени (1..64)</label><input id="stCh" type="number" min="0" max="63" value="0"></div>
+            <div class="field"><label>Канал сцени (0..63 → Вхід 1..64)</label><input id="stCh" type="number" min="0" max="63" value="0" onchange="syncStageChannelUi()"></div>
+            <div class="row" style="margin-bottom:10px">
+              <button class="btn sm" id="st48vBtn" onclick="toggleStageFlag('48v')" data-write="1">+48V Фантом</button>
+              <button class="btn sm" id="stPadBtn" onclick="toggleStageFlag('pad')" data-write="1">-20 дБ Pad</button>
+              <button class="btn sm" id="stPhiBtn" onclick="toggleStageFlag('phase')" data-write="1">Ø Фаза</button>
+              <button class="btn sm" id="stHpfBtn" onclick="toggleStageFlag('hpf')" data-write="1">HPF 80 Гц</button>
+              <button class="btn sm" id="stMuteBtn" onclick="toggleStageFlag('mute')" data-write="1">Mute</button>
+              <button class="btn sm warn" id="stClipBadge" onclick="clearStageClips()" data-write="1" title="Скинути індикатор перевантаження АЦП">Clip: 0 (Скинути)</button>
+            </div>
             <div class="field"><label>Точка відбору цифрового спліту в студію</label>
               <select id="stTap" onchange="setSplitTap()" data-write="1">
                 <option value="0">До обробки — Bit-Exact L0 (Преамп)</option>
@@ -488,6 +503,102 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
         <div id="midiDevList" class="list-box"></div>
       </div>
     </div>
+
+    <div class="sub-pane" id="sub-2-3">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title">Сценічний DSP-рек ChronoFX (50 плагінів .CFX · 0-smp Hard-RT · CPU 4–9)</span>
+          <span class="badge ok mono" id="cfxRtBadge">0-smp • rt_alloc = 0</span>
+        </div>
+        <div class="grid3">
+          <div class="field"><label>Канал сцени (1..64)</label>
+            <select id="cfxChSel" onchange="refreshCfxRack()"></select>
+          </div>
+          <div class="field"><label>Слот інсерту (1..4)</label>
+            <select id="cfxSlotSel" onchange="renderActiveCfxSlot()">
+              <option value="0">Слот 1 (Pre-EQ / Чистка)</option>
+              <option value="1">Слот 2 (Еквалізація / Тон)</option>
+              <option value="2">Слот 3 (Динаміка / Сатурація)</option>
+              <option value="3">Слот 4 (Простір / Інструмент)</option>
+            </select>
+          </div>
+          <div class="field"><label>Капсула ChronoFX (50 плагінів)</label>
+            <select id="cfxPluginSel" data-write="1"></select>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:12px">
+          <button class="btn cta sm" onclick="cfxInsertSelected()" data-write="1">Вставити плагін у слот</button>
+          <button class="btn sm" id="cfxBypassBtn" onclick="cfxToggleBypass()" data-write="1">Активний (Без обходу)</button>
+          <select id="cfxPresetSel" style="width:auto" onchange="cfxApplyPreset(this.value)" data-write="1">
+            <option value="0">Пресет 1 — Студійний еталон</option>
+            <option value="1">Пресет 2 — Концертна сцена</option>
+            <option value="2">Пресет 3 — Прямий ефір R128</option>
+          </select>
+          <button class="btn danger sm" onclick="cfxRemoveSlot()" data-write="1">Очистити слот</button>
+          <span class="muted mono" id="cfxStatusMsg">Оберіть капсулу для вставки</span>
+        </div>
+        <div class="grid2" id="cfxParamsBox">
+          <div class="field"><label id="cfxP0Lbl">Параметр 1: <b id="cfxP0Val">0.50</b></label><input id="cfxP0" type="range" min="0" max="1000" value="500" oninput="cfxSlideParam(0,this.value)" data-write="1"></div>
+          <div class="field"><label id="cfxP1Lbl">Параметр 2: <b id="cfxP1Val">0.00</b></label><input id="cfxP1" type="range" min="0" max="1000" value="0" oninput="cfxSlideParam(1,this.value)" data-write="1"></div>
+          <div class="field"><label id="cfxP2Lbl">Параметр 3: <b id="cfxP2Val">0.50</b></label><input id="cfxP2" type="range" min="0" max="1000" value="500" oninput="cfxSlideParam(2,this.value)" data-write="1"></div>
+          <div class="field"><label id="cfxP3Lbl">Параметр 4: <b id="cfxP3Val">1.00</b></label><input id="cfxP3" type="range" min="0" max="1000" value="1000" oninput="cfxSlideParam(3,this.value)" data-write="1"></div>
+        </div>
+        <div id="cfxSlotsOverview" class="row" style="margin-top:8px"></div>
+      </div>
+    </div>
+
+    <div class="sub-pane" id="sub-2-4">
+      <div class="card">
+        <div class="card-h">
+          <span class="card-title">Персональні моніторні лінії ChronoIEM (Шини Aux 1..16 · CMON2 &lt;5 мс · Серверний 0-smp DSP)</span>
+          <button class="btn sm" onclick="refreshIemBuses()">Оновити стан IEM</button>
+        </div>
+        <div class="grid2">
+          <div>
+            <div class="field"><label>Обрана моніторна лінія (Aux 1..16)</label>
+              <select id="iemBusSel" onchange="onSelectIemBus(this.value)"></select>
+            </div>
+            <div class="row" style="gap:14px;align-items:flex-start;margin-top:8px">
+              <div style="text-align:center;background:var(--bg-inset);padding:10px;border-radius:10px;border:1px solid var(--border)">
+                <img id="iemQrImg" src="/api/v1/iem/qr?bus=1" alt="QR ChronoIEM" style="width:136px;height:136px;background:#fff;border-radius:8px;padding:4px;display:block">
+                <div class="mono muted" id="iemQrCaption" style="margin-top:6px">Шина Aux 1 • UDP :50220</div>
+              </div>
+              <div style="flex:1">
+                <div class="field"><label>Майстер-рівень шини: <b id="iemMasterVal">0.0 дБ</b></label>
+                  <input id="iemMasterRange" type="range" min="-600" max="120" value="0" oninput="onIemMasterSlide(this.value)" data-write="1">
+                </div>
+                <div class="field"><label>Стереоширина (Width): <b id="iemWidthVal">100%</b></label>
+                  <input id="iemWidthRange" type="range" min="0" max="200" value="100" oninput="onIemDspChange()" data-write="1">
+                </div>
+                <div class="field"><label>Кімнатний реверб (0-smp Ambience): <b id="iemRevVal">15%</b></label>
+                  <input id="iemRevRange" type="range" min="0" max="100" value="15" oninput="onIemDspChange()" data-write="1">
+                </div>
+              </div>
+            </div>
+          </div>
+          <div>
+            <div class="row" style="margin-bottom:8px">
+              <label class="row muted"><input type="checkbox" id="iemEqOn" checked onchange="onIemDspChange()" data-write="1"> 3-смуговий EQ</label>
+              <label class="row muted"><input type="checkbox" id="iemCompOn" checked onchange="onIemDspChange()" data-write="1"> Компресор</label>
+              <label class="row muted"><input type="checkbox" id="iemRevOn" onchange="onIemDspChange()" data-write="1"> Реверб</label>
+              <label class="row muted"><input type="checkbox" id="iemLimOn" checked onchange="onIemDspChange()" data-write="1"> Лімітер захисту слуху</label>
+            </div>
+            <div class="field"><label>Низькі (Low Shelf): <b id="iemLowVal">0.0 дБ</b></label>
+              <input id="iemLowRange" type="range" min="-120" max="120" value="0" oninput="onIemDspChange()" data-write="1">
+            </div>
+            <div class="field"><label>Середні (Presence): <b id="iemMidVal">0.0 дБ</b></label>
+              <input id="iemMidRange" type="range" min="-120" max="120" value="0" oninput="onIemDspChange()" data-write="1">
+            </div>
+            <div class="field"><label>Високі (Air): <b id="iemHighVal">0.0 дБ</b></label>
+              <input id="iemHighRange" type="range" min="-120" max="120" value="0" oninput="onIemDspChange()" data-write="1">
+            </div>
+            <div class="field"><label>Стеля лімітера (Ceiling): <b id="iemCeilVal">-1.0 дБFS</b></label>
+              <input id="iemCeilRange" type="range" min="-180" max="0" value="-10" oninput="onIemDspChange()" data-write="1">
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 3: СИСТЕМА ТА ДОСТУП (ADMIN ONLY — 4 SUB-PILLS) -->
@@ -508,7 +619,22 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
             <input id="newPassVal" type="password" placeholder="Новий пароль" style="flex:1">
             <button class="btn cta sm" onclick="changeOwnPassword()">Змінити мій пароль</button>
           </div>
-          <div id="usersList" class="list-box"></div>
+          <div id="usersList" class="list-box" style="margin-bottom:10px"></div>
+          <details>
+            <summary>Створити нового користувача RBAC</summary>
+            <div class="row" style="margin-top:8px">
+              <input id="addUsrName" type="text" placeholder="Логін (напр. foh_eng)" style="width:130px">
+              <input id="addUsrPass" type="password" placeholder="Пароль" style="width:110px">
+              <select id="addUsrRole" style="width:auto">
+                <option value="Engineer">Engineer (Звукорежисер)</option>
+                <option value="Talent">Talent (Музикант IEM)</option>
+                <option value="Observer">Observer (Спостерігач)</option>
+                <option value="Admin">Admin (Адміністратор)</option>
+              </select>
+              <input id="addUsrAux" type="number" min="1" max="16" value="1" style="width:68px" title="Aux 1..16 для Talent">
+              <button class="btn ok sm" onclick="createRbacUser()">Додати</button>
+            </div>
+          </details>
         </div>
         <div class="card">
           <div class="card-h"><span class="card-title">Запити на доступ (Схвалення ролей)</span><button class="btn sm" onclick="refreshRequests()">Оновити</button></div>
@@ -532,12 +658,17 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
           <div id="otaMsg" class="mono muted"></div>
         </div>
         <div class="card">
-          <div class="card-h"><span class="card-title">Завантаження локального пакета (.ota / staging)</span></div>
-          <div class="row">
-            <input id="stgFile" type="file" style="flex:1">
-            <button class="btn sm" onclick="uploadStaging()">Завантажити</button>
+          <div class="card-h">
+            <span class="card-title">Прошивка резервного слота NVMe (.ota Ed25519) та Staging</span>
+            <span class="badge mono" id="otaStandbyBadge">Резерв: Слот B</span>
           </div>
-          <progress id="stgProg" value="0" max="100" style="width:100%;margin-top:8px"></progress>
+          <div class="row" style="margin-bottom:8px">
+            <input id="stgFile" type="file" accept=".ota,.iso,.wav,.sfz,.bin" style="flex:1">
+            <button class="btn blue sm" onclick="uploadOtaCapsule(false)">Прошити .OTA у резерв</button>
+            <button class="btn warn sm" onclick="activateStandbySlot()">Активувати слот + Ребут</button>
+            <button class="btn sm" onclick="uploadStaging()">У Staging</button>
+          </div>
+          <progress id="stgProg" value="0" max="100" style="width:100%;margin-top:4px"></progress>
           <div id="stgMsg" class="mono muted" style="margin-top:4px"></div>
         </div>
       </div>
@@ -554,6 +685,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
         <div class="row">
           <button class="btn warn sm" onclick="applyNetwork()">Застосувати з 60-с відкатом</button>
           <button class="btn ok sm" onclick="confirmNetwork()">Підтвердити налаштування</button>
+          <button class="btn danger sm" onclick="rollbackNetworkNow()">Відкотити зараз</button>
           <span class="muted" id="netMsg"></span>
         </div>
       </div>
@@ -568,7 +700,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
         <div id="cpuGrid" class="cpu-grid"></div>
       </div>
       <div class="card">
-        <div class="card-h"><span class="card-title">Журнал подій безпеки та системи</span><button class="btn sm" onclick="clearEventLog()">Очистити</button></div>
+        <div class="card-h"><span class="card-title">Журнал подій безпеки та системи</span><div class="row"><a class="btn sm blue" href="/api/v1/system/diagnostics/export" target="_blank" onclick="exportLvDiag(event)">Експорт .lvdiag</a><button class="btn sm" onclick="refreshEvents()">Оновити журнал</button><button class="btn sm" onclick="clearEventLog()">Очистити</button></div></div>
         <div id="evtBox" class="list-box mono"></div>
         <details>
           <summary>Інженерне тестування мережі (HiL NetEm)</summary>
@@ -703,16 +835,66 @@ document.addEventListener('pointerdown', (e) => {
   setTimeout(() => dot.remove(), 400);
 });
 
+const pollInFlight = {};
+let activePointerContainer = null;
+let mxChCap = 24;
+let stageChCache = [];
+let cfxRackCache = {};
+let iemBusesCache = [];
+let pflWasmInst = null, pflNextPlayTime = 0;
+
+document.addEventListener('pointerdown', (ev) => { activePointerContainer = ev.target; }, true);
+document.addEventListener('pointerup', () => { setTimeout(() => { activePointerContainer = null; }, 120); }, true);
+
+/* Reactive DOM updater: NEVER overwrites a container while user holds focus / open <select> inside it or when markup is unchanged */
+function safeSetHtmlIfChanged(elOrId, nextHtml){
+  const el = typeof elOrId === 'string' ? document.getElementById(elOrId) : elOrId;
+  if (!el) return false;
+  const ae = document.activeElement;
+  if (ae && ae !== document.body && el.contains(ae)) return false;
+  if (activePointerContainer && el.contains(activePointerContainer)) return false;
+  if (el.dataset.domSig === nextHtml) return false;
+  const prevTop = el.scrollTop;
+  el.dataset.domSig = nextHtml;
+  el.innerHTML = nextHtml;
+  el.scrollTop = prevTop;
+  return true;
+}
+
+function escHtml(s){
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
 function hdrs(extra){ const h = Object.assign({}, extra||{}); if (token) h['Authorization'] = 'Bearer ' + token; return h; }
-async function api(url, opts){
-  opts = opts || {};
+function api(url, opts){
+  opts = Object.assign({}, opts || {});
   opts.headers = hdrs(opts.headers);
+  const timeoutMs = opts.timeoutMs || 6000;
+  delete opts.timeoutMs;
+  if (!opts.signal && typeof AbortController !== 'undefined') {
+    const ac = new AbortController();
+    opts.signal = ac.signal;
+    const tid = setTimeout(() => { try { ac.abort(); } catch(_){} }, timeoutMs);
+    return fetch(url, opts).finally(() => clearTimeout(tid));
+  }
   return fetch(url, opts);
+}
+async function apiPoll(key, url, timeoutMs){
+  if (pollInFlight[key]) return null;
+  pollInFlight[key] = true;
+  try {
+    const r = await api(url, { timeoutMs: timeoutMs || 4500 });
+    return r;
+  } catch (_) {
+    return null;
+  } finally {
+    pollInFlight[key] = false;
+  }
 }
 async function apiPost(url, obj, labelOpt){
   const lbl = labelOpt !== undefined ? labelOpt : (lastClickedBtn ? (lastClickedBtn.textContent || '').trim() : '');
   return uiAction(lastClickedBtn, lbl, async () => {
-    const r = await api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj||{}) });
+    const r = await api(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj||{}), timeoutMs: 8000 });
     let d = {}; try { d = await r.json(); } catch(_){}
     return { status: r.status, data: d };
   });
@@ -752,26 +934,39 @@ function toggleLang(){
   applyLang();
 }
 
+function syncOnAirButton(locked){
+  onAirLocked = !!locked;
+  const b = document.getElementById('onAirBtn');
+  if (!b) return;
+  b.className = onAirLocked ? 'btn sm onair-live' : 'btn sm';
+  b.textContent = onAirLocked ? '● ON AIR' : 'ON AIR';
+}
+
 /* Navigation & RBAC Layout */
 function showTab(i){
+  sessionStorage.setItem('chrono_tab', String(i));
   for (let k = 0; k < 4; ++k) {
     const p = document.getElementById('tab-' + k);
     const b = document.getElementById('nav-' + k);
     if (p) p.classList.toggle('active', k === i);
     if (b) b.classList.toggle('active', k === i);
   }
-  if (i === 0) { refreshVault(); refreshMt(); refreshScenes(); }
-  if (i === 1) { refreshFabric(); }
-  if (i === 2) { refreshAudioDevices(); refreshMidi(); }
-  if (i === 3) { refreshUsers(); refreshRequests(); refreshUpdateStatus(); refreshNet(); }
+  if (i === 0) { refreshVault(); refreshMt(); refreshScenes(); refreshAudioRuntime(); }
+  if (i === 1) { refreshFabric(false); }
+  if (i === 2) { refreshStagePreamps(); refreshCfxRack(); refreshIemBuses(); refreshAudioDevices(); refreshMidi(); }
+  if (i === 3) { refreshUsers(); refreshRequests(); refreshUpdateStatus(); refreshNet(); refreshEvents(); }
 }
 function showSub(tab, idx){
-  for (let k = 0; k < 4; ++k) {
+  sessionStorage.setItem('chrono_sub_' + tab, String(idx));
+  for (let k = 0; k < 6; ++k) {
     const p = document.getElementById('sub-' + tab + '-' + k);
     const b = document.getElementById('s' + tab + '-' + k);
     if (p) p.classList.toggle('active', k === idx);
     if (b) b.classList.toggle('active', k === idx);
   }
+  if (tab === 2 && idx === 3) refreshCfxRack();
+  if (tab === 2 && idx === 4) refreshIemBuses();
+  if (tab === 3 && idx === 3) refreshEvents();
 }
 function openRequestsPane(){ showTab(3); showSub(3, 0); refreshRequests(); }
 function openUsersPane(){ showTab(3); showSub(3, 0); refreshUsers(); }
@@ -810,7 +1005,15 @@ function applyRbacView(role, user, auxBus){
   if (isTalent) {
     renderTalentMixer(curAux);
   } else {
-    showTab(0);
+    let savedTab = parseInt(sessionStorage.getItem('chrono_tab') || '0', 10);
+    if (isNaN(savedTab) || savedTab < 0 || savedTab > 3) savedTab = 0;
+    if (savedTab === 3 && !isAdmin) savedTab = 0;
+    if (savedTab === 2 && isObs) savedTab = 0;
+    showTab(savedTab);
+    const s2 = parseInt(sessionStorage.getItem('chrono_sub_2') || '0', 10);
+    if (!isNaN(s2)) showSub(2, s2);
+    const s3 = parseInt(sessionStorage.getItem('chrono_sub_3') || '0', 10);
+    if (!isNaN(s3) && isAdmin) showSub(3, s3);
     connectTelemetryWs();
     if (isAdmin) refreshRequests();
   }
@@ -834,13 +1037,15 @@ function onReqRoleChange(){
 async function doLogin(){
   const u = document.getElementById('inUser').value.trim();
   const p = document.getElementById('inPass').value;
-  const r = await apiPost('/api/v1/auth/login', { username: u, password: p });
+  const r = await apiPost('/api/v1/auth/login', { username: u, password: p }, 'Вхід виконано');
   if (r.status === 200 && r.data.token) {
     token = r.data.token;
     localStorage.setItem('chrono_tok', token);
     document.getElementById('authMsg').textContent = '';
-    if (r.data.default_credentials_active) document.getElementById('defaultCredsBanner').style.display = 'flex';
+    document.getElementById('defaultCredsBanner').style.display = r.data.default_credentials_active ? 'flex' : 'none';
     applyRbacView(r.data.role || 'Admin', r.data.username || u, r.data.aux_bus || 1);
+  } else if (r.status === 202) {
+    document.getElementById('authMsg').textContent = 'Обліковий запис очікує схвалення адміністратором.';
   } else {
     document.getElementById('authMsg').textContent = 'Помилка входу: ' + (r.data.error || ('HTTP ' + r.status));
   }
@@ -854,21 +1059,27 @@ async function doTokenLogin(){
 function doLogout(){
   token = ''; localStorage.removeItem('chrono_tok');
   document.getElementById('defaultCredsBanner').style.display = 'none';
+  stopPfl();
   if (ws) { try { ws.close(); } catch(_){} ws = null; }
   applyRbacView('', '', 1);
 }
 async function checkSession(){
   if (!token) { applyRbacView('', '', 1); return; }
   try {
-    const r = await api('/api/v1/auth/me');
+    const r = await api('/api/v1/auth/me', { timeoutMs: 4500 });
     if (r.status === 200) {
       const d = await r.json();
-      if (d.default_credentials_active) document.getElementById('defaultCredsBanner').style.display = 'flex';
+      if (d.token) { token = d.token; localStorage.setItem('chrono_tok', token); }
+      document.getElementById('defaultCredsBanner').style.display = d.default_credentials_active ? 'flex' : 'none';
+      if (typeof d.on_air_locked === 'boolean') syncOnAirButton(d.on_air_locked);
       applyRbacView(d.role || 'Admin', d.username || 'admin', d.aux_bus || 1);
       return;
     }
+    if (r.status === 401 || r.status === 403) {
+      doLogout();
+      return;
+    }
   } catch(_){}
-  doLogout();
 }
 async function submitRoleRequest(){
   const u = document.getElementById('reqUser').value.trim();
@@ -876,17 +1087,20 @@ async function submitRoleRequest(){
   const role = document.getElementById('reqRole').value;
   const aux = parseInt(document.getElementById('reqAux').value || '1', 10);
   const note = document.getElementById('reqNote').value.trim();
-  const r = await apiPost('/api/v1/auth/request-role', { username: u, password: p, role: role, aux_bus: aux, note: note });
+  const r = await apiPost('/api/v1/auth/request-role', { username: u, password: p, requested_role: role, role: role, aux_bus: aux, note: note });
   const wb = document.getElementById('reqWaitBox');
   if (r.status === 200 || r.status === 201) {
     wb.textContent = 'Запит надіслано. Очікування підтвердження адміністратором...';
     if (reqPollTimer) clearInterval(reqPollTimer);
     reqPollTimer = setInterval(async () => {
-      const lr = await apiPost('/api/v1/auth/login', { username: u, password: p });
-      if (lr.status === 200 && lr.data.token) {
-        clearInterval(reqPollTimer); reqPollTimer = null;
-        token = lr.data.token; localStorage.setItem('chrono_tok', token);
-        applyRbacView(lr.data.role || role, lr.data.username || u, lr.data.aux_bus || aux);
+      const lr = await api('/api/v1/auth/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ username: u, password: p }) });
+      if (lr && lr.status === 200) {
+        const ld = await lr.json();
+        if (ld.token) {
+          clearInterval(reqPollTimer); reqPollTimer = null;
+          token = ld.token; localStorage.setItem('chrono_tok', token);
+          applyRbacView(ld.role || role, ld.username || u, ld.aux_bus || aux);
+        }
       }
     }, 3000);
   } else {
@@ -895,98 +1109,174 @@ async function submitRoleRequest(){
 }
 async function dismissDefaultCreds(){
   document.getElementById('defaultCredsBanner').style.display = 'none';
-  await apiPost('/api/v1/auth/dismiss-default-prompt', {});
+  await apiPost('/api/v1/auth/dismiss-default-prompt', {}, 'Нагадування приховано');
 }
 
 /* Talent IEM Mixer + Mobile Wi-Fi IEM (<5 ms) QR & APK Download */
 function renderTalentMixer(bus){
   document.getElementById('talentTitle').textContent = 'Персональний мікшер навушників — Лінія Aux ' + bus;
   const stems = ['Загальний рівень','Вокал','Гітара','Клавіші','Ударні','Бас','Метроном','Плейбек'];
-  const qrCard = `<div class="talent-ch" style="min-width:210px"><div style="font-weight:700;margin-bottom:6px">Mobile Wi-Fi IEM (&lt;5 ms)</div>`+
+  const qrCard = `<div class="talent-ch" style="min-width:210px"><div style="font-weight:700;margin-bottom:6px">ChronoIEM Wi-Fi (&lt;5 мс)</div>`+
     `<img src="/api/v1/iem/qr?bus=${bus}" alt="IEM QR" style="width:140px;height:140px;background:#fff;border-radius:8px;padding:4px">`+
-    `<div class="row" style="justify-content:center;margin-top:8px"><a class="btn sm blue" href="/download/ChronoIEM-Monitor.apk" download>Завантажити Android APK</a></div></div>`;
-  document.getElementById('talentFaders').innerHTML = qrCard + stems.map((nm, i) =>
+    `<div class="mono muted" style="margin-top:6px">Лінія Aux ${bus} • CMON2 :50220</div></div>`;
+  safeSetHtmlIfChanged('talentFaders', qrCard + stems.map((nm, i) =>
     `<div class="talent-ch"><div style="font-weight:700;margin-bottom:8px">${nm}</div>`+
     `<div class="mono muted" id="talVal${i}">0.0 дБ</div>`+
     `<input type="range" min="-600" max="60" value="0" style="margin:10px 0" oninput="sendTalentFader(${bus},${i-1},${i},this.value)">`+
-    `<div class="row" style="justify-content:center"><button class="btn sm" onclick="sendTalentFader(${bus},${i-1},${i},-600)">Mute</button></div></div>`
-  ).join('');
+    `<div class="row" style="justify-content:center"><button class="btn sm" onclick="sendTalentFader(${bus},${i-1},${i},-600)">Тиша</button></div></div>`
+  ).join(''));
+  attachEnhancedSliders();
 }
-async function sendTalentFader(bus, stemCh, idx, val){
+let talTimer = null;
+function sendTalentFader(bus, stemCh, idx, val){
   const el = document.getElementById('talVal' + idx);
   if (el) el.textContent = (parseInt(val,10)/10).toFixed(1) + ' дБ';
-  const body = { aux_bus_id: bus, master_gain_x10: parseInt(val, 10) };
-  if (stemCh >= 0) body.stem_ch = stemCh;
-  await apiPost('/api/v1/audio/aux', body);
+  if (talTimer) clearTimeout(talTimer);
+  talTimer = setTimeout(() => {
+    const body = { aux_bus_id: bus, master_gain_x10: parseInt(val, 10) };
+    if (stemCh >= 0) body.stem_ch = stemCh;
+    api('/api/v1/audio/aux', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  }, 40);
 }
 function resetTalentMix(){ renderTalentMixer(curAux); }
 
-/* Live & Record, Vault, Remote PFL, Multitrack, Scenes */
+/* Live & Record, Vault, Remote PFL (ulac256.wasm + WebAudio), Multitrack, Scenes */
 async function toggleOnAir(){
-  onAirLocked = !onAirLocked;
-  await apiPost('/api/v1/system/on-air', { locked: onAirLocked });
-  const b = document.getElementById('onAirBtn');
-  if (b) { b.className = onAirLocked ? 'btn danger sm' : 'btn sm'; b.textContent = onAirLocked ? '● ON AIR' : 'ON AIR'; }
+  const target = !onAirLocked;
+  const r = await apiPost('/api/v1/system/on-air', { locked: target }, target ? 'Захист ON AIR увімкнено' : 'Захист ON AIR знято');
+  if (r.status === 200) syncOnAirButton(target);
 }
-async function recAction(act){
-  const r = await apiPost('/api/v1/audio/recorder', { action: act });
-  document.getElementById('recStateBadge').textContent = act === 'start' ? '● ЗАПИС (260-ch RF64)' : 'Зупинено (30 с пре-рол)';
-  document.getElementById('recStateBadge').className = act === 'start' ? 'badge danger' : 'badge';
-  if (r.status === 200) refreshVault();
-}
-async function refreshVault(){
+async function refreshAudioRuntime(){
+  const r = await apiPoll('audio_state', '/api/v1/audio/state', 4000);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/vault/list');
-    if (r.status !== 200) return;
     const d = await r.json();
-    const box = document.getElementById('vaultList');
-    box.innerHTML = (d.files || []).map(f =>
-      `<div class="list-item"><span class="mono">${f.name} (${((f.bytes||0)/1048576).toFixed(1)} MiB)</span>`+
-      `<a class="btn sm" href="/api/v1/vault/download?file=${encodeURIComponent(f.name)}" target="_blank">Скачати</a></div>`
-    ).join('') || '<div class="muted" style="padding:6px">Архів записів порожній.</div>';
+    const recB = document.getElementById('recStateBadge');
+    if (recB) {
+      if (d.rf64_rec_state === 2) {
+        const mb = ((d.rf64_written_bytes || 0) / 1048576).toFixed(1);
+        recB.textContent = '● ЗАПИС RF64 (' + mb + ' МіБ • ' + (d.rf64_filename || '260-ch') + ')';
+        recB.className = 'badge danger';
+      } else {
+        recB.textContent = 'Готовий (30 с пре-рол у RAM)';
+        recB.className = 'badge ok';
+      }
+    }
+    const audSt = document.getElementById('audStat');
+    if (audSt) {
+      audSt.textContent = 'DSP avg/max: ' + (d.dsp_proc_us_avg||0) + ' / ' + (d.dsp_proc_us_max||0) + ' мкс • rt_alloc=' + (d.rt_alloc_count||0);
+    }
   } catch(_){}
 }
-function startPfl(){
+async function recAction(act){
+  const r = await apiPost('/api/v1/audio/recorder', { action: act }, act === 'start' ? 'Запис 260-ch RF64 розпочато' : 'Запис RF64 збережено');
+  if (r.status === 200) {
+    setTimeout(() => { refreshAudioRuntime(); refreshVault(); }, 220);
+  }
+}
+async function refreshVault(){
+  const r = await apiPoll('vault_list', '/api/v1/vault/list', 4500);
+  if (!r || r.status !== 200) return;
+  try {
+    const d = await r.json();
+    const html = (d.files || []).sort((a,b)=>(b.mtime||0)-(a.mtime||0)).map(f =>
+      `<div class="list-item"><span class="mono">${escHtml(f.name)} (${((f.bytes||0)/1048576).toFixed(1)} МіБ)</span>`+
+      `<a class="btn sm" href="/api/v1/vault/download?file=${encodeURIComponent(f.name)}&token=${encodeURIComponent(token)}" target="_blank">Скачати</a></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Архів записів порожній.</div>';
+    safeSetHtmlIfChanged('vaultList', html);
+  } catch(_){}
+}
+async function ensurePflWasm(){
+  if (pflWasmInst) return pflWasmInst;
+  try {
+    const resp = await api('/assets/ulac256.wasm', { timeoutMs: 5000 });
+    const bytes = await resp.arrayBuffer();
+    const mod = await WebAssembly.instantiate(bytes, {});
+    pflWasmInst = mod.instance;
+    return pflWasmInst;
+  } catch(_){ return null; }
+}
+async function startPfl(){
   stopPfl();
-  const srcType = parseInt(document.getElementById('pflSrcType').value, 10);
-  const idx = parseInt(document.getElementById('inPflCh').value || '0', 10);
-  const prof = parseInt(document.getElementById('pflProf').value, 10);
+  const srcType = parseInt(document.getElementById('pflSrcType').value, 10) || 0;
+  const idx = parseInt(document.getElementById('inPflCh').value || '0', 10) || 0;
+  const prof = parseInt(document.getElementById('pflProf').value, 10) || 0;
+  await apiPost('/api/v1/audio/pfl', { src_type: srcType, src_idx: idx, profile: prof }, 'PFL лінію перемкнуто');
+  try {
+    pflCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+    pflNextPlayTime = pflCtx.currentTime + 0.04;
+  } catch(_){}
+  await ensurePflWasm();
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   pflWs = new WebSocket(proto + location.host + '/ws/pfl?token=' + encodeURIComponent(token) + '&src=' + srcType + '&ch=' + idx + '&profile=' + prof);
   pflWs.binaryType = 'arraybuffer';
   document.getElementById('pflStatus').textContent = 'Підключення PFL...';
-  pflWs.onopen = () => { document.getElementById('pflStatus').textContent = '● Прослуховування активне'; };
+  pflWs.onopen = () => { document.getElementById('pflStatus').textContent = '● Прослуховування активне (ulac256.wasm)'; };
   pflWs.onmessage = ev => {
-    const kb = ev.data && ev.data.byteLength ? Math.round((ev.data.byteLength * 8 * 50) / 1000) : 0;
+    if (!ev.data || !ev.data.byteLength) return;
+    const u8 = new Uint8Array(ev.data);
+    const kb = Math.round((u8.byteLength * 8 * 50) / 1000);
     document.getElementById('pflKbps').textContent = kb + ' кбіт/с';
+    /* Wire format: 16B "CPFL" header + ULAC-256 stereo superframe */
+    if (pflWasmInst && pflCtx && u8.byteLength > 16 && u8[0]===0x43 && u8[1]===0x50 && u8[2]===0x46 && u8[3]===0x4C) {
+      try {
+        const exp = pflWasmInst.exports;
+        const bitPtr = exp.ulac_wasm_bit_ptr();
+        const pcmPtr = exp.ulac_wasm_pcm_ptr();
+        const encLen = u8.byteLength - 16;
+        const frameSamples = (u8[8] | (u8[9] << 8)) || 96;
+        new Uint8Array(exp.memory.buffer, bitPtr, encLen).set(u8.subarray(16));
+        if (exp.ulac_wasm_decode_frame(encLen, frameSamples * 2) === 1) {
+          const pcmI32 = new Int32Array(exp.memory.buffer, pcmPtr, frameSamples * 2);
+          const abuf = pflCtx.createBuffer(2, frameSamples, 48000);
+          const chL = abuf.getChannelData(0), chR = abuf.getChannelData(1);
+          const scale = 1.0 / 8388608.0;
+          for (let i = 0; i < frameSamples; ++i) {
+            chL[i] = pcmI32[i * 2] * scale;
+            chR[i] = pcmI32[i * 2 + 1] * scale;
+          }
+          const srcNode = pflCtx.createBufferSource();
+          srcNode.buffer = abuf;
+          srcNode.connect(pflCtx.destination);
+          const now = pflCtx.currentTime;
+          if (pflNextPlayTime < now + 0.005 || pflNextPlayTime > now + 0.25) pflNextPlayTime = now + 0.03;
+          srcNode.start(pflNextPlayTime);
+          pflNextPlayTime += frameSamples / 48000.0;
+        }
+      } catch(_){}
+    }
   };
   pflWs.onclose = () => { document.getElementById('pflStatus').textContent = 'Зупинено'; };
 }
 function stopPfl(){
   if (pflWs) { try { pflWs.close(); } catch(_){} pflWs = null; }
   if (pflCtx) { try { pflCtx.close(); } catch(_){} pflCtx = null; }
-  document.getElementById('pflStatus').textContent = 'Зупинено';
+  const st = document.getElementById('pflStatus');
+  if (st) st.textContent = 'Зупинено';
 }
 function fmtSec(fr, sr){ const s = Math.floor((fr||0)/(sr||48000)); return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0'); }
 async function refreshMt(){
+  const r = await apiPoll('mt_list', '/api/v1/multitrack/list', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/multitrack/list');
-    if (r.status !== 200) return;
     const j = await r.json();
     const p = j.player || {};
-    const stN = ['ЗУПИНЕНО','ГРАЄ','ПАУЗА','ЗАВАНТАЖЕННЯ'];
+    const stN = ['ЗУПИНЕНО','ВІДТВОРЕННЯ','ПАУЗА','ЗАВАНТАЖЕННЯ'];
     document.getElementById('mtBadge').textContent = (stN[p.state]||'ГОТОВО') + (p.pin_to_ram ? ' • ECC RAM' : ' • XFS');
     document.getElementById('mtTime').textContent = fmtSec(p.pos_frame, p.sample_rate) + ' / ' + fmtSec(p.total_frames, p.sample_rate);
     const pct = p.total_frames ? Math.min(100, (p.pos_frame * 100) / p.total_frames) : 0;
     document.getElementById('mtSeekFill').style.width = pct.toFixed(1) + '%';
-    document.getElementById('mtModeSel').value = String(p.mode || 1);
-    document.getElementById('mtPinChk').checked = !!p.pin_to_ram;
-    document.getElementById('mtSessions').innerHTML = (j.sessions || []).map(s =>
-      `<div class="list-item"><span><b>${s.title||s.id}</b> (${s.channels} кан., ${fmtSec(s.total_frames, s.sample_rate)})</span>`+
-      `<div class="row"><button class="btn sm blue" onclick="mtLoad('${s.id}',0)" data-write="1">З диска</button>`+
-      `<button class="btn sm ok" onclick="mtLoad('${s.id}',1)" data-write="1">У RAM</button>`+
-      `<button class="btn sm danger" onclick="mtDel('${s.id}')" data-write="1">Вид.</button></div></div>`
+    const msel = document.getElementById('mtModeSel');
+    if (msel && document.activeElement !== msel) msel.value = String(p.mode || 1);
+    const pchk = document.getElementById('mtPinChk');
+    if (pchk && document.activeElement !== pchk) pchk.checked = !!p.pin_to_ram;
+    const html = (j.sessions || []).map(s =>
+      `<div class="list-item"><span><b>${escHtml(s.title||s.id)}</b> (${s.channels} кан., ${fmtSec(s.total_frames, s.sample_rate)})</span>`+
+      `<div class="row"><button class="btn sm blue" onclick="mtLoad('${escHtml(s.id)}',0)" data-write="1">З диска</button>`+
+      `<button class="btn sm ok" onclick="mtLoad('${escHtml(s.id)}',1)" data-write="1">У RAM</button>`+
+      `<button class="btn sm danger" onclick="mtDel('${escHtml(s.id)}')" data-write="1">Вид.</button></div></div>`
     ).join('') || '<div class="muted" style="padding:6px">Немає завантажених сесій. Перетягніть WAV-файли вище.</div>';
+    safeSetHtmlIfChanged('mtSessions', html);
   } catch(_){}
 }
 async function uploadMultitrackFiles(files){
@@ -998,7 +1288,7 @@ async function uploadMultitrackFiles(files){
   if (!sid) { msg.textContent = 'Помилка створення сесії'; return; }
   for (let i = 0; i < files.length; ++i) {
     msg.textContent = 'Завантаження ' + (i+1) + '/' + files.length + ': ' + files[i].name;
-    await api('/api/v1/multitrack/session/upload?session_id=' + encodeURIComponent(sid) + '&name=' + encodeURIComponent(files[i].name), { method:'POST', body: files[i] });
+    await api('/api/v1/multitrack/session/upload?session_id=' + encodeURIComponent(sid) + '&name=' + encodeURIComponent(files[i].name), { method:'POST', body: files[i], timeoutMs: 60000 });
   }
   await apiPost('/api/v1/multitrack/session/finalize', { session_id: sid });
   msg.textContent = 'Готово (' + files.length + ' доріжок)';
@@ -1011,36 +1301,38 @@ async function mtLoad(sid, pin){ await apiPost('/api/v1/multitrack/transport', {
 async function mtDel(sid){ await apiPost('/api/v1/multitrack/session/delete', { session_id: sid }); refreshMt(); }
 async function mtGenDemo(){
   document.getElementById('mtUploadMsg').textContent = 'Генерація 16-канального демо-бенду...';
-  await apiPost('/api/v1/multitrack/demo/generate', { channels: 16, duration_s: 60 });
+  await apiPost('/api/v1/multitrack/demo/generate', { channels: 16, duration_s: 16 });
   document.getElementById('mtUploadMsg').textContent = 'Демо-сесію створено';
   refreshMt();
 }
 async function refreshScenes(){
+  const r = await apiPoll('scenes_list', '/api/v1/audio/scenes', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/audio/scenes');
-    if (r.status !== 200) return;
     const d = await r.json();
-    document.getElementById('scenesList').innerHTML = (d.scenes || []).map(s =>
-      `<div class="list-item"><span><b>#${s.slot}</b> ${s.name||'Без назви'}</span>`+
+    const html = (d.scenes || []).map(s =>
+      `<div class="list-item"><span><b>#${s.slot}</b> ${escHtml(s.name||'Без назви')} ${s.active?'<span class="badge ok">Активна</span>':''}</span>`+
       `<button class="btn sm ok" onclick="recallSceneById(${s.slot})" data-write="1">Викликати</button></div>`
     ).join('') || '<div class="muted" style="padding:6px">Збережених сцен ще немає.</div>';
+    safeSetHtmlIfChanged('scenesList', html);
   } catch(_){}
 }
 async function saveScene(){
   const slot = parseInt(document.getElementById('scSlot').value || '0', 10);
   const name = document.getElementById('scName').value.trim() || ('Сцена ' + slot);
-  await apiPost('/api/v1/audio/scenes', { action:'save', slot: slot, name: name });
-  refreshScenes();
+  await apiPost('/api/v1/audio/scenes', { action:'save', slot: slot, name: name }, 'Сцену #' + slot + ' збережено');
+  setTimeout(refreshScenes, 150);
 }
 async function recallScene(){ await recallSceneById(parseInt(document.getElementById('scSlot').value || '0', 10)); }
-async function recallSceneById(slot){ await apiPost('/api/v1/audio/scenes', { action:'recall', slot: slot }); }
+async function recallSceneById(slot){ await apiPost('/api/v1/audio/scenes', { action:'recall', slot: slot }, 'Викликано сцену #' + slot); setTimeout(refreshScenes, 150); }
 
-/* VB-Grid LAN Matrix */
+/* VB-Grid 512x512 LAN Matrix */
+function mxSetChCap(v){ mxChCap = parseInt(v, 10) || 24; mxRebuildAxes(); mxDraw(); }
 function vbToggleSaveArm(){
   vbState.saveArmed = !vbState.saveArmed;
   const b = document.getElementById('vbSaveArmBtn');
   if (b) b.className = vbState.saveArmed ? 'btn sm warn' : 'btn sm';
-  document.getElementById('vbGridMsg').textContent = vbState.saveArmed ? 'Натисніть Сцена A/B/C/D (або Shift+Click) для збереження' : '';
+  document.getElementById('vbGridMsg').textContent = vbState.saveArmed ? 'Натисніть Сцена A/B/C/D (або Shift+Клік) для збереження' : '';
 }
 async function vbSceneAction(slot, ev){
   const doSave = vbState.saveArmed || (ev && ev.shiftKey);
@@ -1048,29 +1340,29 @@ async function vbSceneAction(slot, ev){
   vbState.saveArmed = false;
   document.getElementById('vbSaveArmBtn').className = 'btn sm';
   document.getElementById('vbGridMsg').textContent = (doSave ? 'Збережено' : 'Завантажено') + ' сцену ' + slot + ' (HTTP ' + r.status + ')';
-  if (!doSave) refreshFabric();
+  if (!doSave) refreshFabric(false);
 }
 async function vbToggleLoopGuard(){
   const next = !vbState.loopGuard;
   const r = await apiPost('/api/v1/fabric/route', { action:'set_loop_guard', enabled: next });
   if (r.status === 200) vbState.loopGuard = next;
   const b = document.getElementById('vbLoopGuardBtn');
-  b.textContent = 'Захист петель: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК');
+  b.textContent = 'Loop Guard: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК');
   b.className = vbState.loopGuard ? 'btn sm blue' : 'btn sm warn';
 }
-function vbExpandAll(col){ (vbState.nodes||[]).forEach(n => { vbState.collapsed[n.node_id] = !!col; }); renderVbGrid(); }
+function vbExpandAll(col){ (vbState.nodes||[]).forEach(n => { vbState.collapsed[n.node_id] = !!col; }); mxState.collapsedDev = {}; renderVbGrid(); }
 function vbToggleNode(nid){ vbState.collapsed[nid] = !vbState.collapsed[nid]; renderVbGrid(); }
 async function vbPatchCell(sn, sd, sc, dn, dd, dc, ev){
   const force = !!(ev && ev.shiftKey);
   const ex = (vbState.routes||[]).find(rt => rt.src_node===sn && rt.src_dev_id===sd && rt.src_ch===sc && rt.dst_node===dn && rt.dst_dev_id===dd && rt.dst_ch===dc);
   if (ex) {
-    await apiPost('/api/v1/fabric/route', { action:'remove', route_id: ex.route_id });
+    await apiPost('/api/v1/fabric/route', { action:'remove', route_id: ex.route_id }, 'Маршрут видалено');
     document.getElementById('vbGridMsg').textContent = 'Видалено маршрут #' + ex.route_id;
   } else {
-    const r = await apiPost('/api/v1/fabric/route', { src_node: sn, src_dev_id: sd, src_ch: sc, dst_node: dn, dst_dev_id: dd, dst_ch: dc, gain_db_x10: 0, force: force });
-    document.getElementById('vbGridMsg').textContent = r.status === 200 ? ('Зʼєднано ' + sn + ' → ' + dn + ' (0.0 дБ Bit-Exact)') : ('Заблоковано захистом петель: ' + JSON.stringify(r.data));
+    const r = await apiPost('/api/v1/fabric/route', { src_node: sn, src_dev_id: sd, src_ch: sc, dst_node: dn, dst_dev_id: dd, dst_ch: dc, gain_db_x10: 0, force: force }, 'Маршрут 0.0 дБ зʼєднано');
+    document.getElementById('vbGridMsg').textContent = r.status === 200 ? ('Зʼєднано ' + sn + ' → ' + dn + ' (0.0 дБ Bit-Exact)') : ('Заблоковано Loop Guard: ' + JSON.stringify(r.data));
   }
-  refreshFabric();
+  refreshFabric(false);
 }
 function vbOpenCtx(ev, sn, sd, dn, dd){
   ev.preventDefault();
@@ -1097,10 +1389,10 @@ async function vbCtxAction(act){
     if (act === 'mute') fl ^= 2;
     await apiPost('/api/v1/fabric/route', { action:'update', route_id: rt.route_id, gain_db_x10: g, flags: fl });
   }
-  refreshFabric();
+  refreshFabric(false);
 }
 document.addEventListener('click', () => { const m = document.getElementById('vbCtxMenu'); if (m) m.style.display = 'none'; });
-/* HiDPI HTML5 Canvas 2D Channel Matrix Pro (60 FPS, 3-Level PC -> Device -> Channel, 45-deg headers, Mini-Map) */
+
 const mxState = {
   rows: [], cols: [], activeOnly: false, stereo: false, cellPx: 26,
   scrollX: 0, scrollY: 0, hoverR: -1, hoverC: -1,
@@ -1111,7 +1403,7 @@ const mxState = {
 function mxToggleActiveOnly(){ mxState.activeOnly = !mxState.activeOnly; const b=document.getElementById('mxActiveBtn'); if(b) b.className = mxState.activeOnly?'btn sm blue':'btn sm'; mxRebuildAxes(); mxDraw(); }
 function mxToggleStereo(){ mxState.stereo = !mxState.stereo; const b=document.getElementById('mxStereoBtn'); if(b){ b.textContent = mxState.stereo?'Стерео 1-2':'Поканально'; b.className = mxState.stereo?'btn sm blue':'btn sm'; } mxRebuildAxes(); mxDraw(); }
 function mxCycleDensity(){ mxState.cellPx = mxState.cellPx===18?26:(mxState.cellPx===26?34:18); const b=document.getElementById('mxDensBtn'); if(b) b.textContent = mxState.cellPx+'px'; mxDraw(); }
-function mxClearPfl(){ mxState.pflSrc = {}; mxDraw(); }
+function mxClearPfl(){ mxState.pflSrc = {}; stopPfl(); mxDraw(); }
 function mxSelectNodeChip(nid){
   mxState.selectedNode = (mxState.selectedNode === nid) ? '' : nid;
   mxState.filterNode = mxState.selectedNode;
@@ -1120,7 +1412,7 @@ function mxSelectNodeChip(nid){
 }
 async function mxToggleDeviceAttach(nid, devId, curAttached){
   const r = await apiPost('/api/v1/fabric/device/config', { node_id: nid, dev_id: devId, is_attached: !curAttached, is_primary_out: false });
-  if (r.ok) refreshFabric(false);
+  if (r.status === 200) refreshFabric(false);
 }
 async function mxPaintDiagPreset(){
   const srcs = mxState.rows.filter(x => !x.summary && !x.isGroup);
@@ -1128,8 +1420,9 @@ async function mxPaintDiagPreset(){
   const n = Math.min(8, srcs.length, dsts.length);
   for(let i=0;i<n;i++){
     const r = srcs[i], c = dsts[i];
-    await apiPost('/api/v1/fabric/route', { src_node:r.node, src_dev_id:r.dev, src_ch:r.ch, dst_node:c.node, dst_dev_id:c.dev, dst_ch:c.ch, gain_db_x10:0, force:false });
+    await api('/api/v1/fabric/route', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ src_node:r.node, src_dev_id:r.dev, src_ch:r.ch, dst_node:c.node, dst_dev_id:c.dev, dst_ch:c.ch, gain_db_x10:0, force:false }) });
   }
+  showToast('✓ Прокладено діагональ 1:1 (' + n + ' маршрутів)', 'ok');
   refreshFabric(false);
 }
 function mxFindRoute(r, c){
@@ -1137,12 +1430,12 @@ function mxFindRoute(r, c){
   return (vbState.routes||[]).find(x => x.src_node===r.node && x.src_dev_id===r.dev && (x.src_ch||0)===r.ch && x.dst_node===c.node && x.dst_dev_id===c.dev && (x.dst_ch||0)===c.ch);
 }
 function mxShortDev(name, maxLen){
-  if (!name) return 'Audio';
+  if (!name) return 'Аудіо';
   const s = name.replace(/CrossLink_Virtual_System\s*\(ASIO\/HAL\)/i,'CrossLink ASIO')
                 .replace(/CrossLink_DAW_Direct\s*\(BroadcastDAW\)/i,'BroadcastDAW')
                 .replace(/CrossLink_Broadcast_Tap\s*\(OBS Studio\)/i,'OBS Tap')
-                .replace(/Virtual Soundcheck & 512x512 Matrix/i,'Virtual Soundcheck')
-                .replace(/Stagebox ALSA Direct MMAP/i,'Stagebox ALSA');
+                .replace(/Virtual Soundcheck & 512x512 Matrix/i,'Матриця 512×512')
+                .replace(/Stagebox ALSA Direct MMAP/i,'Стейджбокс ALSA');
   return s.length > maxLen ? (s.slice(0, maxLen - 1) + '…') : s;
 }
 function mxRebuildAxes(){
@@ -1161,8 +1454,8 @@ function mxRebuildAxes(){
     devs.forEach(d => {
       const rawIn  = (typeof d.in_ch === 'number') ? d.in_ch : (d.ch_in || 0);
       const rawOut = (typeof d.out_ch === 'number') ? d.out_ch : (d.ch_out || 0);
-      const nIn  = Math.min(24, Math.max(0, rawIn));
-      const nOut = Math.min(24, Math.max(0, rawOut));
+      const nIn  = Math.min(mxChCap, Math.max(0, rawIn));
+      const nOut = Math.min(mxChCap, Math.max(0, rawOut));
       const dk = n.node_id + ':' + d.dev_id;
       const devCol = nodeCol || !!mxState.collapsedDev[dk];
       const shortD = mxShortDev(d.name, 22);
@@ -1175,7 +1468,7 @@ function mxRebuildAxes(){
         if (!devCol) {
           for (let c = 0; c < nIn; c += step) {
             const chNum = (c + 1 < 10 ? '0' : '') + (c + 1);
-            const chLbl = '   ' + chNum + ' · ' + (mxState.stereo ? ('Ch ' + (c+1) + '-' + (c+2)) : ('In ' + (c+1)));
+            const chLbl = '   ' + chNum + ' · ' + (mxState.stereo ? ('Кан. ' + (c+1) + '-' + (c+2)) : ('Вхід ' + (c+1)));
             if (sf && !(n.node_id + ' ' + d.name + ' ' + chLbl).toLowerCase().includes(sf)) continue;
             if (mxState.activeOnly && !(vbState.routes||[]).some(x => x.src_node===n.node_id && x.src_dev_id===d.dev_id && (x.src_ch||0)===c)) continue;
             mxState.rows.push({ isGroup:false, summary:false, node:n.node_id, dev:d.dev_id, devKey:dk, ch:c, span:step, label:chLbl, fullName:n.node_id + ' → ' + shortD + ' #' + (c+1), accent });
@@ -1288,7 +1581,7 @@ function mxBindEvents(cv){
     if (e.ctrlKey) { mxCycleDensity(); return; }
     if (e.altKey && mxState.hoverR >= 0 && mxState.hoverC >= 0) {
       const row = mxState.rows[mxState.hoverR], col = mxState.cols[mxState.hoverC], rt = mxFindRoute(row, col);
-      if (rt) apiPost('/api/v1/fabric/route', { action:'update', route_id: rt.route_id, gain_db_x10: Math.max(-600, Math.min(120, (rt.gain_db_x10||0) + (e.deltaY<0?5:-5))), flags: rt.flags||0 }).then(refreshFabric);
+      if (rt) apiPost('/api/v1/fabric/route', { action:'update', route_id: rt.route_id, gain_db_x10: Math.max(-600, Math.min(120, (rt.gain_db_x10||0) + (e.deltaY<0?5:-5))), flags: rt.flags||0 }).then(() => refreshFabric(false));
       return;
     }
     const maxY = Math.max(0, mxState.rows.length * mxState.cellPx - (cv.clientHeight - mxState.topH));
@@ -1303,7 +1596,7 @@ function mxBindEvents(cv){
   });
 }
 function mxDraw(){
-  const cv = document.getElementById('mxCanvas'); if (!cv) return;
+  const cv = document.getElementById('mxCanvas'); if (!cv || cv.offsetParent === null) return;
   mxBindEvents(cv);
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth || 960, H = cv.clientHeight || 540;
@@ -1316,8 +1609,6 @@ function mxDraw(){
   const lw = mxState.leftW, th = mxState.topH, cp = mxState.cellPx;
 
   ctx.fillStyle = bg; ctx.fillRect(0,0,W,H);
-
-  /* Grid cells + Crosshair */
   ctx.save(); ctx.beginPath(); ctx.rect(lw, th, W-lw, H-th); ctx.clip();
   if (mxState.hoverR >= 0) { ctx.fillStyle = 'rgba(75,141,248,0.12)'; ctx.fillRect(lw, th + mxState.hoverR*cp - mxState.scrollY, W-lw, cp); }
   if (mxState.hoverC >= 0) { ctx.fillStyle = 'rgba(75,141,248,0.12)'; ctx.fillRect(lw + mxState.hoverC*cp - mxState.scrollX, th, cp, H-th); }
@@ -1340,7 +1631,6 @@ function mxDraw(){
       const muted = (rt.flags & 2) !== 0, ph = (rt.flags & 4) !== 0;
       const isSamePc = (rowObj.node === colObj.node);
       const isStageboxLink = (!isSamePc && (rowObj.node === mxState.stageboxId || colObj.node === mxState.stageboxId));
-      /* Color coding: Green = Same-PC (0 LAN), Cyan = PC <-> Xeon, Gold = PC A -> PC B */
       ctx.fillStyle = muted ? '#E5A043' : (isSamePc ? '#38C172' : (isStageboxLink ? '#38BDF8' : '#F5B041'));
       ctx.fillRect(cx+2, ry+2, cp-4, cp-4);
       const sigDb = meterCur[r % 64] || -60;
@@ -1354,7 +1644,6 @@ function mxDraw(){
       ctx.fillText(muted ? 'M' : (rt.gain_db_x10===0 && !ph ? '✓' : (((rt.gain_db_x10||0)/10).toFixed(0)+(ph?'Ø':''))), cx+cp/2, ry+cp/2);
     }
   }
-  /* Click Pulse Ring animations on mxCanvas */
   const nowP = performance.now();
   mxPulses = mxPulses.filter(p => (nowP - p.t0) < 360);
   mxPulses.forEach(p => {
@@ -1369,7 +1658,6 @@ function mxDraw(){
   });
   ctx.restore();
 
-  /* Top Sticky Axis with 45-degree Angled Column Labels */
   ctx.save(); ctx.fillStyle = card; ctx.fillRect(lw, 0, W-lw, th);
   ctx.beginPath(); ctx.rect(lw, 0, W-lw, th); ctx.clip();
   for(let c=0; c<mxState.cols.length; c++){
@@ -1386,7 +1674,6 @@ function mxDraw(){
   }
   ctx.restore();
 
-  /* Left Sticky Axis */
   ctx.save(); ctx.fillStyle = card; ctx.fillRect(0, th, lw, H-th);
   ctx.beginPath(); ctx.rect(0, th, lw, H-th); ctx.clip();
   for(let r=0; r<mxState.rows.length; r++){
@@ -1396,16 +1683,14 @@ function mxDraw(){
     ctx.fillStyle = (r===mxState.hoverR)?txt:sec;
     ctx.font = '600 11px Segoe UI, sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     ctx.fillText(mxState.rows[r].label, 8, ry + cp/2);
-    /* Live Input LED */
     const hasSig = (vbState.routes||[]).some(x=>x.src_node===mxState.rows[r].node && x.src_dev_id===mxState.rows[r].dev && (x.src_ch||0)===mxState.rows[r].ch);
     ctx.fillStyle = hasSig ? '#38C172' : brd; ctx.fillRect(lw-10, ry+4, 5, cp-8);
   }
   ctx.restore();
 
-  /* Top-Left Interactive Mini-Map Radar */
   ctx.fillStyle = card; ctx.fillRect(0, 0, lw, th);
   ctx.strokeStyle = brd; ctx.strokeRect(0.5, 0.5, lw-1, th-1);
-  ctx.fillStyle = sec; ctx.font = '700 10px Segoe UI, sans-serif'; ctx.textAlign='left'; ctx.fillText('MINI-MAP RADAR', 8, 14);
+  ctx.fillStyle = sec; ctx.font = '700 10px Segoe UI, sans-serif'; ctx.textAlign='left'; ctx.fillText('МІНІ-КАРТА МАТРИЦІ', 8, 14);
   const mx0=8, my0=22, mw=lw-16, mh=th-30;
   ctx.fillStyle = bg; ctx.fillRect(mx0, my0, mw, mh);
   const rn = Math.max(1, mxState.rows.length), cn = Math.max(1, mxState.cols.length);
@@ -1426,38 +1711,42 @@ function renderFabricNodesStrip(){
   const drawer = document.getElementById('fabricDevDrawer');
   if (!topo) return;
   const nodes = vbState.nodes || [];
-  topo.innerHTML = nodes.map(n => {
+  const topoHtml = nodes.map(n => {
     const on = (n.online !== false);
     const sel = (mxState.selectedNode === n.node_id);
     const ico = n.is_stagebox ? '🎛' : '🖥';
-    const dot = on ? '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:5px"></span>'
-                   : '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-right:5px"></span>';
+    const dot = on ? '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#38C172;margin-right:5px"></span>'
+                   : '<span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#E5A043;margin-right:5px"></span>';
     const stLbl = on ? ((n.devices||[]).length + ' пристр.') : 'Офлайн (маршрути збережено)';
-    return `<button class="btn sm ${sel?'blue':''}" onclick="mxSelectNodeChip('${n.node_id.replace(/'/g,"\\'")}')">${dot}${ico} <b>${n.node_id}</b> <span class="mono" style="opacity:.8">(${n.ip})</span> · ${stLbl}</button>`;
+    const safeId = escHtml(n.node_id).replace(/'/g,"\\'");
+    return `<button class="btn sm ${sel?'blue':''}" onclick="mxSelectNodeChip('${safeId}')">${dot}${ico} <b>${escHtml(n.node_id)}</b> <span class="mono" style="opacity:.8">(${escHtml(n.ip)})</span> · ${stLbl}</button>`;
   }).join('') + `<span class="badge ok">Маршрутів: ${(vbState.routes||[]).length}</span>`
-    + `<span class="badge mono" title="Ізольований потік автовиявлення">LAN Discovery: CPU 0–1</span>`;
+    + `<span class="badge mono" title="Ізольований потік автовиявлення">Автовиявлення LAN: CPU 0–1</span>`;
+  safeSetHtmlIfChanged(topo, topoHtml);
   if (drawer) {
     const activeNode = nodes.find(x => x.node_id === mxState.selectedNode);
     if (!activeNode) { drawer.style.display = 'none'; }
     else {
       drawer.style.display = 'block';
-      drawer.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><b>${activeNode.is_stagebox?'🎛':'🖥'} ${activeNode.node_id} (${activeNode.ip}) — Аудіопристрої</b><button class="btn sm" onclick="mxSelectNodeChip('${activeNode.node_id.replace(/'/g,"\\'")}')">Показати всі ПК</button></div>`
+      const safeId = escHtml(activeNode.node_id).replace(/'/g,"\\'");
+      const drHtml = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><b>${activeNode.is_stagebox?'🎛':'🖥'} ${escHtml(activeNode.node_id)} (${escHtml(activeNode.ip)}) — Аудіопристрої</b><button class="btn sm" onclick="mxSelectNodeChip('${safeId}')">Показати всі вузли</button></div>`
         + (activeNode.devices||[]).map(d => {
           const att = (d.is_attached !== false);
-          return `<div class="list-item"><span><b>🎧 ${d.name}</b> <span class="muted mono">(${d.in_ch||0} in × ${d.out_ch||0} out · ${d.backend||'audio'})</span></span>`
-            + `<button class="btn sm ${att?'ok':''}" data-write="1" onclick="mxToggleDeviceAttach('${activeNode.node_id.replace(/'/g,"\\'")}',${d.dev_id},${att?'true':'false'})">${att?'У матриці ✓':'Підключити'}</button></div>`;
+          return `<div class="list-item"><span><b>🎧 ${escHtml(d.name)}</b> <span class="muted mono">(${d.in_ch||0} вх. × ${d.out_ch||0} вих. · ${escHtml(d.backend||'audio')})</span></span>`
+            + `<button class="btn sm ${att?'ok':''}" data-write="1" onclick="mxToggleDeviceAttach('${safeId}',${d.dev_id},${att?'true':'false'})">${att?'У матриці ✓':'Підключити'}</button></div>`;
         }).join('');
+      safeSetHtmlIfChanged(drawer, drHtml);
     }
   }
 }
 async function refreshFabric(triggerDiscover){
+  if (triggerDiscover) {
+    await apiPost('/api/v1/fabric/discover', {}, 'Сканування LAN запущено');
+    await new Promise(res => setTimeout(res, 220));
+  }
+  const r = await apiPoll('fabric_topo', '/api/v1/fabric/topology', 4000);
+  if (!r || r.status !== 200) return;
   try {
-    if (triggerDiscover) {
-      await apiPost('/api/v1/fabric/discover', {});
-      await new Promise(res => setTimeout(res, 280));
-    }
-    const r = await api('/api/v1/fabric/topology');
-    if (r.status !== 200) return;
     const d = await r.json();
     if (d.stagebox_id) mxState.stageboxId = d.stagebox_id;
     const prevKeys = mxState.knownDevKeys;
@@ -1471,124 +1760,489 @@ async function refreshFabric(triggerDiscover){
       });
     });
     mxState.knownDevKeys = curKeys;
-    if (newDevs.length > 0 && typeof showToast === 'function') {
-      showToast('ok', '🔌 Новий пристрій у LAN: ' + newDevs[0] + (newDevs.length > 1 ? (' (+' + (newDevs.length - 1) + ')') : ''));
+    if (newDevs.length > 0) {
+      showToast('🔌 Новий пристрій у LAN: ' + newDevs[0], 'ok');
     }
     vbState.nodes = d.nodes || []; vbState.routes = d.routes || [];
     if (typeof d.loop_guard === 'boolean') vbState.loopGuard = d.loop_guard;
     const b = document.getElementById('vbLoopGuardBtn');
-    if (b) { b.textContent = 'Захист петель: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК'); b.className = vbState.loopGuard ? 'btn sm blue' : 'btn sm warn'; }
+    if (b) { b.textContent = 'Loop Guard: ' + (vbState.loopGuard ? 'УВІМК' : 'ВИМК'); b.className = vbState.loopGuard ? 'btn sm blue' : 'btn sm warn'; }
     renderFabricNodesStrip();
     renderVbGrid();
   } catch(_){}
 }
-setInterval(() => { refreshFabric(false); }, 2500);
 
-/* Stage & MIDI */
-async function onPreampSlide(){
-  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
-  const v = parseInt(document.getElementById('stPreamp').value || '0', 10);
+/* Stage Preamps (CSPL2), 50-Plugin ChronoFX (.CFX) Stage Rack & 16-Bus ChronoIEM */
+const stFlags = { p48: 0, pad: 0, phase: 0, hpf: 0, mute: 0 };
+async function refreshStagePreamps(){
+  const r = await apiPoll('cspl2_state', '/api/v1/cspl2/state', 4000);
+  if (!r || r.status !== 200) return;
+  try {
+    const d = await r.json();
+    stageChCache = d.preamps || [];
+    const clipB = document.getElementById('stClipBadge');
+    if (clipB) {
+      const cc = d.clip_alert_count || 0;
+      clipB.textContent = 'Clip: ' + cc + ' (Скинути)';
+      clipB.className = cc > 0 ? 'btn sm danger' : 'btn sm';
+    }
+    syncStageChannelUi();
+  } catch(_){}
+}
+function syncStageChannelUi(){
+  const ch = Math.max(0, Math.min(63, parseInt((document.getElementById('stCh')||{}).value || '0', 10) || 0));
+  const row = stageChCache[ch];
+  if (!row) return;
+  const preEl = document.getElementById('stPreamp');
+  if (preEl && document.activeElement !== preEl) {
+    preEl.value = String(row.preamp_db_x10 || 0);
+    document.getElementById('preValLbl').textContent = ((row.preamp_db_x10||0)/10).toFixed(1) + ' дБ';
+    document.getElementById('preAutoComp').textContent = 'Автокомпенсація студії: ' + (-(row.preamp_db_x10||0)/10).toFixed(1) + ' дБ';
+  }
+  const fadEl = document.getElementById('stFader');
+  if (fadEl && document.activeElement !== fadEl) {
+    fadEl.value = String(row.fader_db_x10 || 0);
+    document.getElementById('fadValLbl').textContent = ((row.fader_db_x10||0)/10).toFixed(1) + ' дБ';
+  }
+  const tapEl = document.getElementById('stTap');
+  if (tapEl && document.activeElement !== tapEl) tapEl.value = String(row.tap_mode || 0);
+  stFlags.p48 = row.phantom_48v ? 1 : 0;
+  stFlags.pad = row.pad_on ? 1 : 0;
+  stFlags.phase = row.phase_inv ? 1 : 0;
+  stFlags.mute = row.muted ? 1 : 0;
+  const setB = (id, on, cls) => { const b = document.getElementById(id); if (b) b.className = on ? ('btn sm ' + cls) : 'btn sm'; };
+  setB('st48vBtn', stFlags.p48, 'danger');
+  setB('stPadBtn', stFlags.pad, 'warn');
+  setB('stPhiBtn', stFlags.phase, 'blue');
+  setB('stHpfBtn', stFlags.hpf, 'blue');
+  setB('stMuteBtn', stFlags.mute, 'danger');
+}
+let preSlideTimer = null;
+function onPreampSlide(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  const v = parseInt(document.getElementById('stPreamp').value || '0', 10) || 0;
   document.getElementById('preValLbl').textContent = (v/10).toFixed(1) + ' дБ';
   document.getElementById('preAutoComp').textContent = 'Автокомпенсація студії: ' + (-v/10).toFixed(1) + ' дБ';
-  await apiPost('/api/v1/audio/preamp', { ch: ch, gain_db_x10: v });
+  if (preSlideTimer) clearTimeout(preSlideTimer);
+  preSlideTimer = setTimeout(() => {
+    api('/api/v1/audio/preamp', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ch: ch, preamp_db_x10: v, gain_db_x10: v }) });
+  }, 35);
 }
-async function applyStageFader(){
-  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
-  const v = parseInt(document.getElementById('stFader').value || '0', 10);
+let fadSlideTimer = null;
+function applyStageFader(){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  const v = parseInt(document.getElementById('stFader').value || '0', 10) || 0;
   document.getElementById('fadValLbl').textContent = (v/10).toFixed(1) + ' дБ';
-  await apiPost('/api/v1/audio/channel', { ch: ch, fader_db_x10: v });
+  if (fadSlideTimer) clearTimeout(fadSlideTimer);
+  fadSlideTimer = setTimeout(() => {
+    api('/api/v1/audio/channel', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ch: ch, fader_db_x10: v }) });
+  }, 35);
+}
+async function toggleStageFlag(kind){
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  const pre = parseInt(document.getElementById('stPreamp').value || '0', 10) || 0;
+  if (kind === '48v') stFlags.p48 = 1 - stFlags.p48;
+  if (kind === 'pad') stFlags.pad = 1 - stFlags.pad;
+  if (kind === 'phase') stFlags.phase = 1 - stFlags.phase;
+  if (kind === 'hpf') stFlags.hpf = 1 - stFlags.hpf;
+  if (kind === 'mute') {
+    stFlags.mute = 1 - stFlags.mute;
+    await apiPost('/api/v1/audio/channel', { ch: ch, muted: stFlags.mute }, stFlags.mute ? 'Канал заглушено' : 'Канал увімкнено');
+    refreshStagePreamps();
+    return;
+  }
+  await apiPost('/api/v1/cspl2/preamp', {
+    ch: ch, gain_db_x10: pre, phantom_48v: stFlags.p48, pad_on: stFlags.pad, polarity_inv: stFlags.phase, hpf_80hz: stFlags.hpf
+  }, 'Параметри преампа оновлено');
+  refreshStagePreamps();
+}
+async function clearStageClips(){
+  await apiPost('/api/v1/audio/clear_clips', { ch: -1 }, 'Індикатори Clip скинуто');
+  refreshStagePreamps();
 }
 async function setSplitTap(){
-  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
-  const tap = parseInt(document.getElementById('stTap').value || '0', 10);
-  await apiPost('/api/v1/audio/split', { ch: ch, tap_point: tap });
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  const tap = parseInt(document.getElementById('stTap').value || '0', 10) || 0;
+  await apiPost('/api/v1/audio/split', { ch: ch, tap_point: tap }, 'Точку спліту змінено');
 }
 async function applyEqBoost(){
-  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
-  await apiPost('/api/v1/audio/channel', { ch: ch, eq_band: 3, eq_gain_x10: 60 });
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  await apiPost('/api/v1/audio/channel', { ch: ch, eq_band: 3, eq_gain_x10: 60 }, 'EQ +6.0 дБ @ 1 кГц застосовано');
   document.getElementById('stageMsg').textContent = 'Застосовано EQ +6.0 дБ @ 1 кГц';
 }
 async function killFeedback(){
-  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
-  await apiPost('/api/v1/audio/feedback-kill', { ch: ch });
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  await apiPost('/api/v1/audio/feedback-kill', { ch: ch }, 'Заводку подавлено');
   document.getElementById('stageMsg').textContent = 'Заводку подавлено (Notch -18 дБ)';
 }
 async function toggleHotSpare(){
   hsState = 1 - hsState;
-  const ch = parseInt(document.getElementById('stCh').value || '0', 10);
-  await apiPost('/api/v1/audio/hot-spare', { ch: ch, active_b: hsState });
+  const ch = parseInt(document.getElementById('stCh').value || '0', 10) || 0;
+  await apiPost('/api/v1/audio/hot-spare', { ch: ch, active_b: hsState }, hsState ? 'Активовано Резерв B' : 'Активовано Основний A');
   document.getElementById('stageMsg').textContent = 'Активний мікрофон: ' + (hsState ? 'Резерв B' : 'Основний A');
 }
-async function refreshAudioDevices(){
+
+/* Canonical 50 ChronoFX (.cfx) Catalog synced 1-to-1 with CfxStageRunner & ChronoControl (IDs 1..50) */
+const CFX_CATALOG = [
+  /* 1..7: EQ і Спектр */
+  [1,'EQ і Спектр','ChronoQ-24 — Параметричний EQ',['Вихід','Нахил / Air','Частота','Мікс']],
+  [2,'EQ і Спектр','FeedbackShield-Live — Антизаводка',['Вихід','Чутливість','Добротність Q','Мікс']],
+  [3,'EQ і Спектр','PassiveTube-MasteringEQ',['Вихід','НЧ Підйом','ВЧ Повітря','Мікс']],
+  [4,'EQ і Спектр','Sculptor-ResonanceGuard',['Вихід','Глибина','Фокус Гц','Мікс']],
+  [5,'EQ і Спектр','AutoMatch-TonalRadarEQ',['Вихід','Сила Match','Згладжув.','Мікс']],
+  [6,'EQ і Спектр','MasterOzone-StabilizerSuite',['Стеля','Стабілізація','Ексайтер','Мікс']],
+  [7,'EQ і Спектр','HumMatrix-5060 — Подавлення фону',['Вихід','Гармоніки','Добротність Q','Мікс']],
+  /* 8..12: Аналог і Сатурація */
+  [8,'Аналог і Сатурація','UnisonStrip-British73-SSL',['Рівень','Драйв 73','Тон EQ','Мікс']],
+  [9,'Аналог і Сатурація','APIVision-PunchStrip',['Рівень','Драйв 2520','Панч EQ','Мікс']],
+  [10,'Аналог і Сатурація','TapeMaster-OxideStuder',['Вихід','Насич. Стрічки','Підмагн.','Мікс']],
+  [11,'Аналог і Сатурація','Decapitate5-CultureTube',['Вихід','Ламп. Драйв','Тембр','Мікс']],
+  [12,'Аналог і Сатурація','SubHarmonic-BassForge',['Вихід','Саб -1 окт','Удар НЧ','Мікс']],
+  /* 13..25: Динаміка і Мастер */
+  [13,'Динаміка і Мастер','StageGate-DeBleed — Сценічний гейт',['Вихід','Поріг Гейта','Утримання','Мікс']],
+  [14,'Динаміка і Мастер','SplitEsser-BreathControl — Де-ессер',['Вихід','Чутливість','Частота С/Ш','Мікс']],
+  [15,'Динаміка і Мастер','CompStress-VCAPro — Шинний VCA',['Компенсація','Поріг VCA','Реліз','Мікс']],
+  [16,'Динаміка і Мастер','CompOpto-2ADual — Оптокомпресор',['Підсилення','Компресія 2A','ВЧ Акцент','Мікс']],
+  [17,'Динаміка і Мастер','CompFET-76RevSuite — FET 1176',['Вихід','Вхід FET','Реліз','Мікс']],
+  [18,'Динаміка і Мастер','VariMu-TubeMaster670',['Вихід','Поріг AC','Час 670','Мікс']],
+  [19,'Динаміка і Мастер','Multiband-OTTImpact6',['Вихід','Глибина OTT','Імпакт','Мікс']],
+  [20,'Динаміка і Мастер','BroadcastRider-AGC — Авторівень',['Ціль дБ','Діапазон','Швидкість','Мікс']],
+  [21,'Динаміка і Мастер','Automix64-DuganPro — Автомікшер',['Вага голосу','Чутливість','Швидкість','Мікс']],
+  [22,'Динаміка і Мастер','Transient-LowEndFocus',['Вихід','Атака / Панч','Розділ Гц','Мікс']],
+  [23,'Динаміка і Мастер','TruePeak-MaximizerIRC5',['Стеля dBTP','Драйв LUFS','Режим IRC','Мікс']],
+  [24,'Динаміка і Мастер','R128-CodecTonalAudit',['Ціль R128','True-Peak','Вікно','Мікс']],
+  [25,'Динаміка і Мастер','AutoAlign-MicPhase',['Вихід','Фаза °','Затримка','Мікс']],
+  /* 26..37: Чистка, Вокал і Модуляція */
+  [26,'Чистка і Вокал','VoicePure-RXLive — Шумодав',['Вихід','Шумодав RX','ВЧ Відновл.','Мікс']],
+  [27,'Чистка і Вокал','RoomDry-DeReverb — Антиреверб',['Вихід','Сухість','Хвіст Кімнати','Мікс']],
+  [28,'Чистка і Вокал','Plosive-RustleGuard — Антипоп',['Вихід','Плозиви','Шелест Петл.','Мікс']],
+  [29,'Чистка і Вокал','DeClip-DeClickRescue',['Вихід','Де-Кліп','Де-Клік','Мікс']],
+  [30,'Чистка і Вокал','VocalMantra-StageMix',['Вихід','Компресія','Повітря Air','Мікс']],
+  [31,'Чистка і Вокал','PitchLive-ZeroTune — Корекція тону',['Вихід','Швидкість Tune','Живість','Мікс']],
+  [32,'Чистка і Вокал','Harmony-MicroShift8 — Гармонайзер',['Вихід','Мікрозсув','Ширина','Мікс']],
+  [33,'Чистка і Вокал','AlterFormant-Throat',['Вихід','Тон','Форманта','Мікс']],
+  [34,'Чистка і Вокал','MatrixVocoder-TalkBox32',['Підсилення','Форманта','Сибілянти','Мікс']],
+  [35,'Чистка і Вокал','AmpForge-StageRigCapture',['Вихід','Гейн Підсил.','Кабінет','Мікс']],
+  [36,'Чистка і Вокал','Dimension-Chorus2290',['Вихід','Глибина','Швидкість','Мікс']],
+  [37,'Чистка і Вокал','RhythmMod-Rack',['Вихід','Глибина Мод.','Резонанс','Мікс']],
+  /* 38..45: Простір і Ділей */
+  [38,'Простір і Ділей','VintageSpace-70s80sNow',['Хвіст','Демпфер ВЧ','Затримка','Мікс']],
+  [39,'Простір і Ділей','CapitolChambers-TrueRoom',['Хвіст','Стіни / Тон','Дистанція','Мікс']],
+  [40,'Простір і Ділей','ConvIR-ZeroLat3D — Імпульсний простір',['Розмір IR','Тон Гц','Кросфід','Мікс']],
+  [41,'Простір і Ділей','SuperCloud-ShimmerWarp',['Хвіст','Шиммер','Зворот. Зв.','Мікс']],
+  [42,'Простір і Ділей','EchoMaster30-Groove — Стрічковий ділей',['Час Ехо','Повтори','Сатурація','Мікс']],
+  [43,'Простір і Ділей','CrystalGrain-PitchEcho',['Зерно мс','Тон +12','Рецикл','Мікс']],
+  [44,'Простір і Ділей','StereoField-MonoSafe',['Ширина','Стереоїз.','Центр','Мікс']],
+  [45,'Простір і Ділей','SpatialSphere-AmbiX3D',['Азимут °','Висота °','Дистанція','Мікс']],
+  /* 46..50: Інструменти і Стінгери */
+  [46,'Інструменти','ChronoDrums-Studio32',['Прямий','Панч','Кімната','Мікс']],
+  [47,'Інструменти','ChronoSampler-ECC',['Рівень','Резонанс','Фільтр Гц','Мікс']],
+  [48,'Інструменти','ChronoKeys-GrandEPB3',['Рівень','Характер','Тремоло','Мікс']],
+  [49,'Інструменти','PolyWave-VASynth',['Рівень','Розстрій','Фільтр Гц','Мікс']],
+  [50,'Інструменти','ChronoEffectRack-Stinger',['Рівень','Макро 1','Стінгер','Мікс']]
+];
+
+function initCfxAndIemSelectors(){
+  const chSel = document.getElementById('cfxChSel');
+  if (chSel && !chSel.options.length) {
+    let h = '';
+    for (let i = 0; i < 64; ++i) h += `<option value="${i}">Канал ${i+1} (Вхід #${i+1})</option>`;
+    chSel.innerHTML = h;
+  }
+  const pSel = document.getElementById('cfxPluginSel');
+  if (pSel && !pSel.options.length) {
+    const groups = {};
+    CFX_CATALOG.forEach(item => { (groups[item[1]] = groups[item[1]] || []).push(item); });
+    let h = '';
+    Object.keys(groups).forEach(g => {
+      h += `<optgroup label="${escHtml(g)}">`;
+      groups[g].forEach(it => { h += `<option value="${it[0]}">#${String(it[0]).padStart(2,'0')} ${escHtml(it[2])}</option>`; });
+      h += `</optgroup>`;
+    });
+    pSel.innerHTML = h;
+  }
+  const iemSel = document.getElementById('iemBusSel');
+  if (iemSel && !iemSel.options.length) {
+    let h = '';
+    for (let b = 1; b <= 16; ++b) h += `<option value="${b}">Лінія Aux ${b} (Стерео IEM #${b})</option>`;
+    iemSel.innerHTML = h;
+  }
+}
+
+async function refreshCfxRack(){
+  initCfxAndIemSelectors();
+  const ch = parseInt((document.getElementById('cfxChSel')||{}).value || '0', 10) || 0;
+  const r = await apiPoll('cfx_state', '/api/v1/dsp/cfx/state?ch=' + ch, 4000);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/audio/devices');
-    if (r.status !== 200) return;
     const d = await r.json();
-    document.getElementById('audioDevList').innerHTML = (d.devices || []).map(x =>
-      `<div class="list-item"><span><b>${x.name}</b> (${x.in_ch}×${x.out_ch} кан., ${x.sample_rate||48000} Гц)</span>`+
-      `<span class="badge ok">${x.status||'Активний'}</span></div>`
-    ).join('') || '<div class="muted" style="padding:6px">Фізичні аудіопристрої не знайдено.</div>';
+    const row = (d.channels || [])[0];
+    if (row) {
+      cfxRackCache[ch] = row.slots || [];
+      renderActiveCfxSlot();
+    }
+  } catch(_){}
+}
+function renderActiveCfxSlot(){
+  const ch = parseInt((document.getElementById('cfxChSel')||{}).value || '0', 10) || 0;
+  const sl = parseInt((document.getElementById('cfxSlotSel')||{}).value || '0', 10) || 0;
+  const slots = cfxRackCache[ch] || [];
+  const cur = slots[sl] || { capsule_id: 0, bypassed: false, preset_index: 0, params_x1000: [500,0,500,1000] };
+  const meta = CFX_CATALOG.find(x => x[0] === cur.capsule_id);
+  const pSel = document.getElementById('cfxPluginSel');
+  if (pSel && cur.capsule_id > 0 && document.activeElement !== pSel) pSel.value = String(cur.capsule_id);
+  const bypBtn = document.getElementById('cfxBypassBtn');
+  if (bypBtn) {
+    bypBtn.textContent = cur.bypassed ? '⏸ У обході (Bypass)' : '● Активний (0-smp)';
+    bypBtn.className = cur.bypassed ? 'btn sm warn' : 'btn sm ok';
+  }
+  const prSel = document.getElementById('cfxPresetSel');
+  if (prSel && document.activeElement !== prSel) prSel.value = String(cur.preset_index || 0);
+  const stMsg = document.getElementById('cfxStatusMsg');
+  if (stMsg) stMsg.textContent = meta ? ('Активно: #' + meta[0] + ' ' + meta[2]) : 'Слот порожній (прямий тракт 0.0 дБ)';
+  const pNames = meta ? meta[3] : ['Параметр 1','Параметр 2','Параметр 3','Параметр 4'];
+  for (let i = 0; i < 4; ++i) {
+    const vx = (cur.params_x1000 && cur.params_x1000[i] != null) ? cur.params_x1000[i] : 500;
+    const inp = document.getElementById('cfxP' + i);
+    if (inp && document.activeElement !== inp) inp.value = String(Math.max(0, Math.min(1000, vx)));
+    const lbl = document.getElementById('cfxP' + i + 'Lbl');
+    if (lbl) lbl.innerHTML = escHtml(pNames[i]) + ': <b id="cfxP' + i + 'Val">' + (vx / 1000).toFixed(2) + '</b>';
+  }
+  const ovHtml = [0,1,2,3].map(i => {
+    const s = slots[i] || { capsule_id: 0 };
+    const m = CFX_CATALOG.find(x => x[0] === s.capsule_id);
+    return `<button class="btn sm ${i===sl?'blue':(s.capsule_id?'ok':'')}" onclick="document.getElementById('cfxSlotSel').value='${i}';renderActiveCfxSlot()">Слот ${i+1}: ${m?escHtml(m[2].split(' — ')[0]):'Порожньо'}</button>`;
+  }).join('');
+  safeSetHtmlIfChanged('cfxSlotsOverview', ovHtml);
+}
+async function cfxInsertSelected(){
+  const ch = parseInt(document.getElementById('cfxChSel').value || '0', 10) || 0;
+  const sl = parseInt(document.getElementById('cfxSlotSel').value || '0', 10) || 0;
+  const cid = parseInt(document.getElementById('cfxPluginSel').value || '1', 10) || 1;
+  await apiPost('/api/v1/dsp/cfx/insert', { ch: ch, slot: sl, capsule_id: cid }, 'Плагін #' + cid + ' вставлено');
+  setTimeout(refreshCfxRack, 100);
+}
+async function cfxRemoveSlot(){
+  const ch = parseInt(document.getElementById('cfxChSel').value || '0', 10) || 0;
+  const sl = parseInt(document.getElementById('cfxSlotSel').value || '0', 10) || 0;
+  await apiPost('/api/v1/dsp/cfx/insert', { ch: ch, slot: sl, capsule_id: 0 }, 'Слот очищено');
+  setTimeout(refreshCfxRack, 100);
+}
+async function cfxToggleBypass(){
+  const ch = parseInt(document.getElementById('cfxChSel').value || '0', 10) || 0;
+  const sl = parseInt(document.getElementById('cfxSlotSel').value || '0', 10) || 0;
+  const cur = ((cfxRackCache[ch]||[])[sl]) || {};
+  const next = !cur.bypassed;
+  await apiPost('/api/v1/dsp/cfx/bypass', { ch: ch, slot: sl, bypass: next }, next ? 'Обхід увімкнено' : 'Плагін активовано');
+  setTimeout(refreshCfxRack, 100);
+}
+async function cfxApplyPreset(pidx){
+  const ch = parseInt(document.getElementById('cfxChSel').value || '0', 10) || 0;
+  const sl = parseInt(document.getElementById('cfxSlotSel').value || '0', 10) || 0;
+  await apiPost('/api/v1/dsp/cfx/preset', { ch: ch, slot: sl, preset_index: parseInt(pidx, 10) || 0 }, 'Пресет застосовано');
+  setTimeout(refreshCfxRack, 100);
+}
+let cfxParamTimer = null;
+function cfxSlideParam(pidx, val){
+  const v = parseInt(val, 10) || 0;
+  const vl = document.getElementById('cfxP' + pidx + 'Val');
+  if (vl) vl.textContent = (v / 1000).toFixed(2);
+  const ch = parseInt(document.getElementById('cfxChSel').value || '0', 10) || 0;
+  const sl = parseInt(document.getElementById('cfxSlotSel').value || '0', 10) || 0;
+  if (cfxParamTimer) clearTimeout(cfxParamTimer);
+  cfxParamTimer = setTimeout(() => {
+    api('/api/v1/dsp/cfx/param', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ ch: ch, slot: sl, param_index: pidx, value_x1000: v }) });
+  }, 35);
+}
+
+/* ChronoIEM 1..16 Buses + QR + 0-smp DSP */
+async function refreshIemBuses(){
+  initCfxAndIemSelectors();
+  const r = await apiPoll('iem_state', '/api/v1/iem/state', 4500);
+  if (!r || r.status !== 200) return;
+  try {
+    const d = await r.json();
+    iemBusesCache = d.buses || [];
+    const curBus = parseInt((document.getElementById('iemBusSel')||{}).value || '1', 10) || 1;
+    syncIemBusControls(curBus);
+  } catch(_){}
+}
+function onSelectIemBus(busVal){
+  const b = parseInt(busVal, 10) || 1;
+  const img = document.getElementById('iemQrImg');
+  if (img) img.src = '/api/v1/iem/qr?bus=' + b;
+  const cap = document.getElementById('iemQrCaption');
+  if (cap) cap.textContent = 'Шина Aux ' + b + ' • UDP :50220';
+  syncIemBusControls(b);
+}
+function syncIemBusControls(b){
+  const row = (iemBusesCache || []).find(x => x.bus === b);
+  if (!row) return;
+  const setR = (id, lblId, val, fmtFn) => {
+    const el = document.getElementById(id);
+    if (el && document.activeElement !== el) el.value = String(val);
+    const lb = document.getElementById(lblId);
+    if (lb) lb.textContent = fmtFn(val);
+  };
+  setR('iemMasterRange', 'iemMasterVal', row.master_gain_x10 || 0, v => (v/10).toFixed(1) + ' дБ');
+  setR('iemWidthRange',  'iemWidthVal',  row.width_pct != null ? row.width_pct : 100, v => v + '%');
+  setR('iemRevRange',    'iemRevVal',    row.reverb_mix_pct || 0, v => v + '%');
+  setR('iemLowRange',    'iemLowVal',    row.low_db_x10 || 0, v => (v/10).toFixed(1) + ' дБ');
+  setR('iemMidRange',    'iemMidVal',    row.mid_db_x10 || 0, v => (v/10).toFixed(1) + ' дБ');
+  setR('iemHighRange',   'iemHighVal',   row.high_db_x10 || 0, v => (v/10).toFixed(1) + ' дБ');
+  setR('iemCeilRange',   'iemCeilVal',   row.ceiling_db_x10 != null ? row.ceiling_db_x10 : -10, v => (v/10).toFixed(1) + ' дБFS');
+}
+let iemMasterTimer = null;
+function onIemMasterSlide(val){
+  const v = parseInt(val, 10) || 0;
+  const b = parseInt((document.getElementById('iemBusSel')||{}).value || '1', 10) || 1;
+  document.getElementById('iemMasterVal').textContent = (v/10).toFixed(1) + ' дБ';
+  if (iemMasterTimer) clearTimeout(iemMasterTimer);
+  iemMasterTimer = setTimeout(() => {
+    api('/api/v1/audio/aux', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ aux_bus_id: b, master_gain_x10: v }) });
+  }, 40);
+}
+let iemDspTimer = null;
+function onIemDspChange(){
+  const b = parseInt((document.getElementById('iemBusSel')||{}).value || '1', 10) || 1;
+  const w = parseInt(document.getElementById('iemWidthRange').value || '100', 10);
+  const rv = parseInt(document.getElementById('iemRevRange').value || '15', 10);
+  const lo = parseInt(document.getElementById('iemLowRange').value || '0', 10);
+  const mi = parseInt(document.getElementById('iemMidRange').value || '0', 10);
+  const hi = parseInt(document.getElementById('iemHighRange').value || '0', 10);
+  const ce = parseInt(document.getElementById('iemCeilRange').value || '-10', 10);
+  document.getElementById('iemWidthVal').textContent = w + '%';
+  document.getElementById('iemRevVal').textContent = rv + '%';
+  document.getElementById('iemLowVal').textContent = (lo/10).toFixed(1) + ' дБ';
+  document.getElementById('iemMidVal').textContent = (mi/10).toFixed(1) + ' дБ';
+  document.getElementById('iemHighVal').textContent = (hi/10).toFixed(1) + ' дБ';
+  document.getElementById('iemCeilVal').textContent = (ce/10).toFixed(1) + ' дБFS';
+  if (iemDspTimer) clearTimeout(iemDspTimer);
+  iemDspTimer = setTimeout(() => {
+    api('/api/v1/iem/bus-dsp', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        bus: b,
+        eq_on: document.getElementById('iemEqOn').checked ? 1 : 0,
+        comp_on: document.getElementById('iemCompOn').checked ? 1 : 0,
+        reverb_on: document.getElementById('iemRevOn').checked ? 1 : 0,
+        limiter_on: document.getElementById('iemLimOn').checked ? 1 : 0,
+        low_db_x10: lo, mid_db_x10: mi, high_db_x10: hi,
+        reverb_mix_pct: rv, width_pct: w, ceiling_db_x10: ce
+      })
+    });
+  }, 45);
+}
+
+async function refreshAudioDevices(){
+  const r = await apiPoll('audio_devs', '/api/v1/audio/devices', 4500);
+  if (!r || r.status !== 200) return;
+  try {
+    const d = await r.json();
+    const polSel = document.getElementById('autoAirSel');
+    if (polSel && document.activeElement !== polSel && d.hotplug_policy != null) polSel.value = String(d.hotplug_policy);
+    const present = (d.devices || []).filter(x => x.present || (x.name && x.name.length > 0));
+    const html = present.map(x =>
+      `<div class="list-item"><span><b>${escHtml(x.name||'ALSA Пристрій')}</b> (${x.in_ch||0}×${x.out_ch||0} кан., XRuns: ${x.xruns||0})</span>`+
+      `<span class="badge ${x.is_master?'ok':''}">${x.is_master?'Майстер тактування':'Активний'}</span></div>`
+    ).join('') || '<div class="muted" style="padding:6px">Активних фізичних звукових карт не виявлено.</div>';
+    safeSetHtmlIfChanged('audioDevList', html);
   } catch(_){}
 }
 async function setAutoAirPolicy(){
-  await apiPost('/api/v1/audio/devices/policy', { policy: parseInt(document.getElementById('autoAirSel').value, 10) });
+  await apiPost('/api/v1/audio/devices/policy', { policy: parseInt(document.getElementById('autoAirSel').value, 10) }, 'Політику Auto-Air оновлено');
 }
 async function refreshMidi(){
+  const r = await apiPoll('midi_status', '/api/v1/midi/status', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/midi/status');
-    if (r.status !== 200) return;
     const d = await r.json();
-    document.getElementById('midiStatus').textContent = 'Голосів: ' + (d.active_voices||0) + ' / 256 • LAN MIDI OK';
-    document.getElementById('midiDevList').innerHTML = (d.devices || []).map(x =>
-      `<div class="list-item"><span><b>${x.name}</b></span><span class="badge">${x.type||'USB-MIDI'}</span></div>`
+    document.getElementById('midiStatus').textContent = 'Голосів: ' + (d.active_voices||0) + ' / 256 • Подій RX/TX: ' + (d.lan_midi_rx_events||0) + '/' + (d.lan_midi_tx_events||0);
+    const ports = (d.devices && d.devices.length) ? d.devices : (d.ports || []).filter(p => p.present);
+    const html = ports.map(x =>
+      `<div class="list-item"><span><b>${escHtml(x.name||'MIDI Порт')}</b></span><span class="badge">${escHtml(x.type||'USB-MIDI')}</span></div>`
     ).join('') || '<div class="muted" style="padding:6px">USB-MIDI пристрої не підключено (LAN MIDI активний).</div>';
+    safeSetHtmlIfChanged('midiDevList', html);
   } catch(_){}
 }
 async function toggleClick(en){
   const bpm = parseInt(document.getElementById('clickBpm').value || '120', 10);
-  await apiPost('/api/v1/midi/click', { enabled: !!en, bpm: bpm });
+  await apiPost('/api/v1/midi/click', { enabled: !!en, bpm: bpm }, en ? ('Метроном ' + bpm + ' BPM') : 'Метроном зупинено');
 }
-async function sendMidiTestNote(){ await apiPost('/api/v1/midi/test-note', { note: 60, velocity: 100 }); }
+async function sendMidiTestNote(){ await apiPost('/api/v1/midi/test-note', { note: 60, velocity: 100 }, 'Надіслано тест-ноту C4'); }
 
 /* System & Access (Admin Only) */
 async function refreshUsers(){
+  const r = await apiPoll('users_list', '/api/v1/auth/users', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/auth/users');
-    if (r.status !== 200) return;
     const d = await r.json();
-    document.getElementById('usersList').innerHTML = (d.users || []).map(u =>
-      `<div class="list-item"><span><b>${u.username}</b></span><span class="badge">${u.role}</span></div>`
-    ).join('');
+    const html = (d.users || []).map(u => {
+      const delBtn = u.is_owner ? '<span class="badge ok">Власник</span>'
+                                : `<button class="btn sm danger" onclick="deleteRbacUser('${escHtml(u.username).replace(/'/g,"\\'")}')">Вид.</button>`;
+      return `<div class="list-item"><span><b>${escHtml(u.username)}</b> ${u.aux_bus?('(Aux '+u.aux_bus+')'):''}</span><div class="row"><span class="badge">${escHtml(u.role)}</span>${delBtn}</div></div>`;
+    }).join('');
+    safeSetHtmlIfChanged('usersList', html);
   } catch(_){}
+}
+async function createRbacUser(){
+  const u = document.getElementById('addUsrName').value.trim();
+  const p = document.getElementById('addUsrPass').value;
+  const role = document.getElementById('addUsrRole').value;
+  const aux = parseInt(document.getElementById('addUsrAux').value || '1', 10);
+  const r = await apiPost('/api/v1/auth/users', { username: u, password: p, role: role, aux_bus: aux }, 'Користувача створено');
+  if (r.status === 200) {
+    document.getElementById('addUsrName').value = '';
+    document.getElementById('addUsrPass').value = '';
+    refreshUsers();
+  }
+}
+async function deleteRbacUser(uname){
+  const r = await uiAction(lastClickedBtn, 'Користувача видалено', async () => {
+    const resp = await api('/api/v1/auth/users?username=' + encodeURIComponent(uname), { method:'DELETE' });
+    let d = {}; try { d = await resp.json(); } catch(_){}
+    return { status: resp.status, data: d };
+  });
+  if (r.status === 200) refreshUsers();
 }
 async function changeOwnPassword(){
   const o = document.getElementById('newPassOld').value, n = document.getElementById('newPassVal').value;
   const r = await apiPost('/api/v1/auth/change-password', { old_password: o, new_password: n }, 'Пароль успішно змінено');
-  if (r.status === 200) { document.getElementById('defaultCredsBanner').style.display = 'none'; }
+  if (r.status === 200) {
+    if (r.data && r.data.token) { token = r.data.token; localStorage.setItem('chrono_tok', token); }
+    document.getElementById('defaultCredsBanner').style.display = 'none';
+    document.getElementById('newPassOld').value = '';
+    document.getElementById('newPassVal').value = '';
+  }
 }
 async function refreshRequests(){
+  const r = await apiPoll('role_reqs', '/api/v1/auth/role-requests', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/auth/role-requests');
-    if (r.status !== 200) return;
     const d = await r.json();
     const pend = (d.requests || []).filter(x => x.status === 'pending');
     const rb = document.getElementById('reqBadgeBtn');
     if (rb) { rb.style.display = pend.length ? 'inline-block' : 'none'; rb.textContent = '+' + pend.length + ' Запитів'; }
-    document.getElementById('reqsList').innerHTML = pend.map(x =>
-      `<div class="list-item"><span><b>${x.username}</b> → ${x.role} (${x.note||''})</span>`+
-      `<div class="row"><button class="btn ok sm" onclick="decideReq('${x.id}','approve')">Схвалити</button>`+
-      `<button class="btn danger sm" onclick="decideReq('${x.id}','reject')">Відхилити</button></div></div>`
-    ).join('') || '<div class="muted" style="padding:6px">Нових запитів на доступ немає.</div>';
+    const html = pend.map(x => {
+      const sid = escHtml(x.id).replace(/'/g,"\\'");
+      return `<div class="list-item"><span><b>${escHtml(x.username)}</b> → ${escHtml(x.role)} (${escHtml(x.note||'')})</span>`+
+        `<div class="row"><button class="btn ok sm" onclick="decideReq('${sid}','approve')">Схвалити</button>`+
+        `<button class="btn danger sm" onclick="decideReq('${sid}','reject')">Відхилити</button></div></div>`;
+    }).join('') || '<div class="muted" style="padding:6px">Нових запитів на доступ немає.</div>';
+    safeSetHtmlIfChanged('reqsList', html);
   } catch(_){}
 }
-async function decideReq(id, act){ await apiPost('/api/v1/auth/role-requests/decide', { id: id, decision: act }); refreshRequests(); refreshUsers(); }
+async function decideReq(id, act){ await apiPost('/api/v1/auth/role-requests/decide', { id: id, decision: act }, act==='approve'?'Запит схвалено':'Запит відхилено'); refreshRequests(); refreshUsers(); }
 async function refreshUpdateStatus(){
+  const r = await apiPoll('upd_status', '/api/v1/system/update/status', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/system/update/status');
-    if (r.status !== 200) return;
     const d = await r.json();
-    document.getElementById('otaSlotBadge').textContent = 'Слот ' + (d.active_slot || 'A');
-    if (d.update_available && !onAirLocked && !d.dismissed) {
+    const sb = document.getElementById('otaSlotBadge');
+    if (sb) sb.textContent = 'Активний: Слот ' + (d.active_slot || 'A');
+    const stb = document.getElementById('otaStandbyBadge');
+    if (stb) stb.textContent = 'Резерв: Слот ' + (d.standby_slot || 'B');
+    if (d.update_available && !onAirLocked && d.prompt_visible) {
       document.getElementById('osUpdBanner').style.display = 'flex';
       document.getElementById('osUpdTxt').textContent = 'Доступне оновлення ChronoOS v' + d.latest_version + ' (Ed25519 підтверджено)';
     }
@@ -1614,8 +2268,27 @@ async function updPref(act){
   await apiPost('/api/v1/system/update/prefs', { action: act });
 }
 async function setAutoCheckGh(en){ await apiPost('/api/v1/system/update/prefs', { action:'set_auto_check', enabled: !!en }); }
+function uploadOtaCapsule(activateNow){
+  const f = document.getElementById('stgFile').files[0];
+  if (!f) { showToast('⚠ Оберіть підписаний файл .ota', 'warn'); return; }
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/v1/system/ota?activate=' + (activateNow ? '1' : '0'));
+  if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+  document.getElementById('stgMsg').textContent = 'Перевірка підпису Ed25519 та запис у резервний слот NVMe...';
+  xhr.upload.onprogress = e => { if (e.lengthComputable) document.getElementById('stgProg').value = Math.round(e.loaded*100/e.total); };
+  xhr.onload = () => {
+    document.getElementById('stgMsg').textContent = 'HTTP ' + xhr.status + ': ' + xhr.responseText;
+    showToast(xhr.status === 200 ? '✓ Резервний слот NVMe успішно прошито (Ed25519 OK)' : ('⚠ Помилка OTA HTTP ' + xhr.status), xhr.status === 200 ? 'ok' : 'err');
+  };
+  xhr.send(f);
+}
+async function activateStandbySlot(){
+  const r = await apiPost('/api/v1/system/ota/activate', { reboot: 1 }, 'Резервний слот активовано — перезавантаження');
+  document.getElementById('stgMsg').textContent = 'HTTP ' + r.status + ': ' + JSON.stringify(r.data);
+}
 function uploadStaging(){
-  const f = document.getElementById('stgFile').files[0]; if (!f) return;
+  const f = document.getElementById('stgFile').files[0];
+  if (!f) { showToast('⚠ Оберіть файл для завантаження', 'warn'); return; }
   const xhr = new XMLHttpRequest();
   xhr.open('POST', '/api/v1/staging/upload?name=' + encodeURIComponent(f.name));
   if (token) xhr.setRequestHeader('Authorization', 'Bearer ' + token);
@@ -1624,51 +2297,121 @@ function uploadStaging(){
   xhr.send(f);
 }
 async function refreshNet(){
+  const r = await apiPoll('net_status', '/api/v1/network/status', 4500);
+  if (!r || r.status !== 200) return;
   try {
-    const r = await api('/api/v1/network/status');
-    if (r.status !== 200) return;
     const d = await r.json();
-    if (d.ip) document.getElementById('netIp').value = d.ip;
-    if (d.gateway) document.getElementById('netGw').value = d.gateway;
-    if (d.rollback_active) document.getElementById('netRollbackBanner').style.display = 'flex';
+    const ipEl = document.getElementById('netIp');
+    if (ipEl && document.activeElement !== ipEl && (d.secondary_cidr || d.ip)) ipEl.value = d.secondary_cidr || d.ip;
+    const gwEl = document.getElementById('netGw');
+    if (gwEl && document.activeElement !== gwEl && d.gateway) gwEl.value = d.gateway;
+    const mtuEl = document.getElementById('netMtu');
+    if (mtuEl && document.activeElement !== mtuEl && d.eth0_mtu) mtuEl.value = String(d.eth0_mtu);
+    document.getElementById('netRollbackBanner').style.display = d.rollback_active ? 'flex' : 'none';
   } catch(_){}
 }
 async function applyNetwork(){
-  const r = await apiPost('/api/v1/network/config', { ip: document.getElementById('netIp').value, gateway: document.getElementById('netGw').value, mtu: parseInt(document.getElementById('netMtu').value||'1500',10) });
-  document.getElementById('netMsg').textContent = 'HTTP ' + r.status;
+  const val = document.getElementById('netIp').value.trim();
+  const body = { mtu: parseInt(document.getElementById('netMtu').value||'1500',10) };
+  if (val.includes('/')) body.secondary_cidr = val;
+  const r = await apiPost('/api/v1/network/config', body, 'Транзакцію мережі застосовано (60 с)');
+  document.getElementById('netMsg').textContent = 'HTTP ' + r.status + (r.data && r.data.tx_id ? (' • ' + r.data.tx_id) : '');
   if (r.status === 200) document.getElementById('netRollbackBanner').style.display = 'flex';
 }
 async function confirmNetwork(){
-  await apiPost('/api/v1/network/confirm', {});
+  await apiPost('/api/v1/network/confirm', {}, 'Налаштування мережі зафіксовано');
   document.getElementById('netRollbackBanner').style.display = 'none';
   document.getElementById('netMsg').textContent = 'Налаштування мережі підтверджено';
 }
-async function applyNetem(){
-  await apiPost('/api/v1/debug/netem', { loss_pct: parseFloat(document.getElementById('netemLoss').value||'0'), delay_ms: parseInt(document.getElementById('netemDelay').value||'0',10) });
+async function rollbackNetworkNow(){
+  const r = await apiPost('/api/v1/network/rollback', {}, 'Мережу відкочено');
+  if (r.status === 200) {
+    document.getElementById('netRollbackBanner').style.display = 'none';
+    refreshNet();
+  }
 }
-function clearEventLog(){ document.getElementById('evtBox').innerHTML = ''; }
+async function applyNetem(){
+  await apiPost('/api/v1/debug/netem', { loss_pct: parseFloat(document.getElementById('netemLoss').value||'0'), delay_ms: parseInt(document.getElementById('netemDelay').value||'0',10) }, 'Параметри NetEm оновлено');
+}
+async function refreshEvents(){
+  const r = await apiPoll('events_list', '/api/v1/events', 4500);
+  if (!r || r.status !== 200) return;
+  try {
+    const d = await r.json();
+    const html = (d.events || []).map(e => {
+      const dt = e.ts_ms ? new Date(e.ts_ms).toLocaleTimeString() : '';
+      return `<div class="list-item"><span><b>[${escHtml(e.tag)}]</b> ${escHtml(e.message)}</span><span class="muted">${escHtml(dt)}</span></div>`;
+    }).join('') || '<div class="muted" style="padding:6px">Журнал подій порожній.</div>';
+    safeSetHtmlIfChanged('evtBox', html);
+  } catch(_){}
+}
+function clearEventLog(){ safeSetHtmlIfChanged('evtBox', ''); }
+async function exportLvDiag(ev){
+  if (ev) ev.preventDefault();
+  const r = await api('/api/v1/system/diagnostics/export', { timeoutMs: 5000 });
+  if (r.status === 200) {
+    const blob = new Blob([await r.text()], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'chrono_xeon_diagnostics.lvdiag.json';
+    a.click();
+    showToast('✓ Діагностичний зріз .lvdiag збережено', 'ok');
+  }
+}
 
-/* Telemetry WebSocket (Dynamic CPU Model + Meters + Diagnostics) */
+/* Telemetry WebSocket (100% Real SeqLock /dev/shm/chrono_bus_v1 — ZERO Hardcoded Fake Numbers!) */
 function renderCpuGrid(t){
   const model = t.cpu_model || 'Серверний процесор (Hard-RT)';
-  const cores = t.cpu_count || 12;
-  document.getElementById('cpuMapTitle').textContent = model + ' — Карта ізоляції ' + cores + ' фізичних ядер';
+  const coreArr = Array.isArray(t.cores) ? t.cores : [];
+  const cores = coreArr.length || t.cpu_count || 12;
+  const titleEl = document.getElementById('cpuMapTitle');
+  if (titleEl) titleEl.textContent = model + ' — Карта ізоляції ' + cores + ' фізичних ядер';
   const grid = document.getElementById('cpuGrid');
-  if (!grid || grid.childElementCount === cores) return;
-  let h = '';
-  for (let i = 0; i < cores; ++i) {
-    let role = 'Hard-RT Аудіо / DSP', cls = 'rt';
-    if (i <= 1) { role = 'ОС / Веб / Керування'; cls = ''; }
-    else if (i <= 3) { role = 'Мережа NIC / USB IRQ'; cls = 'io'; }
-    else if (i >= cores - 2) { role = 'Диск RF64 / Архів'; cls = 'disk'; }
-    h += `<div class="cpu-tile ${cls}"><b>Ядро ${i}</b><div class="muted">${role}</div></div>`;
+  if (!grid) return;
+  if (grid.childElementCount !== cores) {
+    let h = '';
+    for (let i = 0; i < cores; ++i) {
+      let role = 'Hard-RT Аудіо / DSP', cls = 'rt';
+      if (i <= 1) { role = 'ОС / Веб / Керування'; cls = ''; }
+      else if (i <= 3) { role = 'Мережа NIC / USB IRQ'; cls = 'io'; }
+      else if (i >= cores - 2) { role = 'Диск RF64 / Архів'; cls = 'disk'; }
+      h += `<div class="cpu-tile ${cls}">`+
+           `<div class="row" style="justify-content:space-between"><b>Ядро ${i}</b><span class="mono" id="cpuLoad${i}">0.0%</span></div>`+
+           `<div class="muted" style="font-size:11px">${role}</div>`+
+           `<div class="mono muted" id="cpuMeta${i}" style="margin-top:3px">— МГц • — °C</div>`+
+           `<div class="mono" id="cpuJit${i}" style="margin-top:2px;color:var(--green)"></div>`+
+           `</div>`;
+    }
+    grid.innerHTML = h;
   }
-  grid.innerHTML = h;
+  for (let i = 0; i < coreArr.length; ++i) {
+    const c = coreArr[i];
+    const ld = document.getElementById('cpuLoad' + i);
+    if (ld) ld.textContent = ((c.usage_permille || 0) / 10).toFixed(1) + '%';
+    const mt = document.getElementById('cpuMeta' + i);
+    if (mt) {
+      const tc = c.temp_mc ? Math.round(c.temp_mc / 1000) : '—';
+      mt.textContent = (c.mhz || '—') + ' МГц • ' + tc + ' °C';
+    }
+    const jt = document.getElementById('cpuJit' + i);
+    if (jt) {
+      if (i >= 4 && i <= 9) {
+        if (c.jitter_max_ns > 0) {
+          jt.textContent = 'P99 ' + (c.jitter_p99_ns / 1000).toFixed(1) + ' / Max ' + (c.jitter_max_ns / 1000).toFixed(1) + ' мкс';
+        } else {
+          jt.textContent = 'RT ізольовано';
+        }
+      } else {
+        jt.textContent = '';
+      }
+    }
+  }
 }
 function drawMeters(peaks){
   if (peaks) {
     for (let i = 0; i < Math.min(peaks.length, 64); ++i) {
-      meterTarget[i] = Math.max(-60, Math.min(0, (peaks[i] || -960) / 10));
+      const raw = peaks[i] != null ? peaks[i] : -1200;
+      meterTarget[i] = Math.max(-60, Math.min(0, raw / 10));
     }
   }
 }
@@ -1685,12 +2428,14 @@ function tickMeters60Fps(){
       else if (meterHoldT[i] > 0) { meterHoldT[i]--; }
       else { meterHold[i] = Math.max(-60, meterHold[i] - 0.45); }
       const db = meterCur[i];
-      const h = Math.max(2, Math.min(cv.height - 6, ((db + 60) / 60) * (cv.height - 6)));
+      const h = db <= -59.8 ? 1 : Math.max(2, Math.min(cv.height - 6, ((db + 60) / 60) * (cv.height - 6)));
       ctx.fillStyle = db > -3 ? '#E85A5A' : (db > -12 ? '#E5A043' : '#38C172');
       ctx.fillRect(i * bw + 1, cv.height - h - 2, Math.max(2, bw - 3), h);
-      const hy = cv.height - Math.max(3, ((meterHold[i] + 60) / 60) * (cv.height - 6)) - 2;
-      ctx.fillStyle = '#EBEBF0';
-      ctx.fillRect(i * bw + 1, hy, Math.max(2, bw - 3), 2);
+      if (meterHold[i] > -59.5) {
+        const hy = cv.height - Math.max(3, ((meterHold[i] + 60) / 60) * (cv.height - 6)) - 2;
+        ctx.fillStyle = '#EBEBF0';
+        ctx.fillRect(i * bw + 1, hy, Math.max(2, bw - 3), 2);
+      }
     }
   }
   if (mxPulses.length > 0) { mxDraw(); }
@@ -1706,12 +2451,17 @@ function attachEnhancedSliders(){
       el.style.background = `linear-gradient(90deg, var(--blue) ${pct}%, var(--bg-inset) ${pct}%)`;
     };
     updTrack();
-    el.addEventListener('input', (e) => {
+    el.addEventListener('input', () => {
       updTrack();
       if (tip) {
         const rc = el.getBoundingClientRect();
         tip.style.display = 'block';
-        tip.textContent = (parseFloat(el.value)/10).toFixed(1) + ' дБ';
+        const mnv = parseFloat(el.min||'0'), mxv = parseFloat(el.max||'100'), vv = parseFloat(el.value||'0');
+        const eid = el.id || '';
+        if (mxv === 1000) tip.textContent = (vv / 1000).toFixed(2);
+        else if (eid === 'iemWidthRange' || eid === 'iemRevRange' || (mnv === 0 && (mxv === 100 || mxv === 200))) tip.textContent = Math.round(vv) + '%';
+        else if (eid === 'iemCeilRange') tip.textContent = (vv / 10).toFixed(1) + ' дБFS';
+        else tip.textContent = (vv / 10).toFixed(1) + ' дБ';
         tip.style.left = Math.max(8, rc.left + rc.width * 0.5 - 26) + 'px';
         tip.style.top  = Math.max(8, rc.top - 28) + 'px';
       }
@@ -1720,21 +2470,23 @@ function attachEnhancedSliders(){
     el.addEventListener('pointerup', hideTip);
     el.addEventListener('blur', hideTip);
     el.addEventListener('dblclick', () => {
-      el.value = '0'; updTrack();
-      el.dispatchEvent(new Event('input', { bubbles:true }));
-      el.dispatchEvent(new Event('change', { bubbles:true }));
-      showToast('✓ Скинуто в 0.0 дБ', 'ok');
-    });
-    el.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      const step = e.shiftKey ? 1 : 5;
-      const mn = parseFloat(el.min||'-600'), mx = parseFloat(el.max||'120');
-      el.value = String(Math.max(mn, Math.min(mx, parseFloat(el.value||'0') + (e.deltaY < 0 ? step : -step))));
+      el.value = (parseFloat(el.min||'0') < 0) ? '0' : String(Math.round((parseFloat(el.max||'100')) * 0.5));
       updTrack();
       el.dispatchEvent(new Event('input', { bubbles:true }));
-    }, { passive:false });
+      el.dispatchEvent(new Event('change', { bubbles:true }));
+    });
   });
 }
+
+/* Guarded background poll (only polls active tab, respects inFlight & never clobbers focused DOM!) */
+setInterval(() => {
+  if (!token || !curRole || curRole.toUpperCase().includes('TALENT')) return;
+  const tab1 = document.getElementById('tab-1');
+  if (tab1 && tab1.classList.contains('active')) refreshFabric(false);
+  const tab0 = document.getElementById('tab-0');
+  if (tab0 && tab0.classList.contains('active')) refreshAudioRuntime();
+}, 3000);
+
 setInterval(() => {
   const led = document.getElementById('wsPulseDot');
   const sum = document.getElementById('liveSummary');
@@ -1743,6 +2495,7 @@ setInterval(() => {
   led.classList.toggle('offline', !!stale);
   if (stale) sum.textContent = '⟳ Перепідключення до сервера...';
 }, 1500);
+
 function connectTelemetryWs(){
   if (ws) return;
   const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
@@ -1751,23 +2504,50 @@ function connectTelemetryWs(){
     try {
       wsLastMsgTs = Date.now();
       const led = document.getElementById('wsPulseDot'); if (led) led.classList.remove('offline');
-      const t = JSON.parse(ev.data);
-      const freeH = t.rec_free_hours != null ? t.rec_free_hours.toFixed(1) : '—';
-      const jit = t.rt_jitter_p99_us != null ? t.rt_jitter_p99_us.toFixed(1) : '2.7';
-      document.getElementById('liveSummary').textContent = 'Онлайн • 48 кГц • RT ' + jit + ' мкс • Запис: ' + freeH + ' год вільно';
-      document.getElementById('rtJitterBadge').textContent = 'RT P99: ' + jit + ' мкс';
-      renderCpuGrid(t);
-      if (t.peaks_x10) drawMeters(t.peaks_x10);
-      if (t.event_line) {
-        const eb = document.getElementById('evtBox');
-        if (eb) {
-          const d = document.createElement('div'); d.textContent = t.event_line;
-          eb.prepend(d); while (eb.childElementCount > 40) eb.lastChild.remove();
-        }
+      const raw = JSON.parse(ev.data);
+      const t = raw.telemetry || raw;
+      if (t.os_version) {
+        const vb = document.getElementById('verBadge');
+        if (vb) vb.textContent = 'v' + t.os_version;
       }
+      if (t.on_air_locked != null) syncOnAirButton(!!t.on_air_locked);
+      if (t.active_slot) {
+        const sb = document.getElementById('otaSlotBadge');
+        if (sb) sb.textContent = 'Активний: Слот ' + t.active_slot;
+        const stb = document.getElementById('otaStandbyBadge');
+        if (stb && t.standby_slot) stb.textContent = 'Резерв: Слот ' + t.standby_slot;
+      }
+      if (t.net_tx_pending) {
+        const nb = document.getElementById('netRollbackBanner');
+        const nt = document.getElementById('netRollbackTxt');
+        if (nb) nb.style.display = 'flex';
+        if (nt) nt.textContent = 'Увага: транзакція мережі активна — авто-відкат через ' + (t.net_tx_seconds_left||0) + ' с!';
+      }
+      const rb = document.getElementById('reqBadgeBtn');
+      if (rb && (curRole.toUpperCase().includes('ADMIN') || curRole.toUpperCase().includes('OWNER'))) {
+        const pc = t.pending_requests || 0;
+        rb.style.display = pc > 0 ? 'inline-block' : 'none';
+        if (pc > 0) rb.textContent = '+' + pc + ' Запитів';
+      }
+      const freeH = t.rec_free_hours != null ? Number(t.rec_free_hours).toFixed(1) : (t.rec_rf64_mins != null ? (t.rec_rf64_mins / 60).toFixed(1) : '—');
+      let jitSummary = 'очікування RT';
+      let jitBadge = 'RT P99: —';
+      if (t.rt_jitter_p99_us != null) {
+        const p99s = Number(t.rt_jitter_p99_us).toFixed(1);
+        const maxs = t.rt_jitter_max_us != null ? Number(t.rt_jitter_max_us).toFixed(1) : p99s;
+        jitSummary = 'RT P99 ' + p99s + ' / Max ' + maxs + ' мкс';
+        jitBadge = 'RT P99: ' + p99s + ' мкс • Max: ' + maxs + ' мкс';
+      }
+      const pkgC = t.pkg_temp_mc ? (' • CPU ' + Math.round(t.pkg_temp_mc / 1000) + '°C') : '';
+      document.getElementById('liveSummary').textContent = 'Онлайн (Слот ' + (t.active_slot||'A') + ') • 48 кГц • ' + jitSummary + pkgC + ' • Запис: ' + freeH + ' год вільно';
+      const jb = document.getElementById('rtJitterBadge');
+      if (jb) jb.textContent = jitBadge;
+      renderCpuGrid(t);
+      const pks = t.peaks64 || t.peaks_x10;
+      if (pks) drawMeters(pks);
     } catch(_){}
   };
-  ws.onclose = () => { ws = null; if (token) setTimeout(connectTelemetryWs, 3000); };
+  ws.onclose = () => { ws = null; if (token) setTimeout(connectTelemetryWs, 2500); };
 }
 
 /* Drag & Drop for Multitrack */
@@ -1782,6 +2562,7 @@ if (dropEl) {
 document.documentElement.style.setProperty('--ui-scale', String(uiScale));
 document.getElementById('scaleLbl').textContent = Math.round(uiScale * 100) + '%';
 if (tactileSfxOn) { const b = document.getElementById('tactileSfxBtn'); if (b) { b.textContent = '🔊 Відгук'; b.className = 'btn sm blue'; } }
+initCfxAndIemSelectors();
 attachEnhancedSliders();
 requestAnimationFrame(tickMeters60Fps);
 applyLang();

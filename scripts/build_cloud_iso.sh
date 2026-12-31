@@ -163,8 +163,8 @@ ULAC="/work/third_party/ulac256"
 DAW="/work/third_party/broadcast_io"
 OUT="/work/build/release_v${VERSION}"
 
-# 1. libulac256.a (0 FP + 10/10 SHA-256)
-UFLAGS="-std=c++20 -O3 -mavx2 -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Werror -fno-math-errno -fno-jump-tables -I${ULAC}/include -I${ULAC}/src/transport -I${ULAC}/src/sync -I${ULAC}/src/dsp"
+# 1. libulac256.a (15/15 objects 0 FP + SSE4.2/SSSE3 baseline + CPUID-gated AVX2 + 10/10 SHA-256)
+UFLAGS="-std=c++20 -O3 -mssse3 -DULAC_HAVE_RUNTIME_AVX2=1 -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Werror -fno-math-errno -fno-jump-tables -I${ULAC}/include -I${ULAC}/src/transport -I${ULAC}/src/sync -I${ULAC}/src/dsp"
 for src in \
     src/dsp/ulac_lpc.cpp src/dsp/ulac_rans4.cpp src/dsp/ulac_codec.cpp \
     src/transport/ulac_packet.cpp src/transport/ulac_fec.cpp src/transport/ulac_plc.cpp src/transport/ulac_rx_matrix.cpp \
@@ -173,8 +173,9 @@ for src in \
     base="$(basename "$src" .cpp)"
     g++ $UFLAGS -c "${ULAC}/${src}" -o "$B/obj/ulac/${base}.o"
 done
+g++ $UFLAGS -mavx2 -c "${ULAC}/src/dsp/ulac_simd_avx2.cpp" -o "$B/obj/ulac/ulac_simd_avx2.o"
 ar rcs "$B/obj/ulac/libulac256.a" "$B/obj/ulac"/*.o
-bash "${ULAC}/scripts/check_no_fp.sh" "$B/obj/ulac/libulac256.a"
+bash "${ULAC}/scripts/check_no_fp.sh" "$B/obj/ulac"/*.o "$B/obj/ulac/libulac256.a"
 
 g++ -std=c++20 -O2 -static -pthread -Wl,-z,stack-size=2097152 \
     -I"${ULAC}/include" -I"${ULAC}/src/sync" -I"${ULAC}/src/transport" -I"${ULAC}/tests" \

@@ -25,6 +25,7 @@
 
 #include "alsa_mmap_hal.hpp"
 #include "audio_hotplug.hpp"
+#include "cfx/cfx_stage_runner.hpp"
 #include "chrono/chrono_shm.h"
 #include "chrono/chrono_tandem.h"
 #include "chrono/chrono_version.h"
@@ -60,7 +61,9 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -68,6 +71,10 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+  #include <xmmintrin.h>
+  #include <pmmintrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -141,9 +148,10 @@ constexpr uint32_t kRefLoopFrames    = 200U;  /* 9600 samples / 48 = 200 frames 
 constexpr int64_t  kLinkGapThreshNs  = 25000000LL; /* 25 ms silence -> PlayoutBuffer LINK_GAP */
 
 std::atomic<bool> g_stop{false};
+std::atomic<bool> g_shutdown_req{false};
 std::atomic<bool> g_safe_quiesce{false};
 
-void on_signal(int) { g_stop.store(true, std::memory_order_release); }
+void on_signal(int) { g_shutdown_req.store(true, std::memory_order_release); }
 void on_safe_quiesce_signal(int) { g_safe_quiesce.store(true, std::memory_order_release); }
 
 inline uint64_t mono_ns() noexcept {
@@ -151,6 +159,58 @@ inline uint64_t mono_ns() noexcept {
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
+
+/* Lock-free O(1) Hard-RT Wakeup Jitter Histogram & Mailbox Publisher (0 heap alloc, 8.192s rolling window) */
+struct alignas(64) RtJitterTracker {
+    uint32_t warmup        = 0;
+    uint32_t min_ns        = 0xFFFFFFFFU;
+    uint32_t max_ns        = 0;
+    uint64_t sum_ns        = 0;
+    uint64_t samples       = 0;
+    uint64_t total_samples = 0;
+    uint32_t bins[256]{};
+
+    inline void record_ns(uint32_t ns) noexcept {
+        if (warmup < 256U) { ++warmup; return; }
+        if (ns < min_ns) min_ns = ns;
+        if (ns > max_ns) max_ns = ns;
+        sum_ns += ns;
+        ++samples;
+        ++total_samples;
+        const uint32_t b = (ns / 100U < 255U) ? (ns / 100U) : 255U;
+        ++bins[b];
+    }
+
+    inline void publish(ChronoRtJitterCell &cell, uint64_t now_ns) noexcept {
+        if (samples == 0ULL) return;
+        const uint32_t avg = static_cast<uint32_t>(sum_ns / samples);
+        const uint64_t target99 = (samples * 99ULL + 99ULL) / 100ULL;
+        uint64_t acc = 0;
+        uint32_t p99 = max_ns;
+        for (uint32_t b = 0; b < 256U; ++b) {
+            acc += bins[b];
+            if (acc >= target99) {
+                const uint32_t est = b * 100U + 50U;
+                p99 = std::min<uint32_t>(max_ns, std::max<uint32_t>(min_ns, est));
+                break;
+            }
+        }
+        cell.min_ns.store(min_ns, std::memory_order_relaxed);
+        cell.avg_ns.store(avg, std::memory_order_relaxed);
+        cell.p99_ns.store(p99, std::memory_order_relaxed);
+        cell.max_ns.store(max_ns, std::memory_order_relaxed);
+        cell.updated_mono_ns.store(now_ns, std::memory_order_relaxed);
+        cell.samples.store(total_samples, std::memory_order_release);
+
+        if (samples >= 8192ULL) {
+            min_ns  = 0xFFFFFFFFU;
+            max_ns  = 0U;
+            sum_ns  = 0ULL;
+            samples = 0ULL;
+            std::memset(bins, 0, sizeof(bins));
+        }
+    }
+};
 
 inline void add_ns(struct timespec &ts, uint64_t ns) noexcept {
     ts.tv_nsec += static_cast<long>(ns % 1000000000ULL);
@@ -162,19 +222,28 @@ inline void add_ns(struct timespec &ts, uint64_t ns) noexcept {
 }
 
 void pin_thread(int cpu, int sched_policy, int priority) {
+#if defined(__x86_64__) || defined(_M_X64)
+    /* Mandatory Hard-RT x86_64 audio invariant: enable Flush-To-Zero (FTZ) and Denormals-Are-Zero (DAZ)
+     * in MXCSR on every audio worker thread so decaying IIR biquad/reverb tails never trigger 140-cycle
+     * subnormal microcode traps when live channels transition from signal to 0.0f silence! */
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
     cpu_set_t cs;
     CPU_ZERO(&cs);
     CPU_SET(cpu, &cs);
     (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
     if (sched_policy == SCHED_FIFO || sched_policy == SCHED_RR) {
+        (void)::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
         struct sched_param sp{};
         sp.sched_priority = priority;
         (void)::pthread_setschedparam(::pthread_self(), sched_policy, &sp);
     }
 }
 
-inline void futex_wait(std::atomic<uint32_t> &v, uint32_t expected) noexcept {
-    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t *>(&v), FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+inline void futex_wait(std::atomic<uint32_t> &v, uint32_t expected, long timeout_ns = 25000000L) noexcept {
+    struct timespec ts{0, timeout_ns};
+    (void)::syscall(SYS_futex, reinterpret_cast<uint32_t *>(&v), FUTEX_WAIT_PRIVATE, expected, &ts, nullptr, 0);
 }
 
 inline void futex_wake_all(std::atomic<uint32_t> &v) noexcept {
@@ -187,10 +256,10 @@ inline float db_to_lin(float db) noexcept {
 }
 
 inline int16_t lin_to_dbfs_x10(float v) noexcept {
-    if (v <= 1e-6f) return -900;
+    if (v <= 1e-6f) return -1200;
     float db = 20.0f * std::log10(v);
-    if (db < -90.0f) db = -90.0f;
-    if (db > 6.0f)   db = 6.0f;
+    if (db < -120.0f) db = -120.0f;
+    if (db > 6.0f)    db = 6.0f;
     return static_cast<int16_t>(std::lround(db * 10.0f));
 }
 
@@ -426,6 +495,7 @@ public:
         }
 
         /* Pre-allocate ALL DSP & transport buffers BEFORE mlockall() so rt_alloc_count == 0 */
+        cfx_runner_ = std::make_unique<chrono::cfx::CfxStageRunner>(kSampleRate);
         channels_ = std::make_unique<StageChannel[]>(kNumChannels);
         for (uint32_t c = 0; c < kNumChannels; ++c) {
             auto &ch = channels_[c];
@@ -440,7 +510,21 @@ public:
             audio_state_.studio_trim_comp_db_x10[c] = 0;
             audio_state_.stage_fader_db_x10[c]      = 0;
             audio_state_.tap_mode[c]                = CHRONO_TAP_PRE_DSP;
+            audio_state_.peak_dbfs_x10[c]           = -1200;
+            audio_state_.rms_dbfs_x10[c]            = -1200;
+            audio_state_.split_peak_dbfs_x10[c]     = -1200;
+            audio_state_.adc_clip_alert[c]          = 0;
         }
+        audio_state_.stage_pa_peak_x10[0] = -1200;
+        audio_state_.stage_pa_peak_x10[1] = -1200;
+        audio_state_.stage_pa_rms_x10[0]  = -1200;
+        audio_state_.stage_pa_rms_x10[1]  = -1200;
+        audio_state_.cue_bus_peak_x10[0]  = -1200;
+        audio_state_.cue_bus_peak_x10[1]  = -1200;
+        audio_state_.lufs_m_x10           = -1200;
+        audio_state_.lufs_s_x10           = -1200;
+        audio_state_.lufs_i_x10           = -1200;
+        audio_state_.true_peak_dbtp_x10   = -1200;
         for (uint32_t b = 0; b < kAuxBuses; ++b) {
             aux_master_x10_[b] = 0;
             audio_state_.aux_master_gain_x10[b] = 0;
@@ -448,6 +532,21 @@ public:
                 aux_send_x10_[b][s] = (s < 8U) ? -60 : -900;
                 audio_state_.aux_send_gain_x10[b][s] = aux_send_x10_[b][s];
             }
+            iem_bus_dsp_[b].init(kSampleRate);
+            auto &bd = audio_state_.iem_bus_dsp[b];
+            bd.eq_on          = 1;
+            bd.comp_on        = 1;
+            bd.reverb_on      = 0;
+            bd.limiter_on     = 1;
+            bd.low_db_x10     = 0;
+            bd.mid_db_x10     = 0;
+            bd.high_db_x10    = 0;
+            bd.comp_thresh_x10= -140;
+            bd.reverb_mix_pct = 15;
+            bd.width_pct      = 100;
+            bd.ceiling_db_x10 = -10;
+            iem_width_pct_[b].store(100, std::memory_order_relaxed);
+            sync_iem_bus_dsp_to_engine(b);
         }
         automixer_.prepare(kSampleRate);
         for (auto &g : automix_groups_) g.reset();
@@ -497,17 +596,19 @@ public:
             apply_snapshot_immediate(boot_show, false);
             audio_state_.show_restored_on_boot = 1;
         }
-        /* Restore persistent Studio Split destination */
+        /* Restore persistent Studio Split destination (NEVER auto-enable test/pilot tones on boot!) */
+        test_source_mode_.store(0U, std::memory_order_relaxed);
+        audio_state_.test_source_mode = 0U;
         if (FILE *sf = std::fopen("/etc/chrono/split_dest.conf", "r")) {
             char ipbuf[64]{};
             unsigned pt = kDefaultSplitPort, en = 0U, tm = 0U;
             if (std::fscanf(sf, "%63s %u %u %u", ipbuf, &pt, &en, &tm) >= 3 && en != 0U) {
+                (void)tm;
                 struct in_addr ina{};
-                if (::inet_pton(AF_INET, ipbuf, &ina) == 1) {
+                if (::inet_pton(AF_INET, ipbuf, &ina) == 1 && ina.s_addr != 0U) {
                     split_dest_ip_be_.store(ina.s_addr, std::memory_order_relaxed);
                     split_dest_port_.store(static_cast<uint16_t>(pt), std::memory_order_relaxed);
                     split_tx_enabled_.store(true, std::memory_order_release);
-                    test_source_mode_.store(tm, std::memory_order_relaxed);
                     std::snprintf(audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip),
                                   "%.*s", static_cast<int>(sizeof(audio_state_.split_dest_ip) - 1U), ipbuf);
                     audio_state_.split_dest_port  = static_cast<uint16_t>(pt);
@@ -677,6 +778,7 @@ public:
         for (uint32_t w = 0; w < kDspWorkers; ++w) {
             dsp_threads_[w] = std::thread(&ChronoAudiod::dsp_worker_loop, this, w);
         }
+        std::thread rt9_th(&ChronoAudiod::rt_core9_loop, this);
         std::thread tx_th(&ChronoAudiod::aoip_tx_loop, this);
         std::thread pfl_th(&ChronoAudiod::pfl_encode_loop, this);
         std::thread rec_th(&ChronoAudiod::rf64_disk_loop, this);
@@ -686,8 +788,12 @@ public:
         master_rt_loop();
 
         g_stop.store(true, std::memory_order_release);
-        dsp_epoch_.fetch_add(1U, std::memory_order_release);
-        futex_wake_all(dsp_epoch_);
+        const uint32_t stop_ep = dsp_epoch_.fetch_add(1U, std::memory_order_release) + 1U;
+        for (uint32_t w = 0; w < kDspWorkers; ++w) {
+            dsp_bells_[w].epoch.store(stop_ep, std::memory_order_release);
+            futex_wake_all(dsp_bells_[w].epoch);
+        }
+        futex_wake_all(dsp_done_flag_);
         split_notify_.fetch_add(1U, std::memory_order_release);
         futex_wake_all(split_notify_);
         pfl_notify_.fetch_add(1U, std::memory_order_release);
@@ -698,6 +804,7 @@ public:
         for (uint32_t w = 0; w < kDspWorkers; ++w) {
             if (dsp_threads_[w].joinable()) dsp_threads_[w].join();
         }
+        if (rt9_th.joinable())  rt9_th.join();
         if (tx_th.joinable())   tx_th.join();
         if (pfl_th.joinable())  pfl_th.join();
         if (rec_th.joinable())  rec_th.join();
@@ -1375,53 +1482,187 @@ private:
                     midi_synth_.set_usb_out_active_ch(static_cast<uint8_t>(cmd.param_u32[0]));
                     break;
                 }
+                case CHRONO_CMD_SET_IEM_BUS_DSP: {
+                    const uint32_t bus1 = cmd.param_u32[0];
+                    if (bus1 >= 1U && bus1 <= kAuxBuses) {
+                        const uint32_t b = bus1 - 1U;
+                        const uint32_t fl = cmd.param_u32[2];
+                        auto &bd = audio_state_.iem_bus_dsp[b];
+                        bd.eq_on          = static_cast<uint8_t>((fl & 1U) ? 1U : 0U);
+                        bd.comp_on        = static_cast<uint8_t>((fl & 2U) ? 1U : 0U);
+                        bd.reverb_on      = static_cast<uint8_t>((fl & 4U) ? 1U : 0U);
+                        bd.limiter_on     = static_cast<uint8_t>((fl & 8U) ? 1U : 0U);
+                        bd.reverb_mix_pct = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>(cmd.param_u32[3] & 0xFFU), 0, 100));
+                        bd.width_pct      = static_cast<int16_t>(std::clamp<int32_t>(static_cast<int32_t>((cmd.param_u32[3] >> 8) & 0xFFU), 0, 200));
+                        bd.low_db_x10     = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[0], -150, 150));
+                        bd.mid_db_x10     = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[1], -150, 150));
+                        bd.high_db_x10    = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[2], -150, 150));
+                        bd.ceiling_db_x10 = static_cast<int16_t>(std::clamp<int32_t>(cmd.param_i32[3], -240, 0));
+                        iem_width_pct_[b].store(bd.width_pct, std::memory_order_relaxed);
+                        sync_iem_bus_dsp_to_engine(b);
+                    }
+                    break;
+                }
+                case CHRONO_CMD_SET_IEM_AUTH: {
+                    /* PIN / token rotation handled by chrono_remoted control plane; sync CMON2 bus key if requested */
+                    const uint32_t bus1 = cmd.param_u32[1];
+                    if (cmd.param_u32[0] == 1U && bus1 >= 1U && bus1 <= kAuxBuses) {
+                        uint8_t k16[16]{};
+                        uint32_t pin = cmd.param_u32[2];
+                        for (int i = 0; i < 16; ++i) k16[i] = static_cast<uint8_t>(tandem_key_[i] ^ ((pin >> ((i & 3) * 8)) & 0xFFU));
+                        cmon2_srv_.set_bus_key(static_cast<uint8_t>(bus1 - 1U), k16);
+                    }
+                    break;
+                }
+                case CHRONO_CMD_CFX_CONTROL: {
+                    const uint32_t op   = cmd.param_u32[0];
+                    const uint32_t ch   = cmd.param_u32[1];
+                    const uint32_t slot = cmd.param_u32[2];
+                    if (cfx_runner_ && ch < CHRONO_CFX_STAGE_CHANNELS && slot < CHRONO_CFX_SLOTS_PER_CH) {
+                        const uint32_t sid = ch * CHRONO_CFX_SLOTS_PER_CH + slot;
+                        auto &st = audio_state_.cfx_slots[ch][slot];
+                        if (op == 1U) { /* insert / clear */
+                            const uint32_t cid = cmd.param_u32[3];
+                            if (cid == 0U) {
+                                cfx_runner_->unload_slot(sid);
+                                st.capsule_id   = 0;
+                                st.bypassed     = 0;
+                                st.preset_index = 0;
+                                for (int k = 0; k < 4; ++k) st.param_x1000[k] = 0;
+                            } else if (cid <= 50U && cfx_runner_->load_slot(sid, cid - 1U)) {
+                                st.capsule_id   = static_cast<uint16_t>(cid);
+                                st.bypassed     = 0;
+                                st.preset_index = 0;
+                                for (uint32_t k = 0; k < 4U; ++k) {
+                                    st.param_x1000[k] = static_cast<int32_t>(std::lround(cfx_runner_->get_param(sid, k) * 1000.0f));
+                                }
+                            }
+                        } else if (op == 2U) { /* bypass */
+                            const bool byp = (cmd.param_u32[3] != 0U) || (cmd.param_i32[0] != 0);
+                            cfx_runner_->set_bypass(sid, byp);
+                            st.bypassed = byp ? 1U : 0U;
+                        } else if (op == 3U) { /* preset */
+                            const uint8_t pr = static_cast<uint8_t>(cmd.param_u32[3] & 7U);
+                            cfx_runner_->apply_preset(sid, pr);
+                            st.preset_index = pr;
+                            for (uint32_t k = 0; k < 4U; ++k) {
+                                st.param_x1000[k] = static_cast<int32_t>(std::lround(cfx_runner_->get_param(sid, k) * 1000.0f));
+                            }
+                        } else if (op == 4U) { /* param */
+                            const uint32_t pidx = cmd.param_u32[3] & 15U;
+                            const int32_t vx = std::clamp<int32_t>(cmd.param_i32[0], 0, 1500);
+                            cfx_runner_->set_param(sid, pidx, static_cast<float>(vx) * 0.001f);
+                            if (pidx < 4U) st.param_x1000[pidx] = vx;
+                        }
+                    }
+                    break;
+                }
+                case CHRONO_CMD_CLEAR_CLIP_ALERTS: {
+                    const uint32_t ch = cmd.param_u32[0];
+                    if (ch < kNumChannels) {
+                        channels_[ch].clip_latched     = 0;
+                        audio_state_.adc_clip_alert[ch]= 0;
+                    } else {
+                        for (uint32_t c = 0; c < kNumChannels; ++c) {
+                            channels_[c].clip_latched      = 0;
+                            audio_state_.adc_clip_alert[c] = 0;
+                        }
+                        audio_state_.clip_alert_count = 0;
+                    }
+                    audio_state_.manifest_revision++;
+                    manifest_dirty_.store(true, std::memory_order_release);
+                    break;
+                }
                 default:
                     break;
             }
         }
     }
 
+    void sync_iem_bus_dsp_to_engine(uint32_t b) noexcept {
+        if (b >= kAuxBuses) return;
+        const auto &bd = audio_state_.iem_bus_dsp[b];
+        Cmon2PersonalDspPayload p{};
+        p.hpf_hz        = 30.0f;
+        p.eq_freq_hz[0] = 110.0f;
+        p.eq_freq_hz[1] = 850.0f;
+        p.eq_freq_hz[2] = 2800.0f;
+        p.eq_freq_hz[3] = 9000.0f;
+        p.eq_q[0]       = 0.75f;
+        p.eq_q[1]       = 1.00f;
+        p.eq_q[2]       = 1.20f;
+        p.eq_q[3]       = 0.80f;
+        if (bd.eq_on) {
+            p.eq_gain_db[0] = static_cast<float>(bd.low_db_x10) * 0.1f;
+            p.eq_gain_db[1] = static_cast<float>(bd.mid_db_x10) * 0.1f;
+            p.eq_gain_db[2] = static_cast<float>(bd.mid_db_x10) * 0.05f;
+            p.eq_gain_db[3] = static_cast<float>(bd.high_db_x10) * 0.1f;
+        }
+        p.comp_thresh_db     = bd.comp_on ? (static_cast<float>(bd.comp_thresh_x10 ? bd.comp_thresh_x10 : -140) * 0.1f) : 0.0f;
+        p.comp_ratio         = bd.comp_on ? 2.5f : 1.0f;
+        p.comp_makeup_db     = 0.0f;
+        p.room_mix           = bd.reverb_on ? std::clamp(static_cast<float>(bd.reverb_mix_pct) * 0.0035f, 0.0f, 0.35f) : 0.0f;
+        p.room_size          = 0.45f;
+        p.limiter_ceiling_db = bd.limiter_on ? std::clamp(static_cast<float>(bd.ceiling_db_x10) * 0.1f, -24.0f, -0.2f) : -0.1f;
+        iem_bus_dsp_[b].set_config(p);
+        cmon2_srv_.set_personal_dsp(static_cast<uint8_t>(b), p);
+    }
+
+    /* Core 9 Isolated Hard-RT Clock Sentinel & 1.000 ms Hardware Wakeup Jitter Monitor (SCHED_FIFO 92) */
+    void rt_core9_loop() {
+        const int core_id = chrono::profile::pick_core(sys_profile_.cores_rt_audio, 5U, 9);
+        pin_thread(core_id, SCHED_FIFO, 92);
+        RtJitterTracker jit{};
+        struct timespec next{};
+        ::clock_gettime(CLOCK_MONOTONIC, &next);
+        uint64_t ticks = 0;
+
+        while (!g_stop.load(std::memory_order_acquire) && !g_shutdown_req.load(std::memory_order_acquire)) {
+            add_ns(next, 1000000ULL);
+            while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
+                if (g_stop.load(std::memory_order_relaxed) || g_shutdown_req.load(std::memory_order_relaxed)) break;
+            }
+            if (g_stop.load(std::memory_order_acquire) || g_shutdown_req.load(std::memory_order_acquire)) break;
+            const uint64_t tw = mono_ns();
+            const uint64_t target = static_cast<uint64_t>(next.tv_sec) * 1000000000ULL + static_cast<uint64_t>(next.tv_nsec);
+            if (tw > target + 2000000ULL) {
+                ::clock_gettime(CLOCK_MONOTONIC, &next);
+            }
+            const uint32_t delta = (tw > target) ? static_cast<uint32_t>(std::min<uint64_t>(tw - target, 2000000ULL)) : 0U;
+            jit.record_ns(delta);
+            if (bus_ && ((++ticks & 15ULL) == 0ULL) && core_id >= 0 && core_id < CHRONO_MAX_CORES) {
+                jit.publish(bus_->rt_jitter[core_id], tw);
+            }
+        }
+    }
+
     /* Core 5..8 Parallel Zero-Latency Stage DSP Workers (16 channels per core, 0 lookahead, 0 RT alloc!) */
     void dsp_worker_loop(uint32_t worker_id) {
-        pin_thread(chrono::profile::pick_core(sys_profile_.cores_rt_audio, 1U + worker_id, static_cast<int>(5U + worker_id)), SCHED_FIFO, 92);
+        const int core_id = chrono::profile::pick_core(sys_profile_.cores_rt_audio, 1U + worker_id, static_cast<int>(5U + worker_id));
+        pin_thread(core_id, SCHED_FIFO, 92);
         const uint32_t ch_begin = worker_id * (kStageDspCh / kDspWorkers);
         const uint32_t ch_end   = ch_begin + (kStageDspCh / kDspWorkers);
         uint32_t seen_epoch = 0;
+        RtJitterTracker jit{};
 
+        auto &bell = dsp_bells_[worker_id];
         while (!g_stop.load(std::memory_order_acquire)) {
-            uint32_t ep = dsp_epoch_.load(std::memory_order_acquire);
+            uint32_t ep = bell.epoch.load(std::memory_order_acquire);
             if (ep == seen_epoch) {
-                futex_wait(dsp_epoch_, seen_epoch);
+                futex_wait(bell.epoch, seen_epoch);
                 continue;
             }
             seen_epoch = ep;
-            /* Graceful 15 ms pop-free fade-out + CLNK v2 BYE + clean RF64/ds64 close on Power Button 2x (SIGUSR1) */
-            if (g_safe_quiesce.exchange(false, std::memory_order_acq_rel)) {
-                /* 15 ms (15 x 48 frames) pop-free fade-out on Stage PA & Aux/IEM */
-                if (rec_cmd_state_.load(std::memory_order_acquire) == CHRONO_REC_RECORDING) {
-                    rec_cmd_state_.store(CHRONO_REC_STOPPED, std::memory_order_release);
-                    rec_notify_.fetch_add(1U, std::memory_order_release);
-                    futex_wake_all(rec_notify_);
-                }
-                /* Broadcast CLNK v2 BYE packet on discovery socket (:50300) */
-                if (clnk_disc_fd_ >= 0) {
-                    uint8_t bye_pkt[16] = {'C','L','N','K', 2, 0x05 /* BYE */, 0, 0, 0,0,0,0, 0,0,0,0};
-                    struct sockaddr_in bcast{};
-                    bcast.sin_family      = AF_INET;
-                    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-                    bcast.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
-                    (void)::sendto(clnk_disc_fd_, bye_pkt, sizeof(bye_pkt), MSG_DONTWAIT,
-                                   reinterpret_cast<const struct sockaddr *>(&bcast), sizeof(bcast));
-                }
-                int qfd = ::open("/run/chrono_audiod_safe_quiesced", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                if (qfd >= 0) {
-                    const char *qmsg = "fade_ms=15\nclnk_bye=1\nrf64_closed=1\n";
-                    ssize_t wr = ::write(qfd, qmsg, std::strlen(qmsg));
-                    (void)wr;
-                    ::close(qfd);
+            if (g_stop.load(std::memory_order_acquire)) break;
+
+            const uint64_t tw = mono_ns();
+            const uint64_t td = bell.dispatch_ns.load(std::memory_order_acquire);
+            if (tw >= td && td > 0ULL) {
+                jit.record_ns(static_cast<uint32_t>(std::min<uint64_t>(tw - td, 0xFFFFFFFFULL)));
+                if (bus_ && ((ep & 15U) == 0U) && core_id >= 0 && core_id < CHRONO_MAX_CORES) {
+                    jit.publish(bus_->rt_jitter[core_id], tw);
                 }
             }
-            if (g_stop.load(std::memory_order_acquire)) break;
 
             g_in_rt_cycle = true;
             for (uint32_t c = ch_begin; c < ch_end; ++c) {
@@ -1449,6 +1690,22 @@ private:
                         ch.comp_params.makeup_db.load(std::memory_order_relaxed),
                         ch.comp_params.wet_pct.load(std::memory_order_relaxed)
                     );
+                }
+                /* 4-Slot Zero-Sample Stage ChronoFX Rack per Channel (50 Builtin Capsules, 0 RT alloc!) */
+                if (cfx_runner_) {
+                    CfxUnisonPreampState uni{};
+                    uni.impedance_ohm     = ch.pad_on ? 2400.0f : 1200.0f;
+                    uni.transformer_drive = 0.15f;
+                    uni.preamp_gain_db    = static_cast<float>(ch.preamp_db_x10) * 0.1f;
+                    uni.auto_gain_comp_db = 0.0f;
+                    const float *in_p[1]  = { buf };
+                    float *out_p[1]       = { buf };
+                    for (uint32_t s = 0; s < CHRONO_CFX_SLOTS_PER_CH; ++s) {
+                        const uint32_t sid = c * CHRONO_CFX_SLOTS_PER_CH + s;
+                        if (cfx_runner_->is_slot_loaded(sid)) {
+                            cfx_runner_->process_slot_rt(sid, in_p, out_p, 1U, kBlockSamples, &uni, nullptr, 0U, worker_id);
+                        }
+                    }
                 }
             }
             g_in_rt_cycle = false;
@@ -1481,39 +1738,45 @@ private:
         float *amx_ptrs[kStageDspCh];
         uint8_t amx_grp[kStageDspCh];
         float amx_wt[kStageDspCh];
+        RtJitterTracker jit_core4{};
+        bool     fading_out      = false;
+        bool     exit_after_fade = false;
+        uint32_t fade_smp_done   = 0;
+        constexpr uint32_t kFadeTotalSmp = 15U * kBlockSamples; /* 15.000 ms = 720 samples @ 48 kHz */
 
         while (!g_stop.load(std::memory_order_acquire)) {
             add_ns(next, 1000000ULL);
-            while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {}
-            /* Graceful 15 ms pop-free fade-out + CLNK v2 BYE + clean RF64/ds64 close on Power Button 2x (SIGUSR1) */
-            if (g_safe_quiesce.exchange(false, std::memory_order_acq_rel)) {
-                /* 15 ms (15 x 48 frames) pop-free fade-out on Stage PA & Aux/IEM */
+            while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
+                /* On SIGTERM/SIGINT, enter smooth 15 ms fade-out rather than abrupt cut */
+                if (g_stop.load(std::memory_order_relaxed)) break;
+            }
+            if (g_stop.load(std::memory_order_acquire)) break;
+
+            const uint64_t t_start = mono_ns();
+            const uint64_t target_ns = static_cast<uint64_t>(next.tv_sec) * 1000000000ULL + static_cast<uint64_t>(next.tv_nsec);
+            if (t_start > target_ns + 2000000ULL) {
+                /* Resync periodic timer phase so a transient overrun never cascades into continuous non-sleeping catch-up */
+                ::clock_gettime(CLOCK_MONOTONIC, &next);
+            }
+            const uint32_t wake_jit_ns = (t_start > target_ns)
+                ? static_cast<uint32_t>(std::min<uint64_t>(t_start - target_ns, 2000000ULL)) : 0U;
+            jit_core4.record_ns(wake_jit_ns);
+
+            /* Trigger graceful 15 ms pop-free fade-out + CLNK v2 BYE + clean RF64/ds64 close on SIGTERM/SIGINT or SIGUSR1 */
+            const bool want_sig_exit = g_shutdown_req.load(std::memory_order_acquire);
+            const bool want_quiesce  = g_safe_quiesce.exchange(false, std::memory_order_acq_rel);
+            if ((want_sig_exit && !exit_after_fade) || want_quiesce) {
+                fading_out = true;
+                if (want_sig_exit) exit_after_fade = true;
                 if (rec_cmd_state_.load(std::memory_order_acquire) == CHRONO_REC_RECORDING) {
                     rec_cmd_state_.store(CHRONO_REC_STOPPED, std::memory_order_release);
                     rec_notify_.fetch_add(1U, std::memory_order_release);
                     futex_wake_all(rec_notify_);
                 }
-                /* Broadcast CLNK v2 BYE packet on discovery socket (:50300) */
-                if (clnk_disc_fd_ >= 0) {
-                    uint8_t bye_pkt[16] = {'C','L','N','K', 2, 0x05 /* BYE */, 0, 0, 0,0,0,0, 0,0,0,0};
-                    struct sockaddr_in bcast{};
-                    bcast.sin_family      = AF_INET;
-                    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-                    bcast.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
-                    (void)::sendto(clnk_disc_fd_, bye_pkt, sizeof(bye_pkt), MSG_DONTWAIT,
-                                   reinterpret_cast<const struct sockaddr *>(&bcast), sizeof(bcast));
-                }
-                int qfd = ::open("/run/chrono_audiod_safe_quiesced", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-                if (qfd >= 0) {
-                    const char *qmsg = "fade_ms=15\nclnk_bye=1\nrf64_closed=1\n";
-                    ssize_t wr = ::write(qfd, qmsg, std::strlen(qmsg));
-                    (void)wr;
-                    ::close(qfd);
-                }
+                pending_quiesce_marker_.store(true, std::memory_order_release);
+                rec_notify_.fetch_add(1U, std::memory_order_release);
+                futex_wake_all(rec_notify_);
             }
-            if (g_stop.load(std::memory_order_acquire)) break;
-
-            const uint64_t t_start = mono_ns();
             g_in_rt_cycle = true;
 
             /* 1. Drain Lock-Free Commands & Advance Smooth Scene Morph (0 RT alloc!) */
@@ -1612,13 +1875,17 @@ private:
                     } else if (src_mode == 6U) {
                         /* 256-ch Tandem Preamp Calibration: 1000 Hz pure sine @ exact -20.00 dBFS RMS (peak = sqrt(2)*0.1 = 0.14142136f) */
                         raw_a = float_to_i24(tone1k_blk[i] * 0.14142136f);
-                    } else {
+                    } else if (src_mode == 7U) {
+                        /* Explicit 16-ch Harmonic Pilot Oscillator (ONLY when explicitly requested via src_mode == 7!) */
                         if (c < 16U) {
                             double nr = osc_re_[c] * osc_cos_[c] - osc_im_[c] * osc_sin_[c];
                             double ni = osc_re_[c] * osc_sin_[c] + osc_im_[c] * osc_cos_[c];
                             osc_re_[c] = nr; osc_im_[c] = ni;
                             raw_a = float_to_i24(static_cast<float>(nr) * 0.18f);
                         }
+                    } else {
+                        /* src_mode == 0 (Live Hardware / AoIP Mode): strictly honest digital silence (-120.0 dBFS) on idle channels! */
+                        raw_a = 0;
                     }
 
                     int32_t post_pre = raw_a;
@@ -1898,11 +2165,15 @@ private:
                 }
             }
 
-            /* 3. Fan-out 64-ch Zero-Latency Stage MixRack DSP across Cores 5, 6, 7, 8 */
+            /* 3. Fan-out 64-ch Zero-Latency Stage MixRack DSP across Cores 5, 6, 7, 8 (per-core uncontended futex bells) */
             dsp_done_cnt_.store(0U, std::memory_order_relaxed);
             uint32_t next_ep = dsp_epoch_.load(std::memory_order_relaxed) + 1U;
-            dsp_epoch_.store(next_ep, std::memory_order_release);
-            futex_wake_all(dsp_epoch_);
+            dsp_epoch_.store(next_ep, std::memory_order_relaxed);
+            for (uint32_t w = 0; w < kDspWorkers; ++w) {
+                dsp_bells_[w].dispatch_ns.store(mono_ns(), std::memory_order_release);
+                dsp_bells_[w].epoch.store(next_ep, std::memory_order_release);
+                futex_wake_all(dsp_bells_[w].epoch);
+            }
 
             while (dsp_done_flag_.load(std::memory_order_acquire) != next_ep) {
                 if (g_stop.load(std::memory_order_relaxed)) break;
@@ -1959,9 +2230,32 @@ private:
             }
             for (uint32_t b = 0; b < kAuxBuses; ++b) {
                 float mg = db_to_lin(static_cast<float>(aux_master_x10_[b]) * 0.1f);
+                const float w_scale = static_cast<float>(iem_width_pct_[b].load(std::memory_order_relaxed)) * 0.01f;
                 for (uint32_t i = 0; i < kBlockSamples; ++i) {
-                    aux_l[b][i] *= mg;
-                    aux_r[b][i] *= mg;
+                    const float l = aux_l[b][i] * mg;
+                    const float r = aux_r[b][i] * mg;
+                    const float mid  = 0.5f * (l + r);
+                    const float side = 0.5f * (l - r) * w_scale;
+                    aux_l[b][i] = mid + side;
+                    aux_r[b][i] = mid - side;
+                }
+                /* 0-Sample Musician Personal Bus DSP (ZDF EQ + Comp + 4x4 Hadamard Comfort Room + ADAA Limiter, 0 RT alloc!) */
+                iem_bus_dsp_[b].process_rt(aux_l[b], aux_r[b], kBlockSamples, nullptr, false);
+            }
+
+            /* Apply smooth 15 ms (720-sample) linear output mute ramp during graceful SIGTERM/SIGUSR1 shutdown */
+            if (fading_out) {
+                for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                    const float fg = (fade_smp_done < kFadeTotalSmp)
+                        ? (1.0f - static_cast<float>(fade_smp_done) / static_cast<float>(kFadeTotalSmp))
+                        : 0.0f;
+                    pa_l[i] *= fg;
+                    pa_r[i] *= fg;
+                    for (uint32_t b = 0; b < kAuxBuses; ++b) {
+                        aux_l[b][i] *= fg;
+                        aux_r[b][i] *= fg;
+                    }
+                    if (fade_smp_done < kFadeTotalSmp) ++fade_smp_done;
                 }
             }
 
@@ -2155,8 +2449,11 @@ private:
             sample_seq += kBlockSamples;
             block_cnt++;
 
-            /* 8. Publish 60 Hz SeqLock Telemetry (~every 16 ms) */
+            /* 8. Publish 60 Hz SeqLock Telemetry (~every 16 ms) & Hardware Core 4 RT Jitter Mailbox */
             if ((block_cnt & 15ULL) == 0ULL) {
+                if (bus_) {
+                    jit_core4.publish(bus_->rt_jitter[4], mono_ns());
+                }
                 const auto pa_snap  = r128_pa_.snapshot();
                 const auto cue_snap = r128_cue_.snapshot();
                 auto to_x10 = [](float v) noexcept -> int16_t {
@@ -2284,6 +2581,11 @@ private:
                     proc_sum_ns = 0;
                     proc_cnt    = 0;
                 }
+            }
+
+            if (exit_after_fade && fade_smp_done >= kFadeTotalSmp) {
+                g_stop.store(true, std::memory_order_release);
+                break;
             }
         }
     }
@@ -2465,7 +2767,7 @@ private:
                                 uint8_t rep[ulac::net::kPtpBytes];
                                 ulac::net::serialize_ptp_packet(ptp, rep);
                                 ulac::net::TxIov piov{rep, static_cast<uint16_t>(sizeof(rep)), nullptr, 0U};
-                                (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, rx_dgs[i].src_port, true}, &piov, 1U);
+                                (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, htons(rx_dgs[i].src_port), true}, &piov, 1U);
                             }
                             continue;
                         }
@@ -2539,7 +2841,7 @@ private:
                                 uint8_t pong[14];
                                 chrono::tandem::clnk::write_ping_pong(chrono::tandem::clnk::kPong, t0_ns, pong);
                                 ulac::net::TxIov piov{pong, 14U, nullptr, 0U};
-                                (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, rx_dgs[i].src_port, true}, &piov, 1U);
+                                (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, htons(rx_dgs[i].src_port), true}, &piov, 1U);
                             }
                             continue;
                         }
@@ -3237,6 +3539,26 @@ private:
         };
 
         while (!g_stop.load(std::memory_order_acquire)) {
+            /* Service graceful quiesce / SIGTERM CLNK v2 BYE + status marker on non-RT Core 10 (0 RT syscalls!) */
+            if (pending_quiesce_marker_.exchange(false, std::memory_order_acq_rel)) {
+                if (clnk_disc_fd_ >= 0) {
+                    uint8_t bye_pkt[16] = {'C','L','N','K', 2, 0x05 /* BYE */, 0, 0, 0,0,0,0, 0,0,0,0};
+                    struct sockaddr_in bcast{};
+                    bcast.sin_family      = AF_INET;
+                    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+                    bcast.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
+                    (void)::sendto(clnk_disc_fd_, bye_pkt, sizeof(bye_pkt), MSG_DONTWAIT,
+                                   reinterpret_cast<const struct sockaddr *>(&bcast), sizeof(bcast));
+                }
+                int qfd = ::open("/run/chrono_audiod_safe_quiesced", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (qfd >= 0) {
+                    const char *qmsg = "fade_ms=15\nclnk_bye=1\nrf64_closed=1\n";
+                    ssize_t wr = ::write(qfd, qmsg, std::strlen(qmsg));
+                    (void)wr;
+                    ::close(qfd);
+                }
+            }
+
             /* Service Tandem HMAC security reload */
             if (pending_security_reload_.exchange(false, std::memory_order_acq_rel)) {
                 load_or_init_tandem_security();
@@ -3277,17 +3599,16 @@ private:
                 }
             }
 
-            /* Persist split_dest.conf */
+            /* Persist split_dest.conf (always write 0 for boot test_source_mode so pilot tones never auto-start on reboot!) */
             if (split_dest_dirty_.exchange(false, std::memory_order_acq_rel)) {
                 struct in_addr ina{};
                 ina.s_addr = split_dest_ip_be_.load(std::memory_order_relaxed);
                 char ipbuf[INET_ADDRSTRLEN]{};
                 ::inet_ntop(AF_INET, &ina, ipbuf, sizeof(ipbuf));
                 if (FILE *sf = std::fopen("/etc/chrono/split_dest.conf.tmp", "w")) {
-                    std::fprintf(sf, "%s %u %u %u\n", ipbuf,
+                    std::fprintf(sf, "%s %u %u 0\n", ipbuf,
                                  static_cast<unsigned>(split_dest_port_.load(std::memory_order_relaxed)),
-                                 split_tx_enabled_.load(std::memory_order_relaxed) ? 1U : 0U,
-                                 static_cast<unsigned>(test_source_mode_.load(std::memory_order_relaxed)));
+                                 split_tx_enabled_.load(std::memory_order_relaxed) ? 1U : 0U);
                     ::fflush(sf);
                     ::fsync(::fileno(sf));
                     std::fclose(sf);
@@ -3709,12 +4030,15 @@ private:
     std::atomic<uint64_t> scenes_saved_mask_{0};
     std::atomic<uint32_t> show_save_count_{0};
 
+    std::unique_ptr<chrono::cfx::CfxStageRunner> cfx_runner_;
     std::unique_ptr<StageChannel[]> channels_;
     float stage_work_[kStageDspCh][kBlockSamples]{};
     daw::dsp::GainSharingAutomixer automixer_;
     std::array<daw::dsp::AutomixGroupParams, daw::dsp::kAutomixGroups> automix_groups_{};
     int16_t aux_master_x10_[kAuxBuses]{};
     int16_t aux_send_x10_[kAuxBuses][kAuxQuickStems]{};
+    std::array<chrono::iem::PersonalBusDsp, kAuxBuses> iem_bus_dsp_{};
+    std::array<std::atomic<int16_t>, kAuxBuses> iem_width_pct_{};
 
     /* Oscillators */
     double osc_cos_[kNumChannels]{}, osc_sin_[kNumChannels]{};
@@ -3722,11 +4046,17 @@ private:
     double hum_cos_ = 1.0, hum_sin_ = 0.0, hum_re_ = 1.0, hum_im_ = 0.0;
     double tone1k_cos_ = 1.0, tone1k_sin_ = 0.0, tone1k_re_ = 1.0, tone1k_im_ = 0.0;
 
-    /* DSP Worker Synchronization */
+    /* DSP Worker Synchronization (Per-Core Cacheline-Aligned Uncontended Bells) */
+    struct alignas(64) DspWorkerBell {
+        std::atomic<uint64_t> dispatch_ns{0};
+        std::atomic<uint32_t> epoch{0};
+    };
     std::thread           dsp_threads_[kDspWorkers];
+    DspWorkerBell         dsp_bells_[kDspWorkers]{};
     std::atomic<uint32_t> dsp_epoch_{0};
     std::atomic<uint32_t> dsp_done_cnt_{0};
     std::atomic<uint32_t> dsp_done_flag_{0};
+    std::atomic<bool>     pending_quiesce_marker_{false};
 
     /* Lock-Free SPSC Rings */
     std::vector<SplitTxBlock> split_ring_;
@@ -3780,6 +4110,22 @@ private:
 } /* namespace */
 
 int main() {
+    ::mkdir("/run", 0755);
+    int lock_fd = ::open("/run/chrono_audiod.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (lock_fd < 0 || ::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        std::fprintf(stderr, "[chrono_audiod] Another chrono_audiod instance already holds /run/chrono_audiod.lock; exiting.\n");
+        if (lock_fd >= 0) ::close(lock_fd);
+        return 1;
+    }
+
+    /* Hold Linux PM QoS /dev/cpu_dma_latency at 0 us for the lifetime of chrono_audiod
+     * so Xeon package/uncore ring-bus C-states never add wakeup latency on CPU 4..9! */
+    int dma_lat_fd = ::open("/dev/cpu_dma_latency", O_WRONLY | O_CLOEXEC);
+    if (dma_lat_fd >= 0) {
+        const int32_t zero_us = 0;
+        (void)::write(dma_lat_fd, &zero_us, sizeof(zero_us));
+    }
+
     std::signal(SIGTERM, on_signal);
     std::signal(SIGINT,  on_signal);
     std::signal(SIGUSR1, on_safe_quiesce_signal);
@@ -3788,9 +4134,12 @@ int main() {
     ChronoAudiod daemon;
     if (!daemon.init()) {
         std::fprintf(stderr, "[chrono_audiod] FATAL: Failed to initialize Hard-RT audio plane.\n");
+        ::close(lock_fd);
         return 1;
     }
-    std::fprintf(stderr, "[chrono_audiod] v" CHRONO_VERSION_FULL " online (Cores 2-11, CLNK v2 256x256 Duplex + CSPL2 HMAC-64 + 512x512 Sparse Matrix + 1..64ch ALSA Duplex + R128, 0 RT alloc).\n");
+    std::fprintf(stderr, "[chrono_audiod] v" CHRONO_VERSION_FULL " online (Cores 2-11, CLNK v2 256x256 Duplex + CSPL2 HMAC-64 + 50-CFX Stage Rack + 512x512 Sparse Matrix + R128, 0 RT alloc).\n");
     daemon.run();
+    if (dma_lat_fd >= 0) ::close(dma_lat_fd);
+    ::close(lock_fd);
     return 0;
 }

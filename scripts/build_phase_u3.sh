@@ -101,7 +101,7 @@ DAW="${SRC_BUNDLE_DIR}/third_party/broadcast_io"
 echo "=== [1/6] Certifying Vendored libulac256 v1.9.0-unified (0-FP + 10/10 SHA-256 + 0-RT-Alloc + Wraparound) ==="
 ULAC_OBJ="${BUILD_ROOT}/obj/ulac"
 mkdir -p "$ULAC_OBJ"
-ULAC_FLAGS="-std=c++20 -O3 -mavx2 -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Werror -fno-math-errno -fno-jump-tables -I${ULAC}/include -I${ULAC}/src/transport -I${ULAC}/src/sync -I${ULAC}/src/dsp"
+ULAC_FLAGS="-std=c++20 -O3 -mssse3 -DULAC_HAVE_RUNTIME_AVX2=1 -Wall -Wextra -Wpedantic -Wconversion -Wno-sign-conversion -Werror -fno-math-errno -fno-jump-tables -I${ULAC}/include -I${ULAC}/src/transport -I${ULAC}/src/sync -I${ULAC}/src/dsp"
 for src in \
     src/dsp/ulac_lpc.cpp src/dsp/ulac_rans4.cpp src/dsp/ulac_codec.cpp \
     src/transport/ulac_packet.cpp src/transport/ulac_fec.cpp src/transport/ulac_plc.cpp src/transport/ulac_rx_matrix.cpp \
@@ -110,8 +110,9 @@ for src in \
     base="$(basename "$src" .cpp)"
     g++ $ULAC_FLAGS -c "${ULAC}/${src}" -o "${ULAC_OBJ}/${base}.o"
 done
+g++ $ULAC_FLAGS -mavx2 -c "${ULAC}/src/dsp/ulac_simd_avx2.cpp" -o "${ULAC_OBJ}/ulac_simd_avx2.o"
 ar rcs "${ULAC_OBJ}/libulac256.a" "${ULAC_OBJ}"/*.o
-bash "${ULAC}/scripts/check_no_fp.sh" "${ULAC_OBJ}/libulac256.a"
+bash "${ULAC}/scripts/check_no_fp.sh" "${ULAC_OBJ}"/*.o "${ULAC_OBJ}/libulac256.a"
 
 g++ -std=c++20 -O2 -static -pthread -Wl,-z,stack-size=2097152 \
     -I"${ULAC}/include" -I"${ULAC}/src/sync" -I"${ULAC}/src/transport" -I"${ULAC}/tests" \

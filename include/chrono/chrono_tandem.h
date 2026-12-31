@@ -6,10 +6,10 @@
  *   :50210  Primary Path A 256x256 ULAC-256 v3 + RAID-6 Duplex Media, CLNK v2 SESSION/PING/PONG/BYE & PTP-Lite
  *   :50211  60 Hz 256-ch Cryptographic Tandem Split Manifest & Remote Control (CSPL2 + HMAC-SHA256-64)
  *   :50212  16x Stereo ULAC-IEM Mobile Streams (CIEM2 HMAC-SHA256-64 subscribe + 1+1 Twin-Tail audio frames)
+ *   :50213  Secondary Path B SMPTE 2022-7 Redundant Return RX (keeps :50218 free for CFAB2 Control)
  *   :50214  Additional Path A 256-ch ULAC-256 v3 + RAID-6 Studio Return RX (backward-compatible return port)
  *   :50215  Bidirectional LAN MIDI2 Hub (ulac_midi.h LVSP 0x8 / CrossLink 0x5 + HMAC-SHA256-64)
  *   :50216  Secondary Path B SMPTE 2022-7 Redundant Split TX (physical multi-NIC enforced)
- *   :50218  Secondary Path B SMPTE 2022-7 Redundant Return RX
  *   :50300  CLNK v2 Peer Discovery Beacon (100% wire-compatible with CrossLink v1.1.0-ulac)
  */
 #ifndef CHRONO_TANDEM_H
@@ -24,7 +24,7 @@
 #define CHRONO_PORT_RETURN_RX_A   50214U
 #define CHRONO_PORT_LAN_MIDI      50215U
 #define CHRONO_PORT_SPLIT_TX_B    50216U
-#define CHRONO_PORT_RETURN_RX_B   50218U
+#define CHRONO_PORT_RETURN_RX_B   50213U
 #define CHRONO_PORT_CLNK_DISC     50300U
 #define CHRONO_PORT_LVSP_DISC     5028U
 
