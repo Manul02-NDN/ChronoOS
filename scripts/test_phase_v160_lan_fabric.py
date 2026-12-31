@@ -2,10 +2,10 @@
 """
 ChronoOS v1.6.0-fabric + CrossLink v1.3.0-unified Live 3-Node Certification Suite:
   Gate 1: Auth (admin/admin), Role Requests (Engineer/Observer) + Admin Approve + 403 RBAC +
-          Auto-Inventory of 3 Physical Machines (Xeon + studio-pc + ManulPC)
+          Auto-Inventory of 3 Physical Machines (Xeon + studio-node + workstation-node)
   Gate 2: Direct Server Control from Authorized Client (Virtual Soundcheck, 260-ch RF64 REC,
           ON AIR Lock, CSPL2 Preamp, Fabric Snapshot Save/Load) + clean teardown
-  Gate 3: Cross-PC Matrix Compilation (Xeon -> studio-pc, studio-pc -> Xeon -> ManulPC Primary Out
+  Gate 3: Cross-PC Matrix Compilation (Xeon -> studio-node, studio-node -> Xeon -> workstation-node Primary Out
           & OBS Broadcast Tap), Silent-Skip trunk release, and Xeon CPU 4-9 RT Jitter (< 15.0 us)
 """
 from __future__ import annotations
@@ -99,7 +99,7 @@ def enum_win_audio_devices_studio() -> list[dict]:
 
 
 def main() -> int:
-    print(f"=== ChronoOS v1.6.0-fabric 3-Node Live Certification (Xeon {XEON_IP} <-> studio-pc {STUDIO_IP} <-> ManulPC {MANUL_IP}) ===")
+    print(f"=== ChronoOS v1.6.0-fabric 3-Node Live Certification (Xeon {XEON_IP} <-> studio-node {STUDIO_IP} <-> workstation-node {MANUL_IP}) ===")
 
     # ---------------- GATE 1: Auth, Role Requests, RBAC & 3-Machine Auto-Inventory ----------------
     print("\n--- GATE 1: Auth, Role Requests, RBAC 403 & 3-Node Device Inventory ---")
@@ -132,15 +132,15 @@ def main() -> int:
     obs_tok = obs_st.get("token") or http_json("POST", "/api/v1/auth/login", {"username": obs_user, "password": "ObsPass2026!"})[1]["token"]
 
     # Observer must be rejected 403 Forbidden on Central Fabric mutation
-    st_403, js_403 = http_json("POST", "/api/v1/fabric/route", {"action": "add", "src_node": "studio-pc", "dst_node": "ManulPC"}, token=obs_tok)
+    st_403, js_403 = http_json("POST", "/api/v1/fabric/route", {"action": "add", "src_node": "studio-node", "dst_node": "workstation-node"}, token=obs_tok)
     assert st_403 == 403, f"Observer was not blocked with 403: {st_403} {js_403}"
     print(f"[PASS] Role request -> Admin approve -> Auto-promotion OK | Observer blocked HTTP 403 ({js_403.get('error')})")
 
-    # Register real audio devices from ManulPC and studio-pc
+    # Register real audio devices from workstation-node and studio-node
     manul_devs = enum_win_audio_devices_local()
     studio_devs = enum_win_audio_devices_studio()
-    assert http_json("POST", "/api/v1/fabric/node/register", {"node_id": "ManulPC", "ip": MANUL_IP, "allow_central": True, "devices": manul_devs}, token=eng_tok)[0] == 200
-    assert http_json("POST", "/api/v1/fabric/node/register", {"node_id": "studio-pc", "ip": STUDIO_IP, "allow_central": True, "devices": studio_devs}, token=eng_tok)[0] == 200
+    assert http_json("POST", "/api/v1/fabric/node/register", {"node_id": "workstation-node", "ip": MANUL_IP, "allow_central": True, "devices": manul_devs}, token=eng_tok)[0] == 200
+    assert http_json("POST", "/api/v1/fabric/node/register", {"node_id": "studio-node", "ip": STUDIO_IP, "allow_central": True, "devices": studio_devs}, token=eng_tok)[0] == 200
 
     st_t, topo = http_json("GET", "/api/v1/fabric/topology", token=eng_tok)
     assert st_t == 200 and len(topo.get("nodes", [])) >= 3, f"Expected >=3 nodes in topology: {topo}"
@@ -161,26 +161,26 @@ def main() -> int:
     print("[PASS] Gate 2: Direct Server Control (Preamp, ON AIR, 260-ch RF64 REC, Fabric Snapshot) verified!")
 
     # ---------------- GATE 3: Cross-PC Matrix Compilation + Remote Primary Output + Xeon RT Jitter ----------------
-    print("\n--- GATE 3: Cross-PC Routing (Xeon -> studio-pc, studio-pc -> Xeon -> ManulPC) & Xeon RT Jitter ---")
+    print("\n--- GATE 3: Cross-PC Routing (Xeon -> studio-node, studio-node -> Xeon -> workstation-node) & Xeon RT Jitter ---")
     st_r1, r1 = http_json("POST", "/api/v1/fabric/route", {
         "action": "add", "src_node": "chrono-xeon", "src_dev_id": 1, "src_ch": 0,
-        "dst_node": "studio-pc", "dst_dev_id": 0, "dst_ch": 0, "gain_db_x10": 0, "label": "VSC->Studio"
+        "dst_node": "studio-node", "dst_dev_id": 0, "dst_ch": 0, "gain_db_x10": 0, "label": "VSC->Studio"
     }, token=eng_tok)
     assert st_r1 == 200 and r1.get("mode") == "STAGEBOX_LINK", f"Route 1 failed: {st_r1} {r1}"
 
     st_r2, r2 = http_json("POST", "/api/v1/fabric/route", {
-        "action": "add", "src_node": "studio-pc", "src_dev_id": 3, "src_ch": 0,
-        "dst_node": "ManulPC", "dst_dev_id": 3, "dst_ch": 0, "gain_db_x10": 0, "label": "Studio->ManulMon"
+        "action": "add", "src_node": "studio-node", "src_dev_id": 3, "src_ch": 0,
+        "dst_node": "workstation-node", "dst_dev_id": 3, "dst_ch": 0, "gain_db_x10": 0, "label": "Studio->ManulMon"
     }, token=eng_tok)
     assert st_r2 == 200 and r2.get("mode") == "TRANSIT_PC_XEON_PC" and r2["trunk_tx_ch"] >= 0 and r2["trunk_rx_ch"] >= 0, f"Route 2 failed: {st_r2} {r2}"
 
     st_r3, r3 = http_json("POST", "/api/v1/fabric/route", {
-        "action": "add", "src_node": "studio-pc", "src_dev_id": 3, "src_ch": 1,
-        "dst_node": "ManulPC", "dst_dev_id": 2, "dst_ch": 1, "gain_db_x10": 0, "label": "Studio->ManulOBSTap"
+        "action": "add", "src_node": "studio-node", "src_dev_id": 3, "src_ch": 1,
+        "dst_node": "workstation-node", "dst_dev_id": 2, "dst_ch": 1, "gain_db_x10": 0, "label": "Studio->ManulOBSTap"
     }, token=eng_tok)
     assert st_r3 == 200 and r3.get("mode") == "TRANSIT_PC_XEON_PC", f"Route 3 failed: {st_r3} {r3}"
 
-    assert http_json("POST", "/api/v1/fabric/device/config", {"node_id": "ManulPC", "dev_id": 3, "is_primary_out": True, "is_attached": True}, token=eng_tok)[0] == 200
+    assert http_json("POST", "/api/v1/fabric/device/config", {"node_id": "workstation-node", "dev_id": 3, "is_primary_out": True, "is_attached": True}, token=eng_tok)[0] == 200
 
     # Measure live Xeon RT Jitter (CPU 4-9) while Fabric routes & Xeon 512x512 matrix are active
     cyc = ssh_run(f"root@{XEON_IP}", "CYC=$(which chrono_cyclictest 2>/dev/null || find / -name chrono_cyclictest 2>/dev/null | head -n 1); $CYC -c 4-9 -d 6").stdout

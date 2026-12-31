@@ -234,7 +234,7 @@ def main():
     usb_irqs = [ln.strip() for ln in irq_out.strip().splitlines() if ln.strip()]
     usb_irq_ok = (len(usb_irqs) > 0 and all(x.endswith("=2-3") for x in usb_irqs))
 
-    # Quick Tandem compatibility check with ManulPC BroadcastDAW CLI
+    # Quick Tandem compatibility check with workstation-node BroadcastDAW CLI
     api_json(base, "/api/v1/audio/test_source", owner_tok, "POST", {"mode": 1, "active_ch": 256})
     api_json(base, "/api/v1/audio/split_stream", owner_tok, "POST", {"dest_ip": args.local, "dest_port": 50210, "enable": 1})
     res_t = subprocess.run([args.cli, "--mode", "tandem", "--server", args.server, "--local", args.local, "--ms", "2000", "--dsp-ch", "32"],

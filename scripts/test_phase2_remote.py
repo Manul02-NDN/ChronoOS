@@ -186,7 +186,7 @@ def run_test1_wan_wireguard(ssh: XeonSsh, host: str, tokens: dict, repo_root: Pa
     wg_srv_ip = build_wg_ip(1)
     wg_cli_ip = build_wg_ip(2)
 
-    # 1a. Verify chrono_wan_coord.py RFC 5389 STUN + HMAC CWAN1 protocol locally on ManulPC
+    # 1a. Verify chrono_wan_coord.py RFC 5389 STUN + HMAC CWAN1 protocol locally on workstation-node
     coord_proc = subprocess.Popen(
         [sys.executable, str(repo_root / "tools" / "chrono_wan_coord.py"),
          "--bind", "127.0.0.1", "--port", "51880", "--relay-port", "51881",
@@ -211,7 +211,7 @@ def run_test1_wan_wireguard(ssh: XeonSsh, host: str, tokens: dict, repo_root: Pa
 
     # 1b. Spin up isolated NAT WAN network namespace + chrono_wan_coord simulation on Cores 0-1
     #     and establish real kernel WireGuard ChaCha20-Poly1305 tunnel (wg_cli <-> wg0)
-    #     without touching ManulPC's Windows adapters or firewall!
+    #     without touching workstation-node's Windows adapters or firewall!
     code, net_st = api_request(host, 8080, "GET", "/api/v1/network/status", token=admin_tok)
     assert code == 200 and isinstance(net_st, dict) and net_st["wg_up"] == 1, f"wg0 not up: {net_st}"
     srv_wg_pub = net_st["wg_pubkey"]
@@ -260,9 +260,9 @@ echo "CLI_PUB=$CLI_PUB"
 
     # Run a single-shot RFC 5389 STUN + HMAC CWAN1 coordinator responder inside wan_cli on :51880
     # using busybox nc/socat or a tiny C/awk helper? Wait: we can compile a 50-line C responder OR
-    # trigger STUN + CWAN1 from a UDP helper on ManulPC directly to chrono_remoted's wan_coord!
-    # Even better: ManulPC can run a UDP coordinator socket that sends a primer packet or responds
-    # AND let's test if Xeon -> ManulPC UDP :51880 works across the physical LAN first!
+    # trigger STUN + CWAN1 from a UDP helper on workstation-node directly to chrono_remoted's wan_coord!
+    # Even better: workstation-node can run a UDP coordinator socket that sends a primer packet or responds
+    # AND let's test if Xeon -> workstation-node UDP :51880 works across the physical LAN first!
     local_lan_ip = socket.gethostbyname(socket.gethostname())
     try:
         probe_s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -281,7 +281,7 @@ echo "CLI_PUB=$CLI_PUB"
     nat_discovered_via_lan = False
     try:
         time.sleep(0.4)
-        # Pre-register client peer record in ManulPC's coordinator so it advertises wan_cli_veth:51821
+        # Pre-register client peer record in workstation-node's coordinator so it advertises wan_cli_veth:51821
         reg_cli_js = json.dumps({
             "type": "register", "role": "client", "node": "remote-admin",
             "wg_pub": cli_pub, "wg_port": 51821, "overlay_ip": wg_cli_ip,
@@ -294,7 +294,7 @@ echo "CLI_PUB=$CLI_PUB"
         _ = s_cli.recvfrom(2048)
         s_cli.close()
 
-        # Point Xeon's chrono_remoted at ManulPC's coordinator :51880
+        # Point Xeon's chrono_remoted at workstation-node's coordinator :51880
         api_request(
             host, 8080, "POST", "/api/v1/network/wan_coord", token=admin_tok,
             json_body={"coord_endpoint": f"{local_lan_ip}:51880", "shared_secret": wan_secret},
@@ -560,7 +560,7 @@ def run_test5_rt_isolation_storm(ssh: XeonSsh, host: str, tokens: dict) -> dict:
                 staging_ok["errors"].append(f"upload {idx} failed: {code} {resp}")
             time.sleep(1.0)
 
-    # Start persistent zero-fork WireGuard wg0 encrypted HTTP Keep-Alive storm driven from ManulPC via persistent wan_cli pipe!
+    # Start persistent zero-fork WireGuard wg0 encrypted HTTP Keep-Alive storm driven from workstation-node via persistent wan_cli pipe!
     wg_stats = {"requests": 0, "rx_bytes": 0, "errors": []}
 
     def wg_tunnel_worker() -> None:

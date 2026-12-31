@@ -96,9 +96,9 @@ def main():
     api_json(base, "/api/v1/audio/dual_path", admin_tok, "POST", {"enable": 0, "path_b_ip": args.local, "path_b_port": 50216, "drop_mask": 0})
 
     # =========================================================================
-    # TEST 1: Live Dual-Console Tandem (Xeon Stage <-> ManulPC BroadcastDAW)
+    # TEST 1: Live Dual-Console Tandem (Xeon Stage <-> workstation-node BroadcastDAW)
     # =========================================================================
-    print("\n=== TEST 1: Live Dual-Console Tandem (Xeon <-> ManulPC BroadcastDAW) ===")
+    print("\n=== TEST 1: Live Dual-Console Tandem (Xeon <-> workstation-node BroadcastDAW) ===")
     api_json(base, "/api/v1/audio/test_source", admin_tok, "POST", {"mode": 1, "active_ch": 256})
     api_json(base, "/api/v1/audio/split_stream", admin_tok, "POST", {"dest_ip": args.local, "dest_port": 50210, "enable": 1})
     time.sleep(0.2)
@@ -349,7 +349,7 @@ def main():
     api_json(base, "/api/v1/audio/split_stream", admin_tok, "POST", {"dest_ip": args.local, "dest_port": 50210, "enable": 1})
     api_json(base, "/api/v1/audio/recorder", admin_tok, "POST", {"action": "start", "preroll_sec": 2})
 
-    # Keep full-duplex ManulPC tandem client running during the RT jitter audit!
+    # Keep full-duplex workstation-node tandem client running during the RT jitter audit!
     cli_holder = {}
     def run_bg_tandem():
         _, cli_holder["rep"] = run_cli(

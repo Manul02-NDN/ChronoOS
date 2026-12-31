@@ -193,6 +193,14 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     -I/work/include -I"${ULAC}/include" /work/tests/test_wraparound_64.cpp -o "$B/bin/test_wraparound_64"
 "$B/bin/test_wraparound_64"
 
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=4194304 \
+    -I/work/include /work/tests/test_server_cfx_stage_runner.cpp -o "$B/bin/test_server_cfx_stage_runner"
+"$B/bin/test_server_cfx_stage_runner"
+
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+    -I/work/include /work/tests/test_chrono_fabric_orchestrator.cpp -o "$B/bin/test_chrono_fabric_orchestrator"
+"$B/bin/test_chrono_fabric_orchestrator"
+
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
     -I/work/include /work/tests/test_power_button_fsm.cpp -o "$B/bin/test_power_button_fsm"
 "$B/bin/test_power_button_fsm"
@@ -221,7 +229,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097
     -DCHRONO_OS_VERSION_STR=\"${VERSION_FULL}\" \
     -DCHRONO_OTA_PUBKEY_HEX=\"${OTA_PUBKEY_HEX}\" \
     /work/src/remoted/chrono_remoted.cpp /work/src/remoted/crypto_primitives.cpp -o "$B/bin/chrono_remoted"
-g++ -std=c++20 -O3 -mavx2 -mfma -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=2097152 \
+g++ -std=c++20 -O3 -mavx2 -mfma -Wall -Wextra -Werror -static -pthread -Wl,-z,stack-size=4194304 \
     -I/work/include -I/work/src/audiod -I/work/third_party/chrono_iem -I"${ULAC}/include" -I"${ULAC}/src/transport" -I"${ULAC}/src/sync" -I"${ULAC}/src/net" -I"${ULAC}/tests" \
     -I"${DAW}/src" -I"${DAW}/include" \
     /work/src/audiod/alsa_mmap_hal.cpp /work/src/audiod/chrono_audiod.cpp /work/src/remoted/crypto_primitives.cpp \
@@ -240,6 +248,8 @@ for d in chrono_initd chrono_beacon chrono_cyclictest chrono_remoted chrono_audi
         echo "[FATAL] ${d} has NEEDED dynamic libraries!" >&2; exit 1
     fi
 done
+tar -czf "$OUT/ChronoOS-v${VERSION}-linux-x86_64-musl-daemons.tar.gz" -C "$B/bin" \
+    chrono_initd chrono_beacon chrono_cyclictest chrono_remoted chrono_audiod chrono_installerd
 
 # 4. Stage RootFS & SquashFS
 R="$B/rootfs"

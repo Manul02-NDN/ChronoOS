@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Phase U5 Final Tri-Machine Live Broadcast Exam & Full Ecosystem Certification
-(Xeon .200 Stagebox <-> studio-pc .226 Mixing Station <-> ManulPC .30 Video/OBS Station).
+(Xeon .200 Stagebox <-> studio-node .226 Mixing Station <-> workstation-node .30 Video/OBS Station).
 
 Certifies all 6 mandatory Phase U5 engineering gates:
   Gate 1: Chunked Browser Upload of 16 mixed-format WAV/RF64 stems (48k/24b, 44.1k/16b+bext/JUNK,
@@ -9,15 +9,15 @@ Certifies all 6 mandatory Phase U5 engineering gates:
           session_linear.rf64 bit-exact 48k verification & ON AIR HTTP 423 Locked interlock.
   Gate 2: Pin to ECC RAM + Play / Rapid Seek / Seamless A-B Loop + Concurrent Upload on CPU 11
           -> 0 underruns, 0 XRUN, rt_alloc == 0.
-  Gate 3: 64-ch Demo Band Multitrack over Gigabit Ethernet -> studio-pc CrossLink v1.2 ->
+  Gate 3: 64-ch Demo Band Multitrack over Gigabit Ethernet -> studio-node CrossLink v1.2 ->
           Registered Windows COM CrossLink ASIO (ULAC-256) ({3CB10CA0-...}) Host Probe:
           ASIOGetChannelInfo live track names ("Kick In", "Snare Top", "GrandPiano.L", ...)
           + 64-ch bit-exact arrival (max_err == 0, 0 underruns).
-  Gate 4: 30-Second Full 3-Machine Live Broadcast Exam (Xeon <-> studio-pc <-> ManulPC):
+  Gate 4: 30-Second Full 3-Machine Live Broadcast Exam (Xeon <-> studio-node <-> workstation-node):
           Xeon 64-ch VSC + 64-voice MIDI Synth (:50215 HMAC) + 0.50 ms CIEM2 (:50212) +
-          256-ch ULAC-256 L0 + CSPL2 + 260-ch RF64; studio-pc CrossLink v1.2 + BroadcastDAW v4.4
-          (R128 / 4x TP + Auto Gain Tracking + D: RF64 + STAGE TB + outbound PGM->ManulPC);
-          ManulPC CrossLink v1.2 -> obs-lanvid StudioShmAudioReader + LAN MIDI2 ->
+          256-ch ULAC-256 L0 + CSPL2 + 260-ch RF64; studio-node CrossLink v1.2 + BroadcastDAW v4.4
+          (R128 / 4x TP + Auto Gain Tracking + D: RF64 + STAGE TB + outbound PGM->workstation-node);
+          workstation-node CrossLink v1.2 -> obs-lanvid StudioShmAudioReader + LAN MIDI2 ->
           0 XRUN, rt_alloc == 0, valid LUFS/dBTP, Xeon RT CPU 4-9 max jitter < 15.0 us.
   Gate 5: Fresh Hybrid UEFI+BIOS chrono_os_v1.5.0_installer.iso & Ed25519 chrono_os_v1.5.0.ota check.
   Gate 6: Clean /var/rec/ on Xeon, verify default admin/admin login, 5-repo Privacy Audit (0 violations).
@@ -101,7 +101,7 @@ def ssh_studio_pwsh(ssh_exe: str, ssh_key: str, user_host: str, script: str, tim
         capture_output=True, text=True, timeout=timeout
     )
     if r.returncode != 0:
-        raise RuntimeError(f"studio-pc SSH failed ({r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+        raise RuntimeError(f"studio-node SSH failed ({r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
     return r.stdout
 
 
@@ -330,13 +330,13 @@ def main() -> int:
 
     # =========================================================================
     # GATE 3: Third-Party DAW Reception via Registered COM CrossLink ASIO (ULAC-256)
-    #         on studio-pc: ASIOGetChannelInfo Live Track Names + 64-ch Live Signal!
+    #         on studio-node: ASIOGetChannelInfo Live Track Names + 64-ch Live Signal!
     # =========================================================================
-    print("\n=== [GATE 3/6] 64-ch Multitrack -> studio-pc CrossLink v1.2 -> Registered COM CrossLink ASIO (ULAC-256) ===")
+    print("\n=== [GATE 3/6] 64-ch Multitrack -> studio-node CrossLink v1.2 -> Registered COM CrossLink ASIO (ULAC-256) ===")
     http_req(base, "POST", "/api/v1/audio/split_stream", tok, {"dest_ip": args.studio_ip, "dest_port": 50210, "enable": 1})
     time.sleep(0.3)
 
-    # Compile & run tiny clean-room COM ASIO Host on studio-pc (D:\d20_work_u5\) that loads
+    # Compile & run tiny clean-room COM ASIO Host on studio-node (D:\d20_work_u5\) that loads
     # CLSID {3CB10CA0-2ABF-4844-96D9-44E98ECC55D5} via CoCreateInstance just like REAPER/Cubase/Ableton!
     g3_script = r"""
 $ErrorActionPreference = "Stop"
@@ -429,7 +429,7 @@ int main() {
 '@
 Set-Content -Path "$dir\u5_asio_host_probe.cpp" -Value $cpp -Encoding UTF8
 
-# Build probe using studio-pc MSVC cl.exe (via vswhere/vcvars64)
+# Build probe using studio-node MSVC cl.exe (via vswhere/vcvars64)
 $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 $vsPath = (& $vswhere -latest -products * -property installationPath).Trim()
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
@@ -471,17 +471,17 @@ Get-Content "$dir\g3_cl.log" | Select-Object -Last 6
 
     # =========================================================================
     # GATE 4: FINAL 30-SECOND 3-MACHINE LIVE BROADCAST EXAM
-    #         Xeon (.200) <-> studio-pc (.226) <-> ManulPC (.30)
+    #         Xeon (.200) <-> studio-node (.226) <-> workstation-node (.30)
     # =========================================================================
-    print("\n=== [GATE 4/6] FINAL 30-SECOND TRI-MACHINE LIVE BROADCAST EXAM (Xeon <-> studio-pc <-> ManulPC) ===")
+    print("\n=== [GATE 4/6] FINAL 30-SECOND TRI-MACHINE LIVE BROADCAST EXAM (Xeon <-> studio-node <-> workstation-node) ===")
     # Start 260-ch RF64 recording on Xeon + 64-ch VSC + 64-voice MIDI Synth + CIEM2 Aux 1 + 256-ch ULAC-256 L0
     http_req(base, "POST", "/api/v1/audio/preamp", tok, {"ch": 0, "preamp_db_x10": 0, "phantom_48v": 1, "pad_on": 0})
     http_req(base, "POST", "/api/v1/audio/recorder", tok, {"action": "start", "preroll_sec": 5})
     http_req(base, "POST", "/api/v1/audio/aux", tok, {"aux_bus_id": 1, "master_gain_x10": 0})
 
-    # 1. Start studio-pc: CrossLink v1.2 (256x256 Duplex Xeon:50210 + MIDI2 + CIEM2 Aux1) +
+    # 1. Start studio-node: CrossLink v1.2 (256x256 Duplex Xeon:50210 + MIDI2 + CIEM2 Aux1) +
     #    BroadcastDAW v4.4 (R128 / 4x TP + Auto Gain Tracking + STAGE TB + D: RF64 backup) +
-    #    Second CrossLink v1.2 TX sending BroadcastDAW master (PGM/Clean/Stems) to ManulPC:50220!
+    #    Second CrossLink v1.2 TX sending BroadcastDAW master (PGM/Clean/Stems) to workstation-node:50220!
     g4_studio_script = rf"""
 $ErrorActionPreference = "Stop"
 $dir = "D:\d20_work_u5"
@@ -506,7 +506,7 @@ $pDaw = Start-Process -FilePath "C:\Program Files\BroadcastDAW\broadcastdaw_cli.
     "--stage-tb","1","--seconds","30.0","--log-ms","1000"
 ) -RedirectStandardOutput "$dir\g4_daw.log" -PassThru -NoNewWindow
 
-# Outbound Studio Broadcast Master -> ManulPC:50220 (8ch ULAC-256 L0 PGM + Clean + Stems)
+# Outbound Studio Broadcast Master -> workstation-node:50220 (8ch ULAC-256 L0 PGM + Clean + Stems)
 $pTxObs = Start-Process -FilePath "C:\Program Files\CrossLink\crosslink_node.exe" -ArgumentList @(
     "--mode","tx","--peer","{args.manul_ip}:50220","--port","50222","--ch","8","--rate","48000","--bits","24",
     "--quality","L0","--fec","raid6","--source","test","--cspl2-sync","0","--duration","30"
@@ -528,7 +528,7 @@ Get-Content "$dir\g4_cl_stage.log" | Select-Object -Last 8
     p_g4_st = popen_studio_pwsh(args.ssh_exe, args.ssh_key, args.studio_ssh, g4_studio_script)
     time.sleep(0.5)
 
-    # 2. Start ManulPC (Video/OBS Broadcast Station): CrossLink v1.2 RX :50220 -> CrossLink_Broadcast_Tap (obs-lanvid)
+    # 2. Start workstation-node (Video/OBS Broadcast Station): CrossLink v1.2 RX :50220 -> CrossLink_Broadcast_Tap (obs-lanvid)
     #    + LAN MIDI2 (:50215 HMAC) simultaneously for 30 seconds!
     cl_manul = Path(args.manul_apps_dir) / "CrossLink" / "crosslink_node.exe"
     p_g4_mn = subprocess.Popen(
@@ -556,7 +556,7 @@ Get-Content "$dir\g4_cl_stage.log" | Select-Object -Last 8
         # Read live Xeon telemetry mid-exam
         _, aud_mid = http_req(base, "GET", "/api/v1/audio/state", tok)
 
-        # Verify ManulPC CrossLink_Broadcast_Tap (obs-lanvid.dll SHM bus) is receiving live frames!
+        # Verify workstation-node CrossLink_Broadcast_Tap (obs-lanvid.dll SHM bus) is receiving live frames!
         import mmap
         tap_mm = mmap.mmap(-1, 1024, tagname="Local\\CrossLink_Broadcast_Tap", access=mmap.ACCESS_READ)
         tap_magic, tap_ver, tap_ch, tap_sr, tap_wseq = struct.unpack_from("<QIIIQ", tap_mm, 0)
@@ -571,8 +571,8 @@ Get-Content "$dir\g4_cl_stage.log" | Select-Object -Last 8
         http_req(base, "POST", "/api/v1/multitrack/transport", tok, {"action": "mode", "mode": 0})
         http_req(base, "POST", "/api/v1/audio/preamp", tok, {"ch": 0, "preamp_db_x10": 0, "phantom_48v": 0, "pad_on": 0})
 
-    assert p_g4_st.returncode == 0, f"Gate 4 studio-pc failed:\n{g4_st_out}\n{g4_st_err}"
-    assert p_g4_mn.returncode == 0, f"Gate 4 ManulPC failed:\n{g4_mn_out}"
+    assert p_g4_st.returncode == 0, f"Gate 4 studio-node failed:\n{g4_st_out}\n{g4_st_err}"
+    assert p_g4_mn.returncode == 0, f"Gate 4 workstation-node failed:\n{g4_mn_out}"
 
     m_srf = re.search(r"STUDIO_RF64_BACKUP_BYTES=(\d+)", g4_st_out)
     studio_rf64_b = int(m_srf.group(1)) if m_srf else 0
@@ -591,7 +591,7 @@ Get-Content "$dir\g4_cl_stage.log" | Select-Object -Last 8
         f"RF64 recording bytes too low: studio={studio_rf64_b}, xeon={aud_mid['rf64_written_bytes']}"
     )
     assert tap_wseq > 10000 and m_mn_mb and int(m_mn_mb.group(3)) >= 28 and int(m_mn_mb.group(4)) == 0, (
-        f"ManulPC OBS tap or MIDI2 check failed: tap_wseq={tap_wseq}\n{g4_mn_out}"
+        f"workstation-node OBS tap or MIDI2 check failed: tap_wseq={tap_wseq}\n{g4_mn_out}"
     )
     assert m_st_iem and int(m_st_iem.group(1)) == 1 and int(m_st_iem.group(2)) == 24 and int(m_st_iem.group(4)) == 0, (
         f"CIEM2 check failed in Gate 4:\n{g4_st_out}"

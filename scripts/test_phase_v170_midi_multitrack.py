@@ -2,7 +2,7 @@
 """
 ChronoOS v1.7.0 + CrossLink v1.4.0-midi-fabric Live 3-Node Certification Suite:
   1. Server RF64 + .mid Sync, ON AIR 423 vs STAGE_BACKING_PLAYBACK, Negative -480 Offset & Safe USB Ingest
-  2. Global LAN MIDI Matrix (CFAB1 v1.1 across Xeon + studio-pc + ManulPC), MIDI PANIC & CTRP1 (:50216)
+  2. Global LAN MIDI Matrix (CFAB1 v1.1 across Xeon + studio-node + workstation-node), MIDI PANIC & CTRP1 (:50216)
   3. Live Xeon CPU 4-9 RT Jitter (< 15.0 us)
 """
 from __future__ import annotations
@@ -79,18 +79,18 @@ def main() -> int:
 
     # 3. CFAB1 v1.1 3-Node MIDI Port Inventory + Cross-PC MIDI Route (-480 samples) + MIDI PANIC + CTRP1
     assert http_json("POST", "/api/v1/fabric/node/register", {
-        "node_id": "ManulPC", "ip": MANUL_IP, "allow_central": True,
+        "node_id": "workstation-node", "ip": MANUL_IP, "allow_central": True,
         "devices": [{"dev_id": 0, "kind": 0, "in_ch": 256, "out_ch": 256, "is_attached": True, "name": "CrossLink_Virtual_System", "backend": "shm-v2.1"}],
         "midi_ports": [{"port_id": 0, "in": True, "out": True, "synth": False, "name": "WinMM CrossLink MIDI"}]
     }, token=tok)[0] == 200
     assert http_json("POST", "/api/v1/fabric/node/register", {
-        "node_id": "studio-pc", "ip": STUDIO_IP, "allow_central": True,
+        "node_id": "studio-node", "ip": STUDIO_IP, "allow_central": True,
         "devices": [{"dev_id": 0, "kind": 0, "in_ch": 256, "out_ch": 256, "is_attached": True, "name": "CrossLink_Virtual_System", "backend": "shm-v2.1"}],
         "midi_ports": [{"port_id": 0, "in": True, "out": True, "synth": False, "name": "RME Fireface MIDI"}]
     }, token=tok)[0] == 200
 
     st_mr, mr = http_json("POST", "/api/v1/fabric/midi/route", {
-        "action": "add", "src_node": "ManulPC", "src_port_id": 0,
+        "action": "add", "src_node": "workstation-node", "src_port_id": 0,
         "dst_node": "chrono-xeon", "dst_port_id": 1,
         "ch_filter": 0, "offset_samples": -480, "label": "Manul->XeonSynth(-10ms)"
     }, token=tok)

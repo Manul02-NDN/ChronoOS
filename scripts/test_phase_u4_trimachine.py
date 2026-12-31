@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
 Phase U4 Tri-Machine Hardware-in-the-Loop Certification Suite
-(Xeon Stagebox <-> studio-pc Broadcast Studio <-> ManulPC FOH/Monitor Node).
+(Xeon Stagebox <-> studio-node Broadcast Studio <-> workstation-node FOH/Monitor Node).
 
 Certifies all 6 mandatory Phase U4 engineering gates:
   Gate 1: Full ctest + UI Bound Audit (dead == 0) + License Audit (0 violations) + rt_alloc == 0
-  Gate 2: Live 256-ch CSPL2 HMAC Preamp Auto-Compensation (Xeon -> studio-pc BroadcastDAW v4.4,
+  Gate 2: Live 256-ch CSPL2 HMAC Preamp Auto-Compensation (Xeon -> studio-node BroadcastDAW v4.4,
           Ch 1 +6.0 dB, Ch 128 -4.5 dB, Ch 256 +9.0 dB held within +-0.05 dB, name sync, spoof drop)
   Gate 3: Live Signed TAP_POST_CLEAN (Ch 5) & Engineer Tie-Line Talkback (STAGE TB Ch 255/256 -> Xeon Cue)
   Gate 4: Built-in CrossLink v1.2 LAN MIDI2 (:50215 HMAC, Direct & Audio-Synced, 0 loss) +
           Stage CIEM2 (:50212 24-sample 0.50 ms, 0 dropouts) + LanVid-Monitor health
-  Gate 5: BroadcastDAW v4.4 DISK_LOW_SAFE_STOP on studio-pc D: (clean RF64 ds64 close, temp WAV deleted) +
+  Gate 5: BroadcastDAW v4.4 DISK_LOW_SAFE_STOP on studio-node D: (clean RF64 ds64 close, temp WAV deleted) +
           Live BroadcastDAW -> BroadcastDAW_ChronoAV_v1 -> obs-lanvid.dll (PGM + LUFS/dBTP + Auto Lip-Sync)
-  Gate 6: Bit-identical SHA-256 across studio-pc & ManulPC, build/win_tandem absence, Xeon RT jitter < 15 us,
+  Gate 6: Bit-identical SHA-256 across studio-node & workstation-node, build/win_tandem absence, Xeon RT jitter < 15 us,
           and Privacy Audit across all 3 repositories (0 violations).
 """
 from __future__ import annotations
@@ -91,7 +91,7 @@ def ssh_studio_pwsh(ssh_exe: str, ssh_key: str, user_host: str, script: str, tim
         capture_output=True, text=True, timeout=timeout
     )
     if r.returncode != 0:
-        raise RuntimeError(f"studio-pc SSH failed ({r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
+        raise RuntimeError(f"studio-node SSH failed ({r.returncode}):\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}")
     return r.stdout
 
 
@@ -142,9 +142,9 @@ def sha256_file(p: Path) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Phase U4 6-Gate Tri-Machine Certification Suite")
     ap.add_argument("--xeon", required=True, help="Xeon Stagebox IPv4")
-    ap.add_argument("--studio-ip", required=True, help="studio-pc IPv4")
-    ap.add_argument("--studio-ssh", required=True, help="studio-pc SSH user@host")
-    ap.add_argument("--manul-ip", required=True, help="ManulPC IPv4")
+    ap.add_argument("--studio-ip", required=True, help="studio-node IPv4")
+    ap.add_argument("--studio-ssh", required=True, help="studio-node SSH user@host")
+    ap.add_argument("--manul-ip", required=True, help="workstation-node IPv4")
     ap.add_argument("--manul-daw-dir", default=r"C:\dev\LanVid\BroadcastDAW")
     ap.add_argument("--manul-cl-dir", default=r"C:\dev\LanVid\CrossLink")
     ap.add_argument("--manul-apps-dir", default=r"C:\dev\LanVid\Apps")
@@ -195,7 +195,7 @@ def main() -> int:
     assert r_cl_ui.returncode == 0 and "dead=0" in r_cl_ui.stdout, f"CrossLink UI bound failed:\n{r_cl_ui.stdout}"
     assert r_cl_u4.returncode == 0 and "PASS test_u4_cspl2_midi_bridge_iem" in r_cl_u4.stdout, f"CL U4 failed:\n{r_cl_u4.stdout}"
 
-    # Also verify UI bound & U4 zero-alloc tests on studio-pc (D:\d20_build\)
+    # Also verify UI bound & U4 zero-alloc tests on studio-node (D:\d20_build\)
     studio_g1 = ssh_studio_pwsh(args.ssh_exe, args.ssh_key, args.studio_ssh, r"""
 $ErrorActionPreference = "Stop"
 $o1 = & "D:\d20_build\daw_u4\tests\test_daw_ui_all_controls_bound.exe"
@@ -208,8 +208,8 @@ Write-Output ($o1 -join "`n")
 Write-Output ($o2 -join "`n")
 Write-Output ($o3 -join "`n")
 """)
-    assert "dead 0" in studio_g1 and "dead=0" in studio_g1 and "rt_alloc=0" in studio_g1, f"studio-pc Gate 1 mismatch:\n{studio_g1}"
-    print("  [ManulPC & studio-pc] BroadcastDAW 12/12 PASS (dead=0, rt_alloc=0) | CrossLink 19/19 PASS (dead=0, rt_alloc=0)")
+    assert "dead 0" in studio_g1 and "dead=0" in studio_g1 and "rt_alloc=0" in studio_g1, f"studio-node Gate 1 mismatch:\n{studio_g1}"
+    print("  [workstation-node & studio-node] BroadcastDAW 12/12 PASS (dead=0, rt_alloc=0) | CrossLink 19/19 PASS (dead=0, rt_alloc=0)")
     report["gates"]["gate1_ctest_ui_license_rt"] = {
         "pass": True,
         "daw_ctest": "12/12 PASS",
@@ -220,14 +220,14 @@ Write-Output ($o3 -join "`n")
     }
 
     # =========================================================================
-    # GATE 2 & GATE 3: Live Xeon (.200) <-> studio-pc (.226) 256-ch CSPL2 HMAC
+    # GATE 2 & GATE 3: Live Xeon (.200) <-> studio-node (.226) 256-ch CSPL2 HMAC
     #   - Gate 2: -20.0 dBFS reference on Ch 1, 128, 256 -> Lock Ref Gains ->
     #             Xeon preamps +6.0 dB (Ch 1), -4.5 dB (Ch 128), +9.0 dB (Ch 256) ->
     #             BroadcastDAW v4.4 auto-compensates within +-0.05 dB + syncs names + rejects forged CSPL2!
     #   - Gate 3: BroadcastDAW v4.4 sends signed TAP_POST_CLEAN (Ch 5 -> idx 4) & STAGE TB (Ch 255/256) ->
     #             Xeon applies tap_mode[4]==1, tie_line_studio_ptt==1, cue_dim==-20.0 dB, Cue bus receives -18 dBFS TB!
     # =========================================================================
-    print("\n=== [GATE 2 & 3] Live Xeon <-> studio-pc 256-ch CSPL2 Preamp Auto-Compensation (+-0.05 dB), TAP_POST_CLEAN & STAGE TB ===")
+    print("\n=== [GATE 2 & 3] Live Xeon <-> studio-node 256-ch CSPL2 Preamp Auto-Compensation (+-0.05 dB), TAP_POST_CLEAN & STAGE TB ===")
     # Reset Xeon preamps to 0.0 dB on stationary 1 kHz -20.00 dBFS RMS 256-ch calibration tone (test_source mode=6!), tap=0, tie-line=0
     for ch_i in (0, 4, 127, 255):
         http_req(base, "POST", "/api/v1/audio/preamp", tok, {"ch": ch_i, "preamp_db_x10": 0, "phantom_48v": 1, "pad_on": 0})
@@ -286,7 +286,7 @@ Get-Content "D:\d20_work_u4\g2_cl.log" | Select-Object -Last 8
 """
     p_g2 = popen_studio_pwsh(args.ssh_exe, args.ssh_key, args.studio_ssh, run_studio_tandem)
 
-    # Wait 3.6s so studio-pc locks reference gains at t=1.4s and logs pre-change steady -20.00 dBFS RMS
+    # Wait 3.6s so studio-node locks reference gains at t=1.4s and logs pre-change steady -20.00 dBFS RMS
     time.sleep(3.6)
 
     # Check Xeon Gate 3 telemetry while BroadcastDAW v4.4 is actively streaming STAGE TB (Ch 255/256) + TAP_POST_CLEAN (Ch 5 = idx 4)!
@@ -404,7 +404,7 @@ Get-Content "D:\d20_work_u4\g2_cl.log" | Select-Object -Last 8
 
     g4_modes = {}
     for mmode in ("direct", "audio-synced"):
-        # 1. Start studio-pc CrossLink v1.2 (--midi-bridge on --midi-mode <mmode> --midi-bridge-send 20 --iem-bus 1)
+        # 1. Start studio-node CrossLink v1.2 (--midi-bridge on --midi-mode <mmode> --midi-bridge-send 20 --iem-bus 1)
         run_g4 = rf"""
 $ErrorActionPreference = "Stop"
 Get-Process -Name crosslink_node -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -421,7 +421,7 @@ Get-Content "D:\d20_work_u4\g4_{mmode}.log"
         p_g4_studio = popen_studio_pwsh(args.ssh_exe, args.ssh_key, args.studio_ssh, run_g4)
         time.sleep(0.35)
 
-        # 2. Simultaneously run ManulPC CrossLink v1.2 (--midi-bridge 1 --midi-bridge-send 24) through Xeon:50215!
+        # 2. Simultaneously run workstation-node CrossLink v1.2 (--midi-bridge 1 --midi-bridge-send 24) through Xeon:50215!
         p_manul = subprocess.run(
             [str(cl_node_manul), "--mode", "tx", "--peer", f"{args.xeon}:50210", "--port", "50232",
              "--ch", "2", "--rate", "48000", "--cspl2-sync", "0",
@@ -455,8 +455,8 @@ Get-Content "D:\d20_work_u4\g4_{mmode}.log"
         iem_heal = int(m_st_iem.group(6))
         iem_drop = int(m_st_iem.group(7))
 
-        print(f"  [Gate 4 {mmode:12s}] studio-pc MIDI tx={st_tx} rx={st_rx} (af={st_af}) <-> Xeon <-> "
-              f"ManulPC MIDI tx={mn_tx} rx={mn_rx} (af={mn_af}) | "
+        print(f"  [Gate 4 {mmode:12s}] studio-node MIDI tx={st_tx} rx={st_rx} (af={st_af}) <-> Xeon <-> "
+              f"workstation-node MIDI tx={mn_tx} rx={mn_rx} (af={mn_af}) | "
               f"CIEM2 Aux1: {iem_fsmp}smp (0.50ms), frames={iem_fr}, healed={iem_heal}, drops={iem_drop}")
 
         assert int(m_st_mb.group(1)) == 1 and int(m_st_mb.group(2)) == 1 and st_tx == 20 and mn_tx == 24, (
@@ -483,7 +483,7 @@ Get-Content "D:\d20_work_u4\g4_{mmode}.log"
     report["gates"]["gate4_lan_midi2_and_ciem2_05ms"] = {"pass": True, "modes": g4_modes, "lanvid_monitor_ok": mon_ok}
 
     # =========================================================================
-    # GATE 5: BroadcastDAW v4.4 DISK_LOW_SAFE_STOP on studio-pc D: +
+    # GATE 5: BroadcastDAW v4.4 DISK_LOW_SAFE_STOP on studio-node D: +
     #         Live BroadcastDAW -> BroadcastDAW_ChronoAV_v1 -> obs-lanvid.dll
     # =========================================================================
     print("\n=== [GATE 5/6] BroadcastDAW v4.4 DISK_LOW_SAFE_STOP (D:) + BroadcastDAW -> ChronoAV SHM -> obs-lanvid ===")
@@ -534,7 +534,7 @@ Write-Output ("RF64_VERIFY magic={0} chunk={1} file_len={2} riff_sz={3} data_sz=
     assert rf_magic == "RF64" and rf_chunk == "ds64" and rf_frames > 20000 and rf_data > 0 and rf_len == rf_riff + 8, (
         f"Corrupt RF64/ds64 header on DISK_LOW_SAFE_STOP: {m_rf.groups()}"
     )
-    print(f"  [Gate 5a DISK_LOW_SAFE_STOP on studio-pc D:] magic={rf_magic}/{rf_chunk}, frames={rf_frames}, "
+    print(f"  [Gate 5a DISK_LOW_SAFE_STOP on studio-node D:] magic={rf_magic}/{rf_chunk}, frames={rf_frames}, "
           f"file_len={rf_len} == riff_sz+8 ({rf_riff + 8}), temp WAV deleted!")
 
     # Gate 5b: Run obs-lanvid StudioShmAudioReader test + live BroadcastDAW v4.4 -> BroadcastDAW_ChronoAV_v1 Auto Lip-Sync!
@@ -575,7 +575,7 @@ Write-Output ("RF64_VERIFY magic={0} chunk={1} file_len={2} riff_sz={3} data_sz=
     }
 
     # =========================================================================
-    # GATE 6: Bit-Identical SHA-256 (studio-pc vs ManulPC), build\win_tandem Absence,
+    # GATE 6: Bit-Identical SHA-256 (studio-node vs workstation-node), build\win_tandem Absence,
     #         Xeon RT Jitter (< 15.0 us), and Privacy Audit Across All 3 Repos
     # =========================================================================
     print("\n=== [GATE 6/6] Bit-Identical SHA-256, build\\win_tandem Absence, Xeon RT Jitter & 3-Repo Privacy Audit ===")
@@ -609,7 +609,7 @@ $res | ConvertTo-Json -Compress
         s_h = studio_sha.get(name, "")
         match = (m_h == s_h and len(m_h) == 64)
         print(f"  [SHA-256] {name:22s} | Match={match} | {m_h[:16]}...")
-        assert match, f"SHA-256 mismatch for {name}: ManulPC={m_h} vs studio-pc={s_h}"
+        assert match, f"SHA-256 mismatch for {name}: workstation-node={m_h} vs studio-node={s_h}"
         sha_table[name] = {"sha256": m_h, "match": True}
 
     win_tandem_exists = (root / "build" / "win_tandem").exists()

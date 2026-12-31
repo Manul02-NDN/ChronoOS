@@ -386,7 +386,7 @@ def run_test5_remote_pfl_and_talent(ssh: p2.XeonSsh, host: str, tokens: dict, re
     )
     ssh.run(raw_ws_cmd, timeout=15)
 
-    # Pull raw WS capture to ManulPC, parse RFC 6455 binary frames, and decode via libulac256!
+    # Pull raw WS capture to workstation-node, parse RFC 6455 binary frames, and decode via libulac256!
     scp_exe = r"C:\Program Files\OpenSSH\scp.exe"
     local_ws_raw = tmp_dir / "pfl_ws_raw.bin"
     subprocess.run(

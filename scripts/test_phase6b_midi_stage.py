@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ChronoOS v1.2.0-midi-stage (Phase 6B) 7-Gate Certification Suite
-Runs dual-machine HIL tests between ManulPC (Windows) and ChronoOS Xeon Server.
+Runs dual-machine HIL tests between workstation-node (Windows) and ChronoOS Xeon Server.
 """
 import argparse
 import json
@@ -72,7 +72,7 @@ def inject_raw(base, tok, b0, b1=0, b2=0, length=3, port=0, offset_ns=0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True, help="ChronoOS server IP")
-    ap.add_argument("--local-ip", required=True, help="ManulPC local LAN IP")
+    ap.add_argument("--local-ip", required=True, help="workstation-node local LAN IP")
     ap.add_argument("--bridge", default=r"build\win_tandem\chrono_lan_midi_bridge.exe")
     ap.add_argument("--ssh-key", default=r".secrets\chrono_os_ed25519")
     ap.add_argument("--known-hosts", default=r".secrets\xeon_known_hosts")
@@ -275,7 +275,7 @@ def main():
     j2 = json.loads(p_uni2.communicate(timeout=6)[0].strip().splitlines()[-1])
     http_req(base, "POST", "/api/v1/midi/lan/config", tok, {"multicast": 1, "fwd_mask": 65535, "tx_clock": 1, "sim_loss_pct": 0})
 
-    # Reverse direction: ManulPC -> Xeon :50215 triggers FM EP on Xeon!
+    # Reverse direction: workstation-node -> Xeon :50215 triggers FM EP on Xeon!
     _, pre_rev = http_req(base, "GET", "/api/v1/midi/state", tok)
     rev_res = subprocess.run(
         [args.bridge, "--server", args.server, "--local-ip", args.local_ip, "--send-note", "0", "64", "120", "--verify-sec", "0.35", "--json"],

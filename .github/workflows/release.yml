@@ -80,6 +80,7 @@ jobs:
             build/release_v${{ steps.ver.outputs.version }}/chrono_os_v${{ steps.ver.outputs.version }}.ota
             build/release_v${{ steps.ver.outputs.version }}/chrono_os.ota
             build/release_v${{ steps.ver.outputs.version }}/chrono_release.manifest
+            build/release_v${{ steps.ver.outputs.version }}/ChronoOS-v${{ steps.ver.outputs.version }}-linux-x86_64-musl-daemons.tar.gz
           if-no-files-found: error
 
   build-windows-tools:
@@ -100,7 +101,7 @@ jobs:
           $dir = "build\win_pkg"
           New-Item -ItemType Directory -Force "$dir\include\chrono" | Out-Null
           New-Item -ItemType Directory -Force "$dir\include\ulac" | Out-Null
-          cl /nologo /std:c++20 /O2 /arch:AVX2 /W4 /WX /EHsc /Iinclude /Ithird_party\ulac256\include src\tandem_client\chrono_tandem_sdk_example.cpp /Fe:"$dir\chrono_tandem_sdk_example.exe" ws2_32.lib
+          cl /nologo /std:c++20 /O2 /W4 /WX /EHsc /Iinclude /Ithird_party\ulac256\include src\tandem_client\chrono_tandem_sdk_example.cpp /Fe:"$dir\chrono_tandem_sdk_example.exe" ws2_32.lib
           if ($LASTEXITCODE -ne 0) { throw "sdk example compile failed" }
           & "$dir\chrono_tandem_sdk_example.exe" --self-test
           if ($LASTEXITCODE -ne 0) { throw "sdk example self-test failed" }
@@ -155,17 +156,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-linux-iso.outputs.tag }}
-          name: ChronoOS v${{ needs.build-linux-iso.outputs.version }} — Bootable Live-ISO & Studio Tools
+          name: ChronoOS v${{ needs.build-linux-iso.outputs.version }} — Hard-RT PREEMPT_RT Stagebox OS, 50-CFX Stage Rack & Dual-Slot A/B OTA
+          make_latest: true
           generate_release_notes: true
           body: |
-            ## ChronoOS v${{ needs.build-linux-iso.outputs.version }} (Open-Source MIT — Cloud-Built Hybrid Live-ISO)
+            ## ChronoOS v${{ needs.build-linux-iso.outputs.version }} (`v${{ needs.build-linux-iso.outputs.version }}-carbon-rt`, Open-Source MIT — Cloud-Built Hybrid Live-ISO & Ed25519 A/B OTA)
 
             - **Direct Bootable ISO (UEFI + Legacy BIOS):** `chrono_os_installer.iso` / `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_installer.iso`
-              - Copy directly onto a **Ventoy** USB drive, flash with **Rufus / BalenaEtcher / `dd`**, or boot in **IPMI / QEMU / Proxmox**.
-              - Boots automatically into the **Dual-Head Visual OS Installer** (Local DRM/FB GUI + synchronized LAN Web Installer on `http://<LAN-IP>:8080` with 4-digit PIN) or **Live RAM Stagebox Trial**.
-            - **Ed25519-Signed A/B OTA Capsule:** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}.ota`
-            - **Standalone 96 MiB UEFI Factory Image:** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_factory.img`
-            - **Windows Studio Client Tools (MSVC AVX2):** `ChronoOS-Windows-Studio-Tools-v${{ needs.build-linux-iso.outputs.version }}.zip`
-            - **Integrity Verification:** See `SHA256SUMS.txt` attached below.
+              - Copy onto a **Ventoy** USB drive, flash with **Rufus / BalenaEtcher / `dd`**, or boot in **IPMI / QEMU / Proxmox**.
+              - Boots into the **Visual OS Installer** (Local DRM/FB GUI + synchronized LAN Web Installer on `http://<LAN-IP>:8080`) or **Live RAM Stagebox Trial**.
+            - **Hard-RT Engine (`CPU 4–9` `< 15 µs` max jitter):** 6 static `musl` daemons (`NEEDED == 0`), `FTZ + DAZ` subnormal-immune 50-plugin `.cfx` Stage Rack (`0` samples latency, `rt_alloc == 0`), `15/15` `0-FP` `ULAC-256` + `RAID-6` (`256×256` AoIP), `16-bus` `ChronoIEM` (`CMON2`), `260-ch RF64` blackbox recorder, Ukrainian Web Console `:8080` & native Win32/Direct2D `ChronoControl`.
+            - **Ed25519-Signed Dual-Slot A/B NVMe OTA Capsule:** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}.ota` / `chrono_os.ota` + `chrono_release.manifest`
+            - **Static `musl` Linux x86_64 Daemons Bundle:** `ChronoOS-v${{ needs.build-linux-iso.outputs.version }}-linux-x86_64-musl-daemons.tar.gz`
+            - **Standalone 96 MiB UEFI Factory Image & Windows Tandem SDK (SSE4.2+):** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_factory.img` · `ChronoOS-Windows-Studio-Tools-v${{ needs.build-linux-iso.outputs.version }}.zip`
+            - **Integrity Verification:** See `SHA256SUMS.txt` & `chrono_release.manifest`.
           files: |
             release_assets/*
