@@ -52,12 +52,13 @@ def main() -> int:
     for bad in forbidden:
         assert bad not in html, f"ASSERT 1 FAILED: legacy string still present: {bad!r}"
 
-    # ASSERT 2: New 54px 4-tab structure, Neutral Grey tokens, Scale, Theme, UA/EN, RBAC & Diagnostics placement
+    # ASSERT 2: New 54px 5-tab structure (1. Швидкий Ефір + 4 expert tabs), Neutral Grey tokens, Scale, Theme, UA/EN, RBAC & Diagnostics placement
     required = [
         "height:54px",
         "#1F1F1F", "#262626", "#343438", "#F3F3F6",
         'data-theme="light"', "prefers-color-scheme: light", "stepUiScale",
-        "Пульт ефіру", "Матриця та LAN", "Сцена та MIDI", "Система та Доступ",
+        "1. Швидкий Ефір", "Пульт і Запис", "Матриця 512×512", "Сцена та MIDI", "Система та Доступ",
+        "Блок налаштувань", "Скинути пік RT",
         "Діагностика та Ядра", "talentWrap", "applyRbacView",
         "mxCanvas", "Loop Guard",
         # v2.2.0-live-ux tactile feedback assertions
@@ -70,13 +71,13 @@ def main() -> int:
     # Ensure zero blocking alert()/confirm() calls remain in JS
     assert "alert(" not in html and "confirm(" not in html, "ASSERT 2 FAILED: blocking alert()/confirm() found"
 
-    # Verify cpuGrid and evtBox live strictly inside sub-3-3 (Diagnostics sub-tab inside tab-3)
-    m_diag = re.search(r'<div class="sub-pane" id="sub-3-3">(.*?)</div>\s*</section>', html, re.S)
-    assert m_diag, "ASSERT 2 FAILED: sub-3-3 diagnostics container not found"
+    # Verify cpuGrid and evtBox live strictly inside sub-4-3 (Diagnostics sub-tab inside tab-4)
+    m_diag = re.search(r'<div class="sub-pane" id="sub-4-3">(.*?)</div>\s*</section>', html, re.S)
+    assert m_diag, "ASSERT 2 FAILED: sub-4-3 diagnostics container not found"
     diag_html = m_diag.group(1)
-    assert 'id="cpuGrid"' in diag_html, "ASSERT 2 FAILED: cpuGrid not inside sub-3-3"
-    assert 'id="evtBox"' in diag_html, "ASSERT 2 FAILED: evtBox not inside sub-3-3"
-    # Verify neither cpuGrid nor evtBox appears outside sub-3-3
+    assert 'id="cpuGrid"' in diag_html, "ASSERT 2 FAILED: cpuGrid not inside sub-4-3"
+    assert 'id="evtBox"' in diag_html, "ASSERT 2 FAILED: evtBox not inside sub-4-3"
+    # Verify neither cpuGrid nor evtBox appears outside sub-4-3
     assert html.count('id="cpuGrid"') == 1 and html.count('id="evtBox"') == 1
 
     # ASSERT 3: JS syntax check (`node --check`), `api()`, and 0 missing onclick handlers
@@ -95,7 +96,8 @@ def main() -> int:
         Path(js_path).unlink(missing_ok=True)
 
     assert "function api(" in combined_js, "ASSERT 3 FAILED: api() helper not defined"
-    for ep in ("/api/v1/fabric/topology", "/api/v1/fabric/route", "/api/v1/fabric/scene/save",
+    for ep in ("/api/v1/quick-air/control", "/api/v1/system/reset-rt-jitter",
+               "/api/v1/fabric/topology", "/api/v1/fabric/route", "/api/v1/fabric/scene/save",
                "/api/v1/multitrack/list", "/api/v1/audio/recorder", "/api/v1/auth/login", "/ws/telemetry"):
         assert ep in combined_js, f"ASSERT 3 FAILED: missing API endpoint {ep}"
 

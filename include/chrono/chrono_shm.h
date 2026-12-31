@@ -156,7 +156,9 @@ enum ChronoCmdOpcode {
     CHRONO_CMD_SET_IEM_BUS_DSP    = 49, /* u32[0]=bus(1..16), [1]=block(1..4), [2]=flags/mode, [3]=p3; i32[0..3]=x100 */
     CHRONO_CMD_SET_IEM_AUTH       = 50, /* u32[0]=op(1=set_pin,2=set_audio_stream), [1]=bus(1..16), [2]=val */
     CHRONO_CMD_CFX_CONTROL        = 51, /* u32[0]=op(1=insert,2=bypass,3=preset,4=param), [1]=ch(0..63), [2]=slot(0..3), [3]=id_or_idx; i32[0]=val_x1000 */
-    CHRONO_CMD_CLEAR_CLIP_ALERTS  = 52  /* u32[0]=ch(0..255 or 0xFFFF for all) */
+    CHRONO_CMD_CLEAR_CLIP_ALERTS  = 52, /* u32[0]=ch(0..255 or 0xFFFF for all) */
+    CHRONO_CMD_RESET_RT_JITTER    = 53, /* Reset min/max/p99/histogram on isolated RT cores 4..9 */
+    CHRONO_CMD_QUICK_AIR_CTL      = 54  /* u32[0]=active(0/1), [1]=src(0=ALSA,1=BUILTIN_MT,2=SESSION_MT), [2]=channels(1..256), [3]=loop(0/1) */
 };
 
 #define CHRONO_MAX_MIDI_PORTS    16
@@ -651,6 +653,13 @@ typedef struct ChronoAudioState {
         int16_t ceiling_db_x10; /* e.g. -10 = -1.0 dBFS */
         int16_t reserved_pad;
     } iem_bus_dsp[CHRONO_MAX_AUX_BUSES];
+
+    /* Simple 1-Click Quick On-Air Broadcast State (Step 1 -> CrossLink Studio Auto-Discovery) */
+    uint8_t  quick_air_active;       /* 0 = standby, 1 = actively broadcasting 1..N ch to LAN */
+    uint8_t  quick_air_source;       /* 0 = ALSA physical console/card, 1 = Builtin Ensemble MT, 2 = Session/Vault MT */
+    uint16_t quick_air_channels;     /* Active channel count 1..256 (default 64) */
+    uint32_t quick_air_subscribers;  /* Count of active CrossLink Studio LAN subscribers */
+    char     quick_air_label[64];    /* UTF-8 summary, e.g. "Мультитрек • 64 канали" */
 } ChronoAudioState;
 
 /* Lock-Free SPSC Remote PFL Encoded ULAC-256 Stereo Frame Slot (2048 bytes) */

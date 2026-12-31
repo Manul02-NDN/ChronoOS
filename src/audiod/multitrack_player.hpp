@@ -589,33 +589,302 @@ inline bool load_session_json(const std::string &session_dir, SessionMeta &out) 
 }
 
 /* ============================================================================
- * Procedural 32/64-ch Band Demo Multitrack Generator (CPU 11)
+ * Procedural 8..256-ch Musical Ensemble Multitrack & Studio Track Naming (CPU 11)
+ * Strictly ZERO 1 kHz sine screech — 100% harmonically coherent musical stems!
+ * Every track name is <= 15 bytes so CSPL2 / ASIOGetChannelInfo / DAW never clip.
  * ============================================================================ */
-inline const char *demo_track_name(uint32_t idx) noexcept {
-    static const char *kNames[64] = {
-        "Kick In", "Kick Out", "Snare Top", "Snare Bot",
-        "HiHat", "Tom1", "Tom2", "FloorTom",
-        "OH.L", "OH.R", "Room.L", "Room.R",
-        "Bass DI", "Bass Amp", "Sub Synth", "ElGtr1.L",
-        "ElGtr1.R", "AcGtr", "GrandPiano.L", "GrandPiano.R",
-        "FM_EP.L", "FM_EP.R", "Pad.L", "Pad.R",
-        "Brass.L", "Brass.R", "LeadVox", "BVox1",
-        "BVox2", "Perc", "Click", "PhaseSync",
-        "ElGtr2.L", "ElGtr2.R", "Strings.L", "Strings.R",
-        "Organ.L", "Organ.R", "Clavinet", "SynthLead",
-        "Arp.L", "Arp.R", "Conga1", "Conga2",
-        "Shaker", "Tambourine", "Cowbell", "Chimes",
-        "Choir1.L", "Choir1.R", "Choir2.L", "Choir2.R",
-        "Sax", "Trumpet", "Trombone", "Flute",
-        "Violin1", "Violin2", "Viola", "Cello",
-        "Ambience.L", "Ambience.R", "FX_Ret.L", "FX_Ret.R"
+inline void format_demo_track_name(uint32_t idx, char out[24]) noexcept {
+    static const char *kCore64[64] = {
+        /* 1..8: Complete 8-ch core live band */
+        "Kick In",       "Snare Top",     "Hi-Hat",        "Overhead L",
+        "Overhead R",    "Bass DI",       "Rhythm Gtr",    "Keys Rhodes",
+        /* 9..16: Expanded 16-ch studio band */
+        "Kick Out",      "Snare Bot",     "Rack Tom 1",    "Floor Tom",
+        "Bass Amp",      "Lead Guitar",   "Lead Vocal",    "Backing Vox",
+        /* 17..32: 32-ch concert stage */
+        "Rack Tom 2",    "Ride Cymbal",   "Drum Room L",   "Drum Room R",
+        "Perc Conga",    "Perc Shaker",   "Acoust Gtr L",  "Acoust Gtr R",
+        "Grand Piano L", "Grand Piano R", "Hammond B3 L",  "Hammond B3 R",
+        "Brass Horn L",  "Brass Horn R",  "Strings L",     "Strings R",
+        /* 33..64: 64-ch broadcast band & orchestra (default!) */
+        "Sub Kick",      "Side Snare",    "Tom 3 Mid",     "Floor Tom 2",
+        "Bongos",        "Tambourine",    "Timpani",       "Cymbal Swell",
+        "Sub Synth",     "Funk Gtr L",    "Funk Gtr R",    "Solo Gtr Amp",
+        "Warm Pad L",    "Warm Pad R",    "Synth Arp L",   "Synth Arp R",
+        "Trumpet 1",     "Trumpet 2",     "Trombone",      "Tenor Sax",
+        "Violin Sect",   "Viola Sect",    "Cello Sect",    "Contrabass",
+        "Vocal Double",  "Harmony Hi",    "Harmony Lo",    "Choir L",
+        "Choir R",       "Concert Harp",  "Audience L",    "Audience R"
     };
-    return (idx < 64U) ? kNames[idx] : "AuxStem";
+    if (idx < 64U) {
+        std::snprintf(out, 24, "%s", kCore64[idx]);
+        return;
+    }
+    if (idx < 80U)       std::snprintf(out, 24, "Violin I-%02u",  idx - 63U);
+    else if (idx < 96U)  std::snprintf(out, 24, "Violin II-%02u", idx - 79U);
+    else if (idx < 108U) std::snprintf(out, 24, "Viola %02u",     idx - 95U);
+    else if (idx < 120U) std::snprintf(out, 24, "Cello %02u",     idx - 107U);
+    else if (idx < 128U) std::snprintf(out, 24, "Bass Desk %02u", idx - 119U);
+    else if (idx < 136U) std::snprintf(out, 24, "Woodwind %02u",  idx - 127U);
+    else if (idx < 144U) std::snprintf(out, 24, "FrenchHorn %u",  idx - 135U);
+    else if (idx < 152U) std::snprintf(out, 24, "Brass Desk %u",  idx - 143U);
+    else if (idx < 168U) std::snprintf(out, 24, "Choir Vox %02u", idx - 151U);
+    else if (idx < 184U) std::snprintf(out, 24, "Perc Stage %02u",idx - 167U);
+    else if (idx < 200U) std::snprintf(out, 24, "Synth Lyr %02u", idx - 183U);
+    else if (idx < 216U) std::snprintf(out, 24, "Guitar Cab %02u",idx - 199U);
+    else if (idx < 232U) std::snprintf(out, 24, "Vocal Mic %02u", idx - 215U);
+    else                 std::snprintf(out, 24, "Hall Amb %02u",  idx - 231U);
+}
+
+inline std::string demo_track_name(uint32_t idx) {
+    char buf[24]{};
+    format_demo_track_name(idx, buf);
+    return std::string(buf);
+}
+
+constexpr uint32_t kEnsembleVoices     = 32U;
+constexpr uint32_t kEnsembleLoopSec    = 8U; /* 4 bars @ 120 BPM, seamless loop */
+constexpr uint32_t kEnsembleLoopFrames = kEnsembleLoopSec * kMtTargetRate; /* 384,000 samples */
+
+/* Map any channel 0..255 to one of the 32 synthesized musical voices + Haas desk offset */
+inline void map_ensemble_channel(uint32_t ch, uint32_t &voice_out, uint32_t &delay_smp_out, float &gain_out) noexcept {
+    if (ch < 32U) {
+        voice_out     = ch;
+        delay_smp_out = 0U;
+        gain_out      = 1.0f;
+        return;
+    }
+    if (ch < 64U) {
+        static const uint8_t kMap32_63[32] = {
+            8,  9, 10, 11, 20, 21, 11, 17,
+            5,  6, 22, 13,  7, 25, 24, 25,
+            28, 29, 28, 29, 30, 31, 30, 12,
+            14, 15, 15, 30, 31, 24, 18, 19
+        };
+        voice_out     = kMap32_63[ch - 32U];
+        delay_smp_out = ((ch - 31U) * 37U) % 480U;
+        gain_out      = 0.84f;
+        return;
+    }
+    /* Symphonic / Arena channels 64..255: match instrument family with unique desk delay (2..18 ms) */
+    if (ch < 120U)      voice_out = (ch & 1U) ? 31U : 30U; /* Strings */
+    else if (ch < 128U) voice_out = 5U;                    /* Contrabass */
+    else if (ch < 152U) voice_out = (ch & 1U) ? 29U : 28U; /* Woodwinds & Brass */
+    else if (ch < 168U) voice_out = 15U;                   /* Choir */
+    else if (ch < 184U) voice_out = (ch & 1U) ? 21U : 20U; /* Percussion */
+    else if (ch < 200U) voice_out = (ch & 1U) ? 25U : 7U;  /* Synths & Keys */
+    else if (ch < 216U) voice_out = (ch & 1U) ? 23U : 6U;  /* Guitar Stacks */
+    else if (ch < 232U) voice_out = (ch & 1U) ? 15U : 14U; /* Vocal Mics */
+    else                voice_out = (ch & 1U) ? 19U : 18U; /* Hall Ambience */
+    delay_smp_out = 96U + ((ch * 73U) % 768U);
+    gain_out      = 0.72f + 0.14f * static_cast<float>((ch * 17U) & 3U) * 0.33f;
+}
+
+/* Synthesizes 32 distinct, harmonically coherent musical stems (Am9 -> Fmaj7 -> Cmaj9 -> G6 @ 120 BPM)
+ * at studio stem levels (-24..-14 dBFS), strictly ZERO 1 kHz sine tone! */
+inline void build_musical_ensemble_table(std::vector<int32_t> &table) {
+    table.assign(static_cast<size_t>(kEnsembleVoices) * kEnsembleLoopFrames, 0);
+    constexpr double kTwoPi   = 6.28318530717958647692;
+    constexpr double kInvRate = 1.0 / static_cast<double>(kMtTargetRate);
+    constexpr uint32_t kBeat  = 24000U; /* 0.500 s @ 120 BPM */
+    constexpr uint32_t kStep16= 6000U;  /* 16th note = 0.125 s */
+
+    /* 4-bar chord voicings (Hz): Am9, Fmaj7, Cmaj9, G6 */
+    static constexpr double kBassHz[4]     = { 55.000, 43.654, 65.406, 48.999 };
+    static constexpr double kChordHz[4][4] = {
+        { 220.000, 261.626, 329.628, 391.995 }, /* Am7 */
+        { 174.614, 220.000, 261.626, 329.628 }, /* Fmaj7 */
+        { 130.813, 195.998, 246.942, 293.665 }, /* Cmaj9 */
+        { 195.998, 246.942, 293.665, 329.628 }  /* G6 */
+    };
+    /* 16-step melodic motif (Hz) per bar for Lead Guitar & Vocal phrasing */
+    static constexpr double kMelodyHz[16] = {
+        440.00, 523.25, 659.25, 587.33,  523.25, 440.00, 392.00, 440.00,
+        349.23, 440.00, 523.25, 659.25,  587.33, 523.25, 493.88, 392.00
+    };
+
+    double lp_snare = 0.0, lp_hat = 0.0, hp_hat_prev = 0.0, lp_room_l = 0.0, lp_room_r = 0.0;
+    double kick_ph = 0.0, bass_ph = 0.0, mel_ph = 0.0, vox_ph = 0.0;
+
+    for (uint32_t f = 0; f < kEnsembleLoopFrames; ++f) {
+        const double t        = static_cast<double>(f) * kInvRate;
+        const uint32_t bar    = (f / (kBeat * 4U)) & 3U;
+        const uint32_t step16 = (f / kStep16) & 15U;
+        const double step_t   = static_cast<double>(f % kStep16) * kInvRate;
+        const uint32_t beat_in_bar = (f / kBeat) & 3U;
+        const double beat_t   = static_cast<double>(f % kBeat) * kInvRate;
+
+        /* Deterministic zero-DC white noise -> warm filtered percussion */
+        uint32_t rng = (f * 747796405U + 2891336453U);
+        rng = ((rng >> ((rng >> 28U) + 4U)) ^ rng) * 277803737U;
+        const double white = static_cast<double>(static_cast<int32_t>(rng ^ (rng >> 22U))) * (1.0 / 2147483648.0);
+        lp_snare += 0.22 * (white - lp_snare);
+        const double hp_in = white - hp_hat_prev;
+        hp_hat_prev = white;
+        lp_hat += 0.45 * (hp_in - lp_hat);
+
+        /* Seamless 20 ms micro-fade at loop edges (frames 0..960 and end-960..end) */
+        double loop_win = 1.0;
+        if (f < 480U) loop_win = static_cast<double>(f) / 480.0;
+        else if (f + 480U > kEnsembleLoopFrames) loop_win = static_cast<double>(kEnsembleLoopFrames - f) / 480.0;
+
+        float v[kEnsembleVoices]{};
+
+        /* 0 & 8: Kick In / Kick Out (groove on steps 0, 6, 8, 11) */
+        const bool is_kick = (step16 == 0U || step16 == 6U || step16 == 8U || step16 == 10U);
+        if (is_kick) {
+            if (f % kStep16 == 0U) kick_ph = 0.0;
+            const double kf = 50.0 + 105.0 * std::exp(-step_t * 38.0);
+            kick_ph += kTwoPi * kf * kInvRate;
+            const double kenv = std::exp(-step_t * 16.0);
+            v[0] = static_cast<float>(0.175 * kenv * std::tanh(1.4 * std::sin(kick_ph)));
+            v[8] = static_cast<float>(0.155 * std::exp(-step_t * 11.0) * std::sin(kick_ph * 0.96));
+        }
+
+        /* 1 & 9: Snare Top / Snare Bot (beats 2 & 4 + ghost note on step 15) */
+        const bool main_snare  = (beat_in_bar == 1U || beat_in_bar == 3U);
+        const bool ghost_snare = (step16 == 15U);
+        if (main_snare || ghost_snare) {
+            const double st = main_snare ? beat_t : step_t;
+            const double amp = main_snare ? 0.165 : 0.065;
+            const double body = std::exp(-st * 26.0) * (0.65 * std::sin(kTwoPi * 186.0 * st) + 0.35 * std::sin(kTwoPi * 332.0 * st));
+            const double snap = std::exp(-st * 19.0) * lp_snare;
+            v[1] = static_cast<float>(amp * (0.58 * body + 0.42 * snap));
+            v[9] = static_cast<float>(amp * (0.25 * body + 0.75 * snap));
+        }
+
+        /* 2 & 17: Hi-Hat & Ride Cymbal (16th groove with offbeat accent) */
+        {
+            const double h_amp = ((step16 & 1U) == 0U) ? 0.085 : (((step16 & 3U) == 2U) ? 0.115 : 0.050);
+            const double henv  = std::exp(-step_t * (((step16 == 14U)) ? 14.0 : 46.0));
+            const double metal = 0.65 * lp_hat + 0.35 * std::sin(kTwoPi * 3470.0 * t) * std::sin(kTwoPi * 5190.0 * t);
+            v[2]  = static_cast<float>(h_amp * henv * metal);
+            v[17] = static_cast<float>(((step16 & 1U) == 0U ? 0.075 : 0.030) * std::exp(-step_t * 12.0) *
+                                       (0.5 * lp_hat + 0.5 * std::sin(kTwoPi * 2640.0 * t)));
+        }
+
+        /* 10, 11, 16: Toms (musical fill on bar 3 steps 12..15) */
+        if (bar == 3U && step16 >= 12U) {
+            const uint32_t ti = step16 - 12U;
+            const double tf = (ti == 0U) ? 148.0 : ((ti == 1U) ? 124.0 : 92.0);
+            const double tsig = 0.16 * std::exp(-step_t * 15.0) * std::sin(kTwoPi * (tf + 35.0 * std::exp(-step_t * 28.0)) * step_t);
+            if (ti == 0U)      v[10] = static_cast<float>(tsig);
+            else if (ti == 1U) v[16] = static_cast<float>(tsig);
+            else               v[11] = static_cast<float>(tsig);
+        }
+
+        /* 3, 4, 18, 19: Stereo Overheads & Drum Room */
+        v[3] = 0.55f * (v[0] + v[1]) + 0.72f * v[2] + 0.65f * v[10] + 0.30f * v[11];
+        v[4] = 0.55f * (v[0] + v[1]) + 0.75f * v[17] + 0.30f * v[10] + 0.68f * v[11] + 0.60f * v[16];
+        lp_room_l += 0.08 * (static_cast<double>(v[3]) - lp_room_l);
+        lp_room_r += 0.08 * (static_cast<double>(v[4]) - lp_room_r);
+        v[18] = static_cast<float>(0.78 * lp_room_l);
+        v[19] = static_cast<float>(0.78 * lp_room_r);
+
+        /* 20 & 21: Latin/Studio Percussion (Conga & Shaker) */
+        if (step16 == 3U || step16 == 7U || step16 == 11U || step16 == 14U) {
+            const double cf = (step16 == 7U) ? 245.0 : 185.0;
+            v[20] = static_cast<float>(0.11 * std::exp(-step_t * 22.0) * std::sin(kTwoPi * cf * step_t));
+        }
+        v[21] = static_cast<float>(0.055 * (0.5 + 0.5 * std::sin(kTwoPi * 8.0 * t)) * lp_snare);
+
+        /* 5 & 12: Bass DI & Bass Amp (8th-note warm finger groove with fifths) */
+        {
+            const uint32_t eighth = (f / (kStep16 * 2U)) & 7U;
+            const double et = static_cast<double>(f % (kStep16 * 2U)) * kInvRate;
+            const double bf = kBassHz[bar] * ((eighth == 3U || eighth == 7U) ? 1.4983 : 1.0);
+            bass_ph += kTwoPi * bf * kInvRate;
+            const double benv = (0.35 + 0.65 * std::exp(-et * 7.5)) * (1.0 - std::exp(-et * 180.0));
+            const double bwave = 0.68 * std::sin(bass_ph) + 0.23 * std::sin(bass_ph * 2.0) + 0.09 * std::sin(bass_ph * 3.0);
+            v[5]  = static_cast<float>(0.165 * benv * bwave);
+            v[12] = static_cast<float>(0.145 * benv * std::tanh(1.6 * bwave));
+        }
+
+        /* 6, 22, 23: Rhythm Guitar & Stereo Acoustic Guitars (strummed 8th chords) */
+        {
+            const double et = static_cast<double>(f % (kStep16 * 2U)) * kInvRate;
+            const double senv = (0.25 + 0.75 * std::exp(-et * 11.0)) * (1.0 - std::exp(-et * 220.0));
+            double csum_l = 0.0, csum_r = 0.0;
+            for (int n = 0; n < 4; ++n) {
+                const double w = kTwoPi * kChordHz[bar][n] * t;
+                const double tone = 0.70 * std::sin(w) + 0.22 * std::sin(2.0 * w) + 0.08 * std::sin(3.0 * w);
+                csum_l += tone * (n & 1 ? 0.6 : 1.0);
+                csum_r += std::sin(w + 0.25 * (n + 1)) * (n & 1 ? 1.0 : 0.65);
+            }
+            v[6]  = static_cast<float>(0.042 * senv * std::tanh(1.2 * csum_l));
+            v[22] = static_cast<float>(0.038 * senv * csum_l);
+            v[23] = static_cast<float>(0.038 * senv * csum_r);
+        }
+
+        /* 7, 24, 25, 26, 27: Keys Rhodes, Grand Piano L/R, Hammond B3 L/R */
+        {
+            const double bt = static_cast<double>(f % (kBeat * 2U)) * kInvRate;
+            const double kenv = (0.45 + 0.55 * std::exp(-bt * 2.8)) * (1.0 - std::exp(-bt * 120.0));
+            const double rot  = 0.78 + 0.22 * std::sin(kTwoPi * 5.6 * t);
+            double rh = 0.0, org_l = 0.0, org_r = 0.0;
+            for (int n = 0; n < 4; ++n) {
+                const double hz = kChordHz[bar][n];
+                rh    += std::sin(kTwoPi * hz * t + 0.25 * std::sin(kTwoPi * hz * 2.0 * t) * std::exp(-bt * 6.0));
+                org_l += 0.6 * std::sin(kTwoPi * hz * t) + 0.3 * std::sin(kTwoPi * hz * 2.002 * t);
+                org_r += 0.6 * std::sin(kTwoPi * hz * 1.001 * t + 0.4) + 0.3 * std::sin(kTwoPi * hz * 1.998 * t);
+            }
+            /* Arpeggiated Grand Piano 16th notes */
+            const double arp_hz = kChordHz[bar][step16 & 3U] * ((step16 >= 8U) ? 2.0 : 1.0);
+            const double penv   = std::exp(-step_t * 10.5) * (1.0 - std::exp(-step_t * 300.0));
+            const double pnote  = penv * (0.72 * std::sin(kTwoPi * arp_hz * t) + 0.28 * std::sin(kTwoPi * arp_hz * 2.0 * t));
+            v[7]  = static_cast<float>(0.036 * kenv * rh);
+            v[24] = static_cast<float>(0.115 * pnote * ((step16 & 1U) ? 0.65 : 1.0));
+            v[25] = static_cast<float>(0.115 * pnote * ((step16 & 1U) ? 1.0 : 0.65));
+            v[26] = static_cast<float>(0.032 * rot * org_l);
+            v[27] = static_cast<float>(0.032 * rot * org_r);
+        }
+
+        /* 13, 14, 15: Lead Guitar, Lead Vocal (formant-shaped legato), Backing Vocals */
+        {
+            const uint32_t m_idx = ((bar * 4U + (step16 >> 1U)) & 15U);
+            const double m_hz = kMelodyHz[m_idx];
+            const double vib  = 1.0 + 0.0045 * std::sin(kTwoPi * 5.3 * t);
+            mel_ph += kTwoPi * m_hz * vib * kInvRate;
+            vox_ph += kTwoPi * (m_hz * 0.5) * vib * kInvRate;
+            const double nt = static_cast<double>(f % (kStep16 * 2U)) * kInvRate;
+            const double menv = (1.0 - std::exp(-nt * 90.0)) * std::exp(-nt * 3.8);
+            v[13] = static_cast<float>(0.105 * menv * std::tanh(1.5 * std::sin(mel_ph)));
+            /* Warm vocal-like formant blend (fundamental + 2nd + 3rd harmonic envelope, zero harsh sine) */
+            const double vox_env = (1.0 - std::exp(-nt * 35.0)) * (0.55 + 0.45 * std::exp(-nt * 2.2));
+            v[14] = static_cast<float>(0.115 * vox_env * (0.52 * std::sin(vox_ph) + 0.33 * std::sin(vox_ph * 2.0) + 0.15 * std::sin(vox_ph * 3.0)));
+            v[15] = static_cast<float>(0.075 * vox_env * (0.5 * std::sin(kTwoPi * kChordHz[bar][1] * vib * t) +
+                                                          0.5 * std::sin(kTwoPi * kChordHz[bar][2] * vib * t)));
+        }
+
+        /* 28, 29, 30, 31: Brass Horns L/R & Symphonic Strings L/R */
+        {
+            const double bar_t = static_cast<double>(f % (kBeat * 4U)) * kInvRate;
+            const double br_env = (bar_t < 0.75) ? ((1.0 - std::exp(-bar_t * 45.0)) * std::exp(-bar_t * 2.6)) : 0.0;
+            const double st_env = 0.65 + 0.35 * std::sin(kTwoPi * 0.25 * t);
+            double br_l = 0.0, br_r = 0.0, str_l = 0.0, str_r = 0.0;
+            for (int n = 0; n < 4; ++n) {
+                const double hz = kChordHz[bar][n];
+                br_l  += 0.55 * std::sin(kTwoPi * hz * t) + 0.45 * std::sin(kTwoPi * hz * 2.0 * t);
+                br_r  += 0.55 * std::sin(kTwoPi * hz * 1.0015 * t + 0.3) + 0.45 * std::sin(kTwoPi * hz * 2.003 * t);
+                str_l += 0.65 * std::sin(kTwoPi * hz * 2.001 * t + 0.1 * n) + 0.35 * std::sin(kTwoPi * hz * 0.999 * t);
+                str_r += 0.65 * std::sin(kTwoPi * hz * 1.999 * t + 0.5 + 0.1 * n) + 0.35 * std::sin(kTwoPi * hz * 1.002 * t);
+            }
+            v[28] = static_cast<float>(0.036 * br_env * br_l);
+            v[29] = static_cast<float>(0.036 * br_env * br_r);
+            v[30] = static_cast<float>(0.034 * st_env * str_l);
+            v[31] = static_cast<float>(0.034 * st_env * str_r);
+        }
+
+        for (uint32_t vc = 0; vc < kEnsembleVoices; ++vc) {
+            table[static_cast<size_t>(vc) * kEnsembleLoopFrames + f] =
+                float_to_i24(static_cast<float>(static_cast<double>(v[vc]) * loop_win));
+        }
+    }
 }
 
 inline bool generate_demo_session(const std::string &session_id, const std::string &title,
                                   uint32_t num_channels, uint32_t duration_sec, SessionMeta &out_meta) {
-    num_channels = std::clamp(num_channels, 2U, 64U);
+    num_channels = std::clamp(num_channels, 2U, kMtMaxCh);
     duration_sec = std::clamp(duration_sec, 4U, 120U);
     ::mkdir(kMtRootDir, 0755);
     std::string sdir = std::string(kMtRootDir) + "/" + session_id;
@@ -630,10 +899,18 @@ inline bool generate_demo_session(const std::string &session_id, const std::stri
         return false;
     }
 
+    std::vector<int32_t> ens_table;
+    build_musical_ensemble_table(ens_table);
+
+    std::vector<uint32_t> ch_voice(num_channels);
+    std::vector<uint32_t> ch_delay(num_channels);
+    std::vector<float>    ch_gain(num_channels);
+    for (uint32_t c = 0; c < num_channels; ++c) {
+        map_ensemble_channel(c, ch_voice[c], ch_delay[c], ch_gain[c]);
+    }
+
     constexpr uint32_t kChunk = 2048U;
     std::vector<uint8_t> out_bytes(static_cast<size_t>(kChunk) * num_channels * 3U);
-    const double two_pi = 6.28318530717958647692;
-    const uint32_t beat_smp = 24000U; /* 120 BPM @ 48 kHz = 0.5 s per beat */
 
     uint64_t done = 0;
     while (done < total_frames) {
@@ -641,50 +918,12 @@ inline bool generate_demo_session(const std::string &session_id, const std::stri
         uint8_t *dst = out_bytes.data();
         for (uint32_t i = 0; i < n; ++i) {
             const uint64_t f = done + i;
-            const double t   = static_cast<double>(f) / static_cast<double>(kMtTargetRate);
-            const uint32_t b_idx = static_cast<uint32_t>((f / beat_smp) & 3U);
-            const double b_t = static_cast<double>(f % beat_smp) / static_cast<double>(kMtTargetRate);
-            const double eighth_t = static_cast<double>(f % (beat_smp / 2U)) / static_cast<double>(kMtTargetRate);
-
             for (uint32_t c = 0; c < num_channels; ++c) {
-                double s = 0.0;
-                if (c == 0U || c == 1U) { /* Kick In / Out on beats 0 & 2 */
-                    if (b_idx == 0U || b_idx == 2U) {
-                        double env = std::exp(-b_t * (c == 0U ? 18.0 : 12.0));
-                        double freq = 52.0 + 110.0 * std::exp(-b_t * 32.0);
-                        s = 0.45 * env * std::sin(two_pi * freq * b_t);
-                    }
-                } else if (c == 2U || c == 3U) { /* Snare Top / Bot on beats 1 & 3 */
-                    if (b_idx == 1U || b_idx == 3U) {
-                        double env = std::exp(-b_t * 22.0);
-                        uint32_t h = static_cast<uint32_t>((f * 2654435761ULL) ^ (c * 1013904223ULL));
-                        double nz = (static_cast<double>(static_cast<int32_t>(h)) / 2147483648.0);
-                        s = 0.35 * env * (0.55 * std::sin(two_pi * 195.0 * b_t) + 0.45 * nz);
-                    }
-                } else if (c == 4U || c == 29U) { /* HiHat / Perc on 8th notes */
-                    double env = std::exp(-eighth_t * 48.0);
-                    uint32_t h = static_cast<uint32_t>((f * 1664525ULL + 1013904223ULL) ^ (c * 374761393ULL));
-                    double nz = (static_cast<double>(static_cast<int32_t>(h)) / 2147483648.0);
-                    s = 0.22 * env * nz;
-                } else if (c == 30U) { /* Click track */
-                    if (b_t < 0.015) {
-                        double fclk = (b_idx == 0U) ? 1600.0 : 1000.0;
-                        s = 0.25 * std::exp(-b_t * 140.0) * std::sin(two_pi * fclk * b_t);
-                    }
-                } else if (c == 31U) { /* PhaseSync: exact stationary 1 kHz @ -18 dBFS */
-                    s = 0.17782794 * std::sin(two_pi * 1000.0 * t);
-                } else {
-                    /* Coherent harmonic musical stems (Am7 / Fmaj7 / C / G progression) */
-                    static const double kRoots[4] = {110.0, 87.307, 130.813, 97.999};
-                    uint32_t bar = static_cast<uint32_t>((f / (beat_smp * 4U)) & 3U);
-                    double base_f = kRoots[bar] * (1.0 + 0.25 * static_cast<double>((c % 7U)));
-                    if (c >= 12U && c <= 14U) base_f = kRoots[bar] * (c == 14U ? 0.5 : 1.0); /* Bass/Sub */
-                    double phase_pan = (c & 1U) ? 0.35 : 0.0;
-                    double env = 0.65 + 0.35 * std::sin(two_pi * 0.5 * t + 0.17 * static_cast<double>(c));
-                    s = 0.16 * env * (0.72 * std::sin(two_pi * base_f * t + phase_pan) +
-                                      0.28 * std::sin(two_pi * base_f * 2.0 * t + phase_pan));
-                }
-                int32_t v = float_to_i24(static_cast<float>(s));
+                const uint32_t lf = static_cast<uint32_t>((f + ch_delay[c]) % kEnsembleLoopFrames);
+                const int32_t raw = ens_table[static_cast<size_t>(ch_voice[c]) * kEnsembleLoopFrames + lf];
+                const int32_t v   = (ch_gain[c] >= 0.999f)
+                    ? raw
+                    : clamp_i24(static_cast<int64_t>(std::lrintf(static_cast<float>(raw) * ch_gain[c])));
                 dst[0] = static_cast<uint8_t>(v & 0xFF);
                 dst[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
                 dst[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
@@ -702,7 +941,7 @@ inline bool generate_demo_session(const std::string &session_id, const std::stri
 
     out_meta = SessionMeta{};
     out_meta.id           = session_id;
-    out_meta.title        = title.empty() ? ("Demo Band " + std::to_string(num_channels) + "ch") : title;
+    out_meta.title        = title.empty() ? ("Музичний ансамбль " + std::to_string(num_channels) + " кан.") : title;
     out_meta.linear_path  = lin_path;
     out_meta.source_type  = "demo";
     out_meta.channels     = num_channels;
@@ -1053,12 +1292,22 @@ public:
     }
 
     /* Called from RT thread (CPU 4-9) when chrono_remoted sends CHRONO_CMD_MT_LOAD */
-    void request_load_from_req_file(uint8_t mode, uint8_t pin_to_ram, uint16_t lan_offset, uint8_t loop_en) noexcept {
+    void request_load_from_req_file(uint8_t mode, uint8_t pin_to_ram, uint16_t lan_offset, uint8_t loop_en, bool auto_play = false) noexcept {
         req_mode_.store(mode, std::memory_order_relaxed);
         req_pin_.store(pin_to_ram, std::memory_order_relaxed);
         req_lan_off_.store(lan_offset, std::memory_order_relaxed);
         req_loop_.store(loop_en, std::memory_order_relaxed);
+        req_autoplay_.store(auto_play ? 1U : 0U, std::memory_order_relaxed);
         load_seq_.fetch_add(1U, std::memory_order_release);
+    }
+
+    /* Instant Zero-Disk-Wait Built-in Musical Ensemble (8..256 ch, default 64 ch, rt_alloc == 0 on RT cores!) */
+    void request_builtin_ensemble(uint16_t num_ch, uint8_t mode, uint8_t loop_en, bool auto_play) noexcept {
+        req_builtin_ch_.store(static_cast<uint16_t>(std::clamp<uint32_t>(num_ch, 1U, kMtMaxCh)), std::memory_order_relaxed);
+        req_mode_.store(mode, std::memory_order_relaxed);
+        req_loop_.store(loop_en ? 1U : 0U, std::memory_order_relaxed);
+        req_autoplay_.store(auto_play ? 1U : 0U, std::memory_order_relaxed);
+        builtin_seq_.fetch_add(1U, std::memory_order_release);
     }
 
     /* Called from RT thread (CPU 4-9) when chrono_remoted sends CHRONO_CMD_MT_JOB */
@@ -1304,6 +1553,7 @@ private:
         probe.close();
 
         if (xfs_fd_ >= 0) { ::close(xfs_fd_); xfs_fd_ = -1; }
+        builtin_active_ = false;
         ram_pcm_.clear();
         ram_pcm_.shrink_to_fit();
         ram_bytes_.store(0ULL, std::memory_order_relaxed);
@@ -1363,12 +1613,77 @@ private:
         lan_offset_.store(req_lan_off_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         underruns_.store(0U, std::memory_order_relaxed);
 
-        /* Reset ring cursors cleanly before entering STOPPED/ready state */
+        /* Reset ring cursors cleanly before entering ready/playing state */
         const uint64_t r = ring_r_.load(std::memory_order_acquire);
         ring_w_.store(r, std::memory_order_release);
         next_boundary_flag_ = 1U;
-        state_.store(MT_STOPPED, std::memory_order_release);
+        if (req_autoplay_.exchange(0U, std::memory_order_acq_rel) != 0U) {
+            state_.store(MT_PLAYING, std::memory_order_release);
+            fade_dir_.store(1, std::memory_order_relaxed);
+        } else {
+            state_.store(MT_STOPPED, std::memory_order_release);
+        }
         return true;
+    }
+
+    void activate_builtin_ensemble_on_cpu11() {
+        state_.store(MT_LOADING, std::memory_order_release);
+        if (xfs_fd_ >= 0) { ::close(xfs_fd_); xfs_fd_ = -1; }
+        ram_pcm_.clear();
+
+        if (ensemble_table_.empty()) {
+            build_musical_ensemble_table(ensemble_table_);
+            for (uint32_t c = 0; c < kMtMaxCh; ++c) {
+                map_ensemble_channel(c, ens_ch_voice_[c], ens_ch_delay_[c], ens_ch_gain_[c]);
+            }
+        }
+
+        const uint16_t nch = std::clamp<uint16_t>(req_builtin_ch_.load(std::memory_order_relaxed), 1U, kMtMaxCh);
+        builtin_active_    = true;
+        cur_wi_            = WavInfo{};
+        cur_wi_.format_tag = 1U;
+        cur_wi_.channels   = nch;
+        cur_wi_.sample_rate= kMtTargetRate;
+        cur_wi_.bits_per_smp = 24U;
+        cur_wi_.block_align  = static_cast<uint16_t>(nch * 3U);
+        cur_wi_.total_frames = kEnsembleLoopFrames;
+        cur_wi_.data_bytes   = static_cast<uint64_t>(kEnsembleLoopFrames) * cur_wi_.block_align;
+
+        const bool keep_pos = (read_frame_ > 0ULL && read_frame_ < kEnsembleLoopFrames);
+        if (!keep_pos) read_frame_ = 0ULL;
+        buf_start_fr_ = 0ULL;
+        buf_valid_fr_ = 0ULL;
+
+        for (uint32_t c = 0; c < kMtMaxCh; ++c) {
+            std::memset(track_names_[c].data(), 0, 24);
+            format_demo_track_name(c, track_names_[c].data());
+        }
+        names_gen_.fetch_add(1U, std::memory_order_release);
+
+        std::snprintf(session_id_buf_.data(), session_id_buf_.size(), "builtin_ensemble");
+        std::snprintf(title_buf_.data(), title_buf_.size(), "Музичний ансамбль (%u кан.)", static_cast<unsigned>(nch));
+
+        ram_bytes_.store(ensemble_table_.size() * sizeof(int32_t), std::memory_order_relaxed);
+        channels_.store(nch, std::memory_order_release);
+        total_frames_.store(kEnsembleLoopFrames, std::memory_order_release);
+        if (!keep_pos) pos_frame_.store(0ULL, std::memory_order_relaxed);
+        loop_a_.store(0ULL, std::memory_order_relaxed);
+        loop_b_.store(kEnsembleLoopFrames, std::memory_order_relaxed);
+        loop_en_.store(req_loop_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        pin_to_ram_.store(1U, std::memory_order_relaxed);
+        mode_.store(req_mode_.load(std::memory_order_relaxed), std::memory_order_release);
+        lan_offset_.store(0U, std::memory_order_relaxed);
+        underruns_.store(0U, std::memory_order_relaxed);
+
+        const uint64_t r = ring_r_.load(std::memory_order_acquire);
+        ring_w_.store(r, std::memory_order_release);
+        next_boundary_flag_ = 1U;
+        if (req_autoplay_.exchange(0U, std::memory_order_acq_rel) != 0U) {
+            state_.store(MT_PLAYING, std::memory_order_release);
+            fade_dir_.store(1, std::memory_order_relaxed);
+        } else {
+            state_.store(MT_STOPPED, std::memory_order_release);
+        }
     }
 
     void fill_block_from_source(MtRingBlock &blk, uint64_t frame_pos, uint16_t flags) {
@@ -1381,6 +1696,29 @@ private:
 
         const uint64_t avail_tot = (frame_pos < cur_wi_.total_frames) ? (cur_wi_.total_frames - frame_pos) : 0ULL;
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(kMtBlockSamples, avail_tot));
+
+        if (builtin_active_ && !ensemble_table_.empty()) {
+            for (uint32_t c = 0; c < nch; ++c) {
+                const int32_t *vsrc = ensemble_table_.data() + static_cast<size_t>(ens_ch_voice_[c]) * kEnsembleLoopFrames;
+                const uint32_t dly  = ens_ch_delay_[c];
+                const float    gn   = ens_ch_gain_[c];
+                int32_t *cdst       = &blk.pcm[c * kMtBlockSamples];
+                if (gn >= 0.999f) {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        cdst[i] = vsrc[(frame_pos + i + dly) % kEnsembleLoopFrames];
+                    }
+                } else {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const int32_t raw = vsrc[(frame_pos + i + dly) % kEnsembleLoopFrames];
+                        cdst[i] = clamp_i24(static_cast<int64_t>(std::lrintf(static_cast<float>(raw) * gn)));
+                    }
+                }
+                if (n < kMtBlockSamples) {
+                    std::memset(&cdst[n], 0, sizeof(int32_t) * (kMtBlockSamples - n));
+                }
+            }
+            return;
+        }
 
         const uint8_t *src = nullptr;
         if (!ram_pcm_.empty()) {
@@ -1426,9 +1764,10 @@ private:
 
     void worker_main() {
         pin_cpu11();
-        uint32_t seen_load = 0;
-        uint32_t seen_seek = 0;
-        uint32_t seen_job  = 0;
+        uint32_t seen_load    = 0;
+        uint32_t seen_builtin = 0;
+        uint32_t seen_seek    = 0;
+        uint32_t seen_job     = 0;
 
         while (!stop_req_.load(std::memory_order_acquire)) {
             /* 1. Handle CPU-11 ingest / finalize / demo-gen / vault-import jobs */
@@ -1436,6 +1775,14 @@ private:
             if (jid != seen_job) {
                 seen_job = jid;
                 process_ingest_job(jid);
+            }
+
+            /* 1b. Handle instant zero-disk-wait Builtin Musical Ensemble activation (8..256 ch) */
+            const uint32_t bs = builtin_seq_.load(std::memory_order_acquire);
+            if (bs != seen_builtin) {
+                seen_builtin = bs;
+                activate_builtin_ensemble_on_cpu11();
+                seen_seek = seek_seq_.load(std::memory_order_acquire);
             }
 
             /* 2. Handle session load requests */
@@ -1515,6 +1862,11 @@ private:
     uint64_t             buf_start_fr_ = 0;
     uint64_t             buf_valid_fr_ = 0;
     uint16_t             next_boundary_flag_ = 0;
+    bool                 builtin_active_     = false;
+    std::vector<int32_t> ensemble_table_;
+    std::array<uint32_t, kMtMaxCh> ens_ch_voice_{};
+    std::array<uint32_t, kMtMaxCh> ens_ch_delay_{};
+    std::array<float, kMtMaxCh>    ens_ch_gain_{};
     std::vector<uint8_t> stream_buf_;
     std::vector<uint8_t> ram_pcm_;
 
@@ -1537,6 +1889,9 @@ private:
     std::atomic<uint64_t> ram_bytes_{0};
 
     std::atomic<uint32_t> load_seq_{0};
+    std::atomic<uint32_t> builtin_seq_{0};
+    std::atomic<uint16_t> req_builtin_ch_{64};
+    std::atomic<uint8_t>  req_autoplay_{0};
     std::atomic<uint8_t>  req_mode_{MT_MODE_VIRTUAL_SOUNDCHECK};
     std::atomic<uint8_t>  req_pin_{0};
     std::atomic<uint16_t> req_lan_off_{0};

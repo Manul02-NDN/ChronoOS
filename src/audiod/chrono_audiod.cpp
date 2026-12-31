@@ -170,6 +170,22 @@ struct alignas(64) RtJitterTracker {
     uint64_t total_samples = 0;
     uint32_t bins[256]{};
 
+    inline void reset() noexcept {
+        min_ns  = 0xFFFFFFFFU;
+        max_ns  = 0U;
+        sum_ns  = 0ULL;
+        samples = 0ULL;
+        std::memset(bins, 0, sizeof(bins));
+    }
+
+    inline static void clear_cell(ChronoRtJitterCell &cell, uint64_t now_ns) noexcept {
+        cell.min_ns.store(0U, std::memory_order_relaxed);
+        cell.avg_ns.store(0U, std::memory_order_relaxed);
+        cell.p99_ns.store(0U, std::memory_order_relaxed);
+        cell.max_ns.store(0U, std::memory_order_relaxed);
+        cell.updated_mono_ns.store(now_ns, std::memory_order_release);
+    }
+
     inline void record_ns(uint32_t ns) noexcept {
         if (warmup < 256U) { ++warmup; return; }
         if (ns < min_ns) min_ns = ns;
@@ -469,6 +485,7 @@ struct RecBlock {
 
 struct ClnkDiscoveredPeer {
     bool     valid    = false;
+    uint8_t  rx_mode  = 0U;
     uint32_t ip_be    = 0;
     uint16_t rx_port  = CHRONO_PORT_SPLIT_TX_A;
     uint64_t seen_ns  = 0;
@@ -516,6 +533,10 @@ public:
             audio_state_.adc_clip_alert[c]          = 0;
         }
         audio_state_.stage_pa_peak_x10[0] = -1200;
+        audio_state_.quick_air_active     = 0U;
+        audio_state_.quick_air_source     = 1U;
+        audio_state_.quick_air_channels   = 64U;
+        std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label), "Очікування пуску");
         audio_state_.stage_pa_peak_x10[1] = -1200;
         audio_state_.stage_pa_rms_x10[0]  = -1200;
         audio_state_.stage_pa_rms_x10[1]  = -1200;
@@ -1573,6 +1594,95 @@ private:
                     manifest_dirty_.store(true, std::memory_order_release);
                     break;
                 }
+                case CHRONO_CMD_RESET_RT_JITTER: {
+                    rt_jitter_reset_gen_.fetch_add(1U, std::memory_order_acq_rel);
+                    if (bus_) {
+                        const uint64_t tnow = mono_ns();
+                        for (uint32_t c = 0; c < CHRONO_MAX_CORES; ++c) {
+                            RtJitterTracker::clear_cell(bus_->rt_jitter[c], tnow);
+                        }
+                    }
+                    reset_dsp_proc_max_.store(true, std::memory_order_release);
+                    break;
+                }
+                case CHRONO_CMD_QUICK_AIR_CTL: {
+                    const bool     qa_on   = (cmd.param_u32[0] != 0U);
+                    const uint8_t  qa_src  = static_cast<uint8_t>(std::min<uint32_t>(cmd.param_u32[1], 2U));
+                    const uint16_t qa_ch   = static_cast<uint16_t>(std::clamp<uint32_t>(cmd.param_u32[2] ? cmd.param_u32[2] : 64U, 1U, kNumChannels));
+                    const uint8_t  qa_loop = (cmd.param_u32[3] != 0U) ? 1U : 0U;
+
+                    if (qa_on) {
+                        /* Ensure clean 1:1 split feed for 0..qa_ch-1 (zero manual 512x512 matrix patching needed!) */
+                        test_source_mode_.store(0U, std::memory_order_relaxed);
+                        audio_state_.test_source_mode = 0U;
+                        test_active_ch_.store(kNumChannels, std::memory_order_relaxed);
+                        split_tx_ch_.store(qa_ch, std::memory_order_release);
+                        audio_state_.active_audio_ch       = qa_ch;
+                        audio_state_.split_active_channels = qa_ch;
+
+                        bool matrix_changed = false;
+                        for (uint32_t d = 0; d < qa_ch; ++d) {
+                            if (matrix_src_[d] != static_cast<uint16_t>(d) || matrix_gain_x10_[d] != 0) {
+                                matrix_prev_src_[d] = matrix_src_[d];
+                                matrix_src_[d]      = static_cast<uint16_t>(d);
+                                matrix_gain_x10_[d] = 0;
+                                matrix_changed      = true;
+                            }
+                            const uint32_t tx_d = kNumChannels + d;
+                            if (matrix_src_[tx_d] != static_cast<uint16_t>(d) || matrix_gain_x10_[tx_d] != 0) {
+                                matrix_prev_src_[tx_d] = matrix_src_[tx_d];
+                                matrix_src_[tx_d]      = static_cast<uint16_t>(d);
+                                matrix_gain_x10_[tx_d] = 0;
+                                matrix_changed         = true;
+                            }
+                        }
+                        if (matrix_changed) rebuild_sparse_matrix_rcu();
+
+                        if (qa_src == 0U) {
+                            /* Physical Console / ALSA Audio Interface live inputs */
+                            mt_player_.handle_transport_rt(0U, 0U, 0U, 0U, 0);
+                            mt_player_.handle_transport_rt(6U, chrono::mt::MT_MODE_OFF, 0U, 2U, 0);
+                            std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label),
+                                          "Пульт ALSA • %u кан.", static_cast<unsigned>(qa_ch));
+                        } else if (qa_src == 1U) {
+                            /* Instant Built-in Musical Ensemble Multitrack (0 disk wait, rt_alloc == 0) */
+                            mt_player_.request_builtin_ensemble(qa_ch, chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK, qa_loop, /*auto_play=*/true);
+                            std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label),
+                                          "Мультитрек • %u кан.", static_cast<unsigned>(qa_ch));
+                        } else {
+                            /* Uploaded WAV/RF64 Session or Vault Concert */
+                            mt_player_.request_load_from_req_file(chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK, 1U, 0U, qa_loop, /*auto_play=*/true);
+                            std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label),
+                                          "Сесія мультитреку • %u кан.", static_cast<unsigned>(qa_ch));
+                        }
+
+                        quick_air_active_.store(true, std::memory_order_release);
+                        quick_air_source_.store(qa_src, std::memory_order_relaxed);
+                        quick_air_channels_.store(qa_ch, std::memory_order_relaxed);
+                        audio_state_.quick_air_active   = 1U;
+                        audio_state_.quick_air_source   = qa_src;
+                        audio_state_.quick_air_channels = qa_ch;
+                        split_tx_enabled_.store(true, std::memory_order_release);
+                        audio_state_.split_tx_enabled   = 1U;
+                        audio_state_.hub_state          = CHRONO_HUB_LOCKED_STREAMING;
+                        tx_session_id_.fetch_add(1U, std::memory_order_acq_rel);
+                        audio_state_.manifest_revision++;
+                        manifest_dirty_.store(true, std::memory_order_release);
+                    } else {
+                        quick_air_active_.store(false, std::memory_order_release);
+                        audio_state_.quick_air_active = 0U;
+                        std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label), "Очікування пуску");
+                        mt_player_.handle_transport_rt(2U, 0U, 0U, 0U, 0); /* Smooth clickless pause */
+                        if (!split_manual_pin_.load(std::memory_order_relaxed)) {
+                            split_tx_enabled_.store(false, std::memory_order_release);
+                            audio_state_.split_tx_enabled = 0U;
+                            audio_state_.hub_state        = CHRONO_HUB_STANDBY;
+                        }
+                        audio_state_.manifest_revision++;
+                        manifest_dirty_.store(true, std::memory_order_release);
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -1613,6 +1723,7 @@ private:
         const int core_id = chrono::profile::pick_core(sys_profile_.cores_rt_audio, 5U, 9);
         pin_thread(core_id, SCHED_FIFO, 92);
         RtJitterTracker jit{};
+        uint32_t seen_jreset = rt_jitter_reset_gen_.load(std::memory_order_acquire);
         struct timespec next{};
         ::clock_gettime(CLOCK_MONOTONIC, &next);
         uint64_t ticks = 0;
@@ -1624,6 +1735,11 @@ private:
             }
             if (g_stop.load(std::memory_order_acquire) || g_shutdown_req.load(std::memory_order_acquire)) break;
             const uint64_t tw = mono_ns();
+            const uint32_t cur_jr = rt_jitter_reset_gen_.load(std::memory_order_acquire);
+            if (cur_jr != seen_jreset) {
+                seen_jreset = cur_jr;
+                jit.reset();
+            }
             const uint64_t target = static_cast<uint64_t>(next.tv_sec) * 1000000000ULL + static_cast<uint64_t>(next.tv_nsec);
             if (tw > target + 2000000ULL) {
                 ::clock_gettime(CLOCK_MONOTONIC, &next);
@@ -1644,6 +1760,7 @@ private:
         const uint32_t ch_end   = ch_begin + (kStageDspCh / kDspWorkers);
         uint32_t seen_epoch = 0;
         RtJitterTracker jit{};
+        uint32_t seen_jreset = rt_jitter_reset_gen_.load(std::memory_order_acquire);
 
         auto &bell = dsp_bells_[worker_id];
         while (!g_stop.load(std::memory_order_acquire)) {
@@ -1656,6 +1773,11 @@ private:
             if (g_stop.load(std::memory_order_acquire)) break;
 
             const uint64_t tw = mono_ns();
+            const uint32_t cur_jr = rt_jitter_reset_gen_.load(std::memory_order_acquire);
+            if (cur_jr != seen_jreset) {
+                seen_jreset = cur_jr;
+                jit.reset();
+            }
             const uint64_t td = bell.dispatch_ns.load(std::memory_order_acquire);
             if (tw >= td && td > 0ULL) {
                 jit.record_ns(static_cast<uint32_t>(std::min<uint64_t>(tw - td, 0xFFFFFFFFULL)));
@@ -1739,6 +1861,7 @@ private:
         uint8_t amx_grp[kStageDspCh];
         float amx_wt[kStageDspCh];
         RtJitterTracker jit_core4{};
+        uint32_t seen_jreset4    = rt_jitter_reset_gen_.load(std::memory_order_acquire);
         bool     fading_out      = false;
         bool     exit_after_fade = false;
         uint32_t fade_smp_done   = 0;
@@ -1753,6 +1876,14 @@ private:
             if (g_stop.load(std::memory_order_acquire)) break;
 
             const uint64_t t_start = mono_ns();
+            const uint32_t cur_jr4 = rt_jitter_reset_gen_.load(std::memory_order_acquire);
+            if (cur_jr4 != seen_jreset4) {
+                seen_jreset4 = cur_jr4;
+                jit_core4.reset();
+            }
+            if (reset_dsp_proc_max_.exchange(false, std::memory_order_acq_rel)) {
+                proc_max_us = 0U;
+            }
             const uint64_t target_ns = static_cast<uint64_t>(next.tv_sec) * 1000000000ULL + static_cast<uint64_t>(next.tv_nsec);
             if (t_start > target_ns + 2000000ULL) {
                 /* Resync periodic timer phase so a transient overrun never cascades into continuous non-sleeping catch-up */
@@ -2506,7 +2637,28 @@ private:
                 audio_state_.split_tx_packets       = split_tx_packets_.load(std::memory_order_relaxed);
                 audio_state_.split_tx_bytes         = split_tx_bytes_.load(std::memory_order_relaxed);
                 audio_state_.split_tx_frames        = split_tx_frames_.load(std::memory_order_relaxed);
-                audio_state_.split_active_channels  = act_ch;
+                audio_state_.split_active_channels  = quick_air_active_.load(std::memory_order_relaxed)
+                                                          ? quick_air_channels_.load(std::memory_order_relaxed)
+                                                          : act_ch;
+                audio_state_.quick_air_subscribers  = active_sub_count_.load(std::memory_order_relaxed);
+                if (quick_air_active_.load(std::memory_order_relaxed) &&
+                    quick_air_source_.load(std::memory_order_relaxed) == 2U &&
+                    audio_state_.mt_channels > 0U &&
+                    audio_state_.mt_channels != quick_air_channels_.load(std::memory_order_relaxed)) {
+                    /* Auto-adopt loaded multitrack session's real channel count when session finishes loading! */
+                    const uint16_t loaded_ch = std::clamp<uint16_t>(audio_state_.mt_channels, 1U, kNumChannels);
+                    quick_air_channels_.store(loaded_ch, std::memory_order_relaxed);
+                    split_tx_ch_.store(loaded_ch, std::memory_order_release);
+                    audio_state_.quick_air_channels    = loaded_ch;
+                    audio_state_.active_audio_ch       = loaded_ch;
+                    audio_state_.split_active_channels = loaded_ch;
+                    std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label),
+                                  "%.*s • %u кан.",
+                                  static_cast<int>(audio_state_.mt_title[0] ? 38 : 16),
+                                  audio_state_.mt_title[0] ? audio_state_.mt_title : "Мультитрек",
+                                  static_cast<unsigned>(loaded_ch));
+                    tx_session_id_.fetch_add(1U, std::memory_order_acq_rel);
+                }
                 audio_state_.pfl_src_type           = cur_pfl_type;
                 audio_state_.pfl_src_idx            = cur_pfl_idx;
                 audio_state_.pfl_profile            = pfl_profile_.load(std::memory_order_relaxed);
@@ -2747,6 +2899,70 @@ private:
             return CHRONO_PORT_SPLIT_TX_A;
         };
 
+        uint16_t configured_split_ch = kNumChannels;
+        auto send_clnk_session_to = [&](ulac::net::UdpEngine &eng, uint32_t ip_be, uint16_t port_host, uint16_t ch_cnt) noexcept {
+            if (ip_be == 0U || port_host == 0U) return;
+            const uint32_t sm = test_source_mode_.load(std::memory_order_relaxed);
+            chrono::tandem::clnk::Session rep_s{};
+            rep_s.channels    = ch_cnt;
+            rep_s.frame_size  = kBlockSamples;
+            rep_s.sample_rate = kSampleRate;
+            rep_s.profile     = ULAC_PROFILE_L0;
+            rep_s.fec         = 1U;
+            rep_s.transport   = 0U;
+            rep_s.test_signal = (sm == 3U) ? 2U : 0U;
+            rep_s.verify_ok   = (sm == 3U) ? 1U : 0U;
+            rep_s.bit_depth   = 24U;
+            rep_s.stream_id   = kSplitStreamId;
+            rep_s.session_id  = tx_session_id_.load(std::memory_order_relaxed);
+            rep_s.seq_base    = 0ULL;
+            uint8_t sbuf[36];
+            chrono::tandem::clnk::write_session(rep_s, sbuf);
+            ulac::net::TxIov siov{sbuf, 36U, nullptr, 0U};
+            (void)eng.send_batch_iov(ulac::net::UdpDest{ip_be, htons(port_host), true}, &siov, 1U);
+        };
+
+        auto upsert_split_subscriber = [&](ulac::net::UdpEngine &eng, uint32_t ip_be, uint16_t port_host, uint64_t now_t) noexcept {
+            if (ip_be == 0U || port_host == 0U) return;
+            int found = -1;
+            int free_slot = -1;
+            int oldest = 0;
+            uint64_t oldest_ns = UINT64_MAX;
+            for (int si = 0; si < 8; ++si) {
+                if (split_subs_[si].active && split_subs_[si].ip_be == ip_be && split_subs_[si].port == port_host) {
+                    found = si;
+                    break;
+                }
+                if (!split_subs_[si].active && free_slot < 0) free_slot = si;
+                if (split_subs_[si].last_seen_ns < oldest_ns) {
+                    oldest_ns = split_subs_[si].last_seen_ns;
+                    oldest = si;
+                }
+            }
+            const bool is_new = (found < 0);
+            const int idx = (found >= 0) ? found : ((free_slot >= 0) ? free_slot : oldest);
+            split_subs_[idx].active       = true;
+            split_subs_[idx].ip_be        = ip_be;
+            split_subs_[idx].port         = port_host;
+            split_subs_[idx].last_seen_ns = now_t;
+
+            if (!split_manual_pin_.load(std::memory_order_relaxed)) {
+                split_dest_ip_be_.store(ip_be, std::memory_order_relaxed);
+                split_dest_port_.store(port_host, std::memory_order_relaxed);
+                struct in_addr ina{};
+                ina.s_addr = ip_be;
+                ::inet_ntop(AF_INET, &ina, audio_state_.split_dest_ip, sizeof(audio_state_.split_dest_ip));
+                audio_state_.split_dest_port = port_host;
+            }
+            if (is_new && (quick_air_active_.load(std::memory_order_acquire) || split_tx_enabled_.load(std::memory_order_acquire))) {
+                const uint16_t cur_ch = quick_air_active_.load(std::memory_order_acquire)
+                    ? split_tx_ch_.load(std::memory_order_acquire)
+                    : static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
+                send_clnk_session_to(eng, ip_be, port_host, cur_ch);
+                manifest_dirty_.store(true, std::memory_order_release);
+            }
+        };
+
         auto ingest_udp_engine = [&](ulac::net::UdpEngine &eng, bool is_path_b, bool is_primary_50210) noexcept {
             for (;;) {
                 const uint32_t nr = eng.recv_batch(rx_dgs, 64U, rx_batch_buf.data(), 1536U);
@@ -2768,6 +2984,10 @@ private:
                                 ulac::net::serialize_ptp_packet(ptp, rep);
                                 ulac::net::TxIov piov{rep, static_cast<uint16_t>(sizeof(rep)), nullptr, 0U};
                                 (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, htons(rx_dgs[i].src_port), true}, &piov, 1U);
+                                /* Auto-subscribe active CrossLink RX client probing Xeon on :50210! */
+                                if (quick_air_active_.load(std::memory_order_acquire) || !split_manual_pin_.load(std::memory_order_relaxed)) {
+                                    upsert_split_subscriber(eng, rx_dgs[i].src_ip, rx_dgs[i].src_port, static_cast<uint64_t>(tns));
+                                }
                             }
                             continue;
                         }
@@ -2786,33 +3006,20 @@ private:
                                     reset_rx_stream(cs.stream_id, cs.session_id, cs.seq_base, want_verify);
                                 }
                                 /* Auto-lock symmetric Split TX back to CrossLink client if not manually pinned elsewhere! */
+                                const uint16_t peer_rx_pt = lookup_peer_rx_port(rx_dgs[i].src_ip);
+                                upsert_split_subscriber(eng, rx_dgs[i].src_ip, peer_rx_pt, static_cast<uint64_t>(tns));
                                 if (!split_manual_pin_.load(std::memory_order_relaxed) ||
                                     !split_tx_enabled_.load(std::memory_order_relaxed)) {
-                                    const uint16_t peer_rx_pt = lookup_peer_rx_port(rx_dgs[i].src_ip);
                                     const bool was_off = !split_tx_enabled_.load(std::memory_order_relaxed);
                                     split_dest_ip_be_.store(rx_dgs[i].src_ip, std::memory_order_relaxed);
                                     split_dest_port_.store(peer_rx_pt, std::memory_order_relaxed);
                                     if (was_off) {
                                         /* Drop stale ring backlog & emit immediate CLNK v2 SESSION before Frame 0 media! */
                                         split_r_.store(split_w_.load(std::memory_order_acquire), std::memory_order_release);
-                                        const uint32_t sm = test_source_mode_.load(std::memory_order_relaxed);
-                                        chrono::tandem::clnk::Session rep_s{};
-                                        rep_s.channels    = static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
-                                        rep_s.frame_size  = kBlockSamples;
-                                        rep_s.sample_rate = kSampleRate;
-                                        rep_s.profile     = ULAC_PROFILE_L0;
-                                        rep_s.fec         = 1U;
-                                        rep_s.transport   = 0U;
-                                        rep_s.test_signal = (sm == 3U) ? 2U : 0U;
-                                        rep_s.verify_ok   = (sm == 3U) ? 1U : 0U;
-                                        rep_s.bit_depth   = 24U;
-                                        rep_s.stream_id   = kSplitStreamId;
-                                        rep_s.session_id  = tx_session_id_.load(std::memory_order_relaxed);
-                                        rep_s.seq_base    = 0ULL;
-                                        uint8_t sbuf[36];
-                                        chrono::tandem::clnk::write_session(rep_s, sbuf);
-                                        ulac::net::TxIov siov{sbuf, 36U, nullptr, 0U};
-                                        (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, htons(peer_rx_pt), true}, &siov, 1U);
+                                        const uint16_t cur_ch = quick_air_active_.load(std::memory_order_acquire)
+                                            ? split_tx_ch_.load(std::memory_order_acquire)
+                                            : static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
+                                        send_clnk_session_to(eng, rx_dgs[i].src_ip, peer_rx_pt, cur_ch);
                                         last_clnk_sess_ns = static_cast<uint64_t>(tns);
                                     }
                                     split_tx_enabled_.store(true, std::memory_order_release);
@@ -2824,13 +3031,20 @@ private:
                                     audio_state_.hub_state        = CHRONO_HUB_LOCKED_STREAMING;
                                 }
                             } else if (chrono::tandem::clnk::read_bye(d, len, bye_sid)) {
+                                for (auto &sb : split_subs_) {
+                                    if (sb.active && sb.ip_be == rx_dgs[i].src_ip &&
+                                        (sb.port == rx_dgs[i].src_port || sb.port == lookup_peer_rx_port(rx_dgs[i].src_ip))) {
+                                        sb.active = false;
+                                    }
+                                }
                                 if (rx_session_id == bye_sid) {
                                     clnk_session_active_.store(0U, std::memory_order_relaxed);
                                     rx_started = false;
                                     rx_dac_on  = false;
                                     rx_in_gap  = false;
                                     aoip_rx_in_gap_.store(0U, std::memory_order_relaxed);
-                                    if (!split_manual_pin_.load(std::memory_order_relaxed)) {
+                                    if (!split_manual_pin_.load(std::memory_order_relaxed) &&
+                                        !quick_air_active_.load(std::memory_order_acquire)) {
                                         split_tx_enabled_.store(false, std::memory_order_release);
                                         audio_state_.split_tx_enabled = 0U;
                                         audio_state_.hub_state        = CHRONO_HUB_STANDBY;
@@ -2842,6 +3056,15 @@ private:
                                 chrono::tandem::clnk::write_ping_pong(chrono::tandem::clnk::kPong, t0_ns, pong);
                                 ulac::net::TxIov piov{pong, 14U, nullptr, 0U};
                                 (void)eng.send_batch_iov(ulac::net::UdpDest{rx_dgs[i].src_ip, htons(rx_dgs[i].src_port), true}, &piov, 1U);
+                                /* Register CrossLink Studio RX subscriber from its media socket kPing! */
+                                if (quick_air_active_.load(std::memory_order_acquire) || !split_manual_pin_.load(std::memory_order_relaxed)) {
+                                    upsert_split_subscriber(eng, rx_dgs[i].src_ip, rx_dgs[i].src_port, static_cast<uint64_t>(tns));
+                                    if (quick_air_active_.load(std::memory_order_acquire)) {
+                                        split_tx_enabled_.store(true, std::memory_order_release);
+                                        audio_state_.split_tx_enabled = 1U;
+                                        audio_state_.hub_state        = CHRONO_HUB_LOCKED_STREAMING;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -2932,21 +3155,74 @@ private:
             split_r_.store(r + 1U, std::memory_order_release);
 
             if (!split_tx_enabled_.load(std::memory_order_acquire)) continue;
-            uint32_t dst_ip = split_dest_ip_be_.load(std::memory_order_relaxed);
-            uint16_t dst_pt = split_dest_port_.load(std::memory_order_relaxed);
-            if (dst_ip == 0U) continue;
 
-            ulac::net::UdpDest dest{};
-            dest.ip_be   = dst_ip;
-            dest.port_be = htons(dst_pt);
-            dest.valid   = true;
+            /* Build active multi-subscriber destination list (pinned peer + up to 8 dynamic CrossLink Studio subscribers) */
+            const bool qa_live = quick_air_active_.load(std::memory_order_acquire);
+            if (qa_live) {
+                for (const auto &cp : clnk_peers_) {
+                    if (cp.valid && (now_ns <= cp.seen_ns + 6000000000ULL) && (cp.rx_mode == 1U || cp.rx_mode == 2U)) {
+                        upsert_split_subscriber(udp_tx_, cp.ip_be, cp.rx_port ? cp.rx_port : CHRONO_PORT_SPLIT_TX_A, cp.seen_ns);
+                    }
+                }
+            }
+            ulac::net::UdpDest dests[9]{};
+            uint32_t ndests = 0U;
+            const uint32_t pinned_ip = split_dest_ip_be_.load(std::memory_order_relaxed);
+            const uint16_t pinned_pt = split_dest_port_.load(std::memory_order_relaxed);
+            if (split_manual_pin_.load(std::memory_order_relaxed) && pinned_ip != 0U) {
+                dests[ndests++] = ulac::net::UdpDest{pinned_ip, htons(pinned_pt), true};
+            }
+            uint32_t sub_cnt = 0U;
+            for (auto &sb : split_subs_) {
+                if (!sb.active) continue;
+                if (now_ns > sb.last_seen_ns + 8000000000ULL) {
+                    sb.active = false;
+                    continue;
+                }
+                ++sub_cnt;
+                const uint16_t p_be = htons(sb.port);
+                bool dup = false;
+                for (uint32_t d = 0; d < ndests; ++d) {
+                    if (dests[d].ip_be == sb.ip_be && dests[d].port_be == p_be) { dup = true; break; }
+                }
+                if (!dup && ndests < 9U) {
+                    dests[ndests++] = ulac::net::UdpDest{sb.ip_be, p_be, true};
+                }
+            }
+            active_sub_count_.store(sub_cnt, std::memory_order_relaxed);
+            if (ndests == 0U && pinned_ip != 0U) {
+                dests[ndests++] = ulac::net::UdpDest{pinned_ip, htons(pinned_pt), true};
+            }
+            if (ndests == 0U) continue;
+            const ulac::net::UdpDest &dest = dests[0];
 
-            /* 2. Periodically emit CLNK v2 SESSION + PTP-Lite probe every 250 ms on :50210 */
+            /* Reconfigure ULAC-256 v3 Packetizer dynamically when active Split channel count changes (8..256 ch) */
+            const uint16_t want_split_ch = qa_live
+                ? split_tx_ch_.load(std::memory_order_acquire)
+                : static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
+            if (want_split_ch != configured_split_ch && want_split_ch >= 1U && want_split_ch <= kNumChannels) {
+                configured_split_ch = want_split_ch;
+                ulac_config_t ucfg{};
+                ucfg.num_channels  = configured_split_ch;
+                ucfg.frame_size    = kBlockSamples;
+                ucfg.bit_depth     = 24U;
+                ucfg.tile_size     = 16U;
+                ucfg.qmode         = ULAC_QMODE_PROFILE;
+                ucfg.profile       = ULAC_PROFILE_L0;
+                ucfg.noise_shaping = ULAC_NS_NONE;
+                ucfg.num_threads   = 1U;
+                split_pktz_.configure(ucfg, kSplitStreamId,
+                                      ulac::transport::fec_media_bytes_for(ulac::transport::kChronoStdUdpBytes));
+                split_fec_.reset();
+                last_clnk_sess_ns = 0ULL; /* Emit immediate CLNK v2 SESSION with new channel geometry! */
+            }
+
+            /* 2. Periodically emit CLNK v2 SESSION every 250 ms on :50210 to all active subscribers */
             if ((now_ns - last_clnk_sess_ns) >= 250000000ULL) {
                 last_clnk_sess_ns = now_ns;
                 const uint32_t sm = test_source_mode_.load(std::memory_order_relaxed);
                 chrono::tandem::clnk::Session sess{};
-                sess.channels    = static_cast<uint16_t>(test_active_ch_.load(std::memory_order_relaxed));
+                sess.channels    = configured_split_ch;
                 sess.frame_size  = kBlockSamples;
                 sess.sample_rate = kSampleRate;
                 sess.profile     = ULAC_PROFILE_L0;
@@ -2961,7 +3237,9 @@ private:
                 uint8_t sbuf[36];
                 chrono::tandem::clnk::write_session(sess, sbuf);
                 ulac::net::TxIov siov{sbuf, 36U, nullptr, 0U};
-                (void)udp_tx_.send_batch_iov(dest, &siov, 1U);
+                for (uint32_t d = 0; d < ndests; ++d) {
+                    (void)udp_tx_.send_batch_iov(dests[d], &siov, 1U);
+                }
             }
 
             /* 3. Packetize 256-ch ULAC-256 Container v3 + 4-Lane RAID-6 (34,32) */
@@ -3011,7 +3289,7 @@ private:
             ulac::net::UdpDest dest_b{};
             if (dual_on) {
                 uint32_t ip_b = smpte_path_b_ip_be_.load(std::memory_order_relaxed);
-                dest_b.ip_be   = (ip_b != 0U) ? ip_b : dst_ip;
+                dest_b.ip_be   = (ip_b != 0U) ? ip_b : dest.ip_be;
                 dest_b.port_be = htons(smpte_path_b_port_.load(std::memory_order_relaxed));
                 dest_b.valid   = true;
             }
@@ -3022,9 +3300,13 @@ private:
             for (uint32_t off = 0; off < niov; off += burst_sz) {
                 const uint32_t cnt = std::min<uint32_t>(burst_sz, niov - off);
                 if ((dmask & 1U) == 0U) {
-                    uint32_t sa = udp_tx_.send_batch_iov(dest, iovs + off, cnt);
-                    smpte_path_a_pkts_.fetch_add(sa, std::memory_order_relaxed);
-                    sent += sa;
+                    for (uint32_t d = 0; d < ndests; ++d) {
+                        uint32_t sa = udp_tx_.send_batch_iov(dests[d], iovs + off, cnt);
+                        if (d == 0U) {
+                            smpte_path_a_pkts_.fetch_add(sa, std::memory_order_relaxed);
+                            sent += sa;
+                        }
+                    }
                 }
                 if (dual_on && (dmask & 2U) == 0U) {
                     uint32_t sb = udp_tx_b_.send_batch_iov(dest_b, iovs + off, cnt);
@@ -3046,10 +3328,14 @@ private:
 
             /* 5. Emit 60 Hz 256-Channel HMAC-SHA256-64 Signed CSPL2 Tandem Split Manifest on :50211 */
             uint64_t t_after = mono_ns();
-            if (manifest_fd_ >= 0 &&
-                (t_after - last_manifest_ns >= 16666667ULL || manifest_dirty_.exchange(false, std::memory_order_acq_rel))) {
+            const bool dirty_now = manifest_dirty_.exchange(false, std::memory_order_acq_rel);
+            if (manifest_fd_ >= 0 && (dirty_now || (t_after - last_manifest_ns >= 16666667ULL))) {
                 last_manifest_ns = t_after;
-                emit_cspl2_manifest(dst_ip, static_cast<uint16_t>(CHRONO_PORT_MANIFEST), cspl2_tx_nonce, name_cycle_base);
+                /* On dirty trigger (e.g. Quick-Air start or new subscriber), burst 8 chunks (16 track names) at once! */
+                const uint32_t nburst = dirty_now ? 8U : 1U;
+                for (uint32_t b = 0; b < nburst; ++b) {
+                    emit_cspl2_manifest(dest.ip_be, static_cast<uint16_t>(CHRONO_PORT_MANIFEST), cspl2_tx_nonce, name_cycle_base);
+                }
             }
         }
     }
@@ -3082,6 +3368,7 @@ private:
                     clnk_peers_[slot].valid   = true;
                     clnk_peers_[slot].ip_be   = src.sin_addr.s_addr;
                     clnk_peers_[slot].rx_port = rb.port ? rb.port : CHRONO_PORT_SPLIT_TX_A;
+                    clnk_peers_[slot].rx_mode = rb.mode;
                     clnk_peers_[slot].seen_ns = now_ns;
                     std::snprintf(clnk_peers_[slot].name, sizeof(clnk_peers_[slot].name),
                                   "%.*s", static_cast<int>(sizeof(clnk_peers_[slot].name) - 1U), rb.name);
@@ -3204,16 +3491,21 @@ private:
         std::snprintf(b.name, sizeof(b.name), "%s", hostname_);
         b.port     = CHRONO_PORT_SPLIT_TX_A;
         b.mode     = 2U; /* Duplex Stagebox Server */
-        b.channels = kNumChannels;
+        const bool qa_live = quick_air_active_.load(std::memory_order_acquire);
+        b.channels = qa_live ? quick_air_channels_.load(std::memory_order_relaxed) : kNumChannels;
         uint32_t nid = 2166136261U;
         for (const char *p = hostname_; *p; ++p) { nid ^= static_cast<uint8_t>(*p); nid *= 16777619U; }
         b.node_id = nid;
+        b.on_air_streaming = qa_live ? 1U : (split_tx_enabled_.load(std::memory_order_relaxed) ? 1U : 0U);
+        b.source_kind      = qa_live ? quick_air_source_.load(std::memory_order_relaxed) : 0U;
+        std::snprintf(b.source_title, sizeof(b.source_title), "%.47s",
+                      audio_state_.quick_air_label[0] ? audio_state_.quick_air_label : "Очікування пуску");
 
-        uint8_t pkt[47];
-        chrono::tandem::clnk::write_beacon(b, pkt);
+        uint8_t pkt[99];
+        const size_t pkt_len = chrono::tandem::clnk::write_beacon_ext(b, pkt);
 
         if (unicast_to != nullptr) {
-            (void)::sendto(clnk_disc_fd_, pkt, sizeof(pkt), MSG_DONTWAIT,
+            (void)::sendto(clnk_disc_fd_, pkt, pkt_len, MSG_DONTWAIT,
                            reinterpret_cast<const struct sockaddr *>(unicast_to), sizeof(*unicast_to));
             clnk_beacons_tx_.fetch_add(1U, std::memory_order_relaxed);
             return;
@@ -3228,7 +3520,7 @@ private:
                 if ((ifa->ifa_flags & IFF_BROADCAST) != 0 && ifa->ifa_broadaddr != nullptr) {
                     struct sockaddr_in dst = *reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_broadaddr);
                     dst.sin_port = htons(CHRONO_PORT_CLNK_DISC);
-                    (void)::sendto(clnk_disc_fd_, pkt, sizeof(pkt), MSG_DONTWAIT,
+                    (void)::sendto(clnk_disc_fd_, pkt, pkt_len, MSG_DONTWAIT,
                                    reinterpret_cast<const struct sockaddr *>(&dst), sizeof(dst));
                 }
             }
@@ -3238,7 +3530,7 @@ private:
         all.sin_family      = AF_INET;
         all.sin_addr.s_addr = htonl(INADDR_BROADCAST);
         all.sin_port        = htons(CHRONO_PORT_CLNK_DISC);
-        (void)::sendto(clnk_disc_fd_, pkt, sizeof(pkt), MSG_DONTWAIT,
+        (void)::sendto(clnk_disc_fd_, pkt, pkt_len, MSG_DONTWAIT,
                        reinterpret_cast<const struct sockaddr *>(&all), sizeof(all));
         clnk_beacons_tx_.fetch_add(1U, std::memory_order_relaxed);
     }
@@ -3286,7 +3578,9 @@ private:
             std::snprintf(pkt.ch_names[k], sizeof(pkt.ch_names[k]),
                           "%.*s", static_cast<int>(sizeof(pkt.ch_names[k]) - 1U), snap.channel_name[ch_idx]);
         }
-        name_base = static_cast<uint8_t>((static_cast<uint32_t>(name_base) + 2U) & 255U);
+        const uint32_t cycle_mod = (snap.quick_air_active && snap.quick_air_channels > 0U && snap.quick_air_channels <= 64U)
+            ? 64U : 256U;
+        name_base = static_cast<uint8_t>((static_cast<uint32_t>(name_base) + 2U) % cycle_mod);
 
         chrono::tandem::sign_cspl2_manifest(pkt, tandem_key_);
 
@@ -3294,8 +3588,20 @@ private:
         msa.sin_family      = AF_INET;
         msa.sin_addr.s_addr = dst_ip_be;
         msa.sin_port        = htons(dst_port);
-        (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
-                       reinterpret_cast<const struct sockaddr *>(&msa), sizeof(msa));
+        if (dst_ip_be != 0U) {
+            (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
+                           reinterpret_cast<const struct sockaddr *>(&msa), sizeof(msa));
+        }
+        /* Fan-out CSPL2 manifest to all active Split TX subscribers as well as explicit CSPL2_PING_SUB clients */
+        for (const auto &sb : split_subs_) {
+            if (!sb.active || sb.ip_be == 0U || sb.ip_be == dst_ip_be) continue;
+            struct sockaddr_in sbsa{};
+            sbsa.sin_family      = AF_INET;
+            sbsa.sin_addr.s_addr = sb.ip_be;
+            sbsa.sin_port        = htons(dst_port);
+            (void)::sendto(manifest_fd_, &pkt, sizeof(pkt), MSG_DONTWAIT,
+                           reinterpret_cast<const struct sockaddr *>(&sbsa), sizeof(sbsa));
+        }
         const uint64_t tx_now_ns = mono_ns();
         for (int si = 0; si < 8; ++si) {
             if (!cspl2_subs_[si].valid) continue;
@@ -4104,6 +4410,22 @@ private:
 
     std::atomic<uint32_t> test_source_mode_{0};
     std::atomic<uint32_t> test_active_ch_{kNumChannels};
+    std::atomic<uint32_t> rt_jitter_reset_gen_{0};
+    std::atomic<bool>     reset_dsp_proc_max_{false};
+
+    /* Quick-Air 1-Click Broadcast & Multi-Subscriber LAN Split Table */
+    struct SplitSubPeer {
+        uint32_t ip_be        = 0U;
+        uint16_t port         = CHRONO_PORT_SPLIT_TX_A;
+        uint64_t last_seen_ns = 0ULL;
+        bool     active       = false;
+    };
+    SplitSubPeer          split_subs_[8]{};
+    std::atomic<bool>     quick_air_active_{false};
+    std::atomic<uint8_t>  quick_air_source_{1};
+    std::atomic<uint16_t> quick_air_channels_{64};
+    std::atomic<uint16_t> split_tx_ch_{kNumChannels};
+    std::atomic<uint32_t> active_sub_count_{0};
     chrono::iem::ChronoIemServer cmon2_srv_{48000u, 24u};
 };
 

@@ -279,6 +279,10 @@ struct Beacon {
     uint8_t  mode     = 2U; /* 0=Send, 1=Receive, 2=Duplex Stagebox */
     uint16_t channels = 256U;
     uint32_t node_id  = 0U;
+    /* Optional Quick-Air v2.4+ extension (bytes 47..98, backward-compatible with 47-byte CLNK v2 readers) */
+    uint8_t  on_air_streaming = 0U; /* 1 = server actively broadcasting Quick-Air stream */
+    uint8_t  source_kind      = 0U; /* 0 = ALSA physical console, 1 = Builtin Multitrack, 2 = Session Multitrack */
+    char     source_title[48]{};    /* UTF-8 human-readable source title */
 };
 
 inline bool is_clnk(const uint8_t *p, size_t n) noexcept {
@@ -362,6 +366,17 @@ inline size_t write_beacon(const Beacon &b, uint8_t out[47]) noexcept {
     return 47U;
 }
 
+inline size_t write_beacon_ext(const Beacon &b, uint8_t out[99]) noexcept {
+    (void)write_beacon(b, out);
+    out[47] = 'Q';
+    out[48] = 'A';
+    out[49] = b.on_air_streaming;
+    out[50] = b.source_kind;
+    std::memset(out + 51, 0, 48U);
+    std::memcpy(out + 51, b.source_title, strnlen(b.source_title, 47U));
+    return 99U;
+}
+
 inline bool read_beacon(const uint8_t *p, size_t n, Beacon &b) noexcept {
     if (!is_clnk(p, n) || p[4] != kBeacon || n < 47U) return false;
     std::memcpy(b.name, p + 6, 31U);
@@ -370,6 +385,15 @@ inline bool read_beacon(const uint8_t *p, size_t n, Beacon &b) noexcept {
     b.mode     = p[40];
     b.channels = load_le16(p + 41);
     b.node_id  = load_le32(p + 43);
+    b.on_air_streaming = 0U;
+    b.source_kind      = 0U;
+    b.source_title[0]  = '\0';
+    if (n >= 99U && p[47] == 'Q' && p[48] == 'A') {
+        b.on_air_streaming = p[49];
+        b.source_kind      = p[50];
+        std::memcpy(b.source_title, p + 51, 47U);
+        b.source_title[47] = '\0';
+    }
     return true;
 }
 

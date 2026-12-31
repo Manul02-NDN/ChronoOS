@@ -4052,6 +4052,87 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
     }
 
     /* Read-only endpoints (Observer, Talent, Engineer, Admin) */
+    if (c.method == "GET" && c.path == "/api/v1/quick-air/status") {
+        ChronoAudioState aud{};
+        bool ok = (bus_ != nullptr) && chrono_audio_read(bus_, aud);
+        const uint32_t qch = aud.quick_air_channels ? aud.quick_air_channels : 64U;
+        const char *src_str = (aud.quick_air_source == 0U) ? "alsa"
+                            : (aud.quick_air_source == 2U ? "session" : "builtin");
+        uint32_t alsa_in = aud.alsa_cap_channels;
+        if (alsa_in == 0U) {
+            for (int i = 0; i < CHRONO_MAX_HW_AUDIO_DEVS; ++i) {
+                if (aud.hw_devs[i].present) alsa_in += aud.hw_devs[i].in_channels;
+            }
+            if (alsa_in == 0U) alsa_in = 2U;
+        }
+        std::ostringstream js;
+        js << "{\"ok\":" << (ok ? "true" : "false")
+           << ",\"active\":" << (aud.quick_air_active ? "true" : "false")
+           << ",\"source\":" << static_cast<unsigned>(aud.quick_air_source)
+           << ",\"source_str\":\"" << src_str << "\""
+           << ",\"channels\":" << qch
+           << ",\"loop_enabled\":" << (aud.mt_loop_enabled ? "true" : "false")
+           << ",\"label\":\"" << json_escape(aud.quick_air_label[0] ? aud.quick_air_label : "Очікування пуску") << "\""
+           << ",\"subscribers\":" << aud.quick_air_subscribers
+           << ",\"on_air_locked\":" << (frame_.on_air_locked ? "true" : "false")
+           << ",\"alsa_card\":\"" << json_escape(aud.alsa_card_name) << "\""
+           << ",\"alsa_in_ch\":" << alsa_in
+           << ",\"mt_state\":" << static_cast<unsigned>(aud.mt_state)
+           << ",\"mt_pos_frame\":" << aud.mt_pos_frame
+           << ",\"mt_total_frames\":" << aud.mt_total_frames
+           << ",\"mt_sample_rate\":" << (aud.mt_sample_rate ? aud.mt_sample_rate : 48000U)
+           << ",\"mt_session_id\":\"" << json_escape(aud.mt_session_id) << "\""
+           << ",\"mt_title\":\"" << json_escape(aud.mt_title) << "\""
+           << ",\"peaks_x10\":[";
+        const uint32_t pk_n = std::min<uint32_t>(std::max<uint32_t>(qch, 8U), CHRONO_MAX_AUDIO_CH);
+        for (uint32_t i = 0; i < pk_n; ++i) {
+            if (i) js << ",";
+            js << aud.split_peak_dbfs_x10[i];
+        }
+        js << "],\"sessions\":[";
+        {
+            DIR *d = ::opendir("/var/rec/multitracks");
+            bool first = true;
+            if (d) {
+                struct dirent *de;
+                while ((de = ::readdir(d)) != nullptr) {
+                    std::string sid(de->d_name);
+                    if (sid.empty() || sid[0] == '.') continue;
+                    std::string sp = "/var/rec/multitracks/" + sid + "/session.json";
+                    std::string content = read_text_file(sp.c_str(), 131072);
+                    if (!content.empty() && content.front() == '{') {
+                        if (!first) js << ",";
+                        first = false;
+                        js << content;
+                    }
+                }
+                ::closedir(d);
+            }
+        }
+        js << "],\"vault_files\":[";
+        {
+            DIR *d = ::opendir("/var/rec");
+            bool first = true;
+            if (d) {
+                struct dirent *de;
+                while ((de = ::readdir(d)) != nullptr) {
+                    std::string nm(de->d_name);
+                    if (nm.size() < 4 || nm.substr(nm.size() - 4) != ".wav") continue;
+                    std::string fp = "/var/rec/" + nm;
+                    struct stat st{};
+                    if (::stat(fp.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                        if (!first) js << ",";
+                        first = false;
+                        js << "{\"name\":\"" << json_escape(nm) << "\",\"bytes\":" << st.st_size << "}";
+                    }
+                }
+                ::closedir(d);
+            }
+        }
+        js << "]}";
+        queue_http_response(c, 200, "OK", "application/json", js.str(), keep_alive);
+        return;
+    }
     if (c.method == "GET" && c.path == "/api/v1/telemetry") {
         ChronoTelemetryFrame snap{};
         if (!bus_ || !chrono_seqlock_read(bus_, snap)) snap = frame_;
@@ -4081,6 +4162,12 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
            << ",\"split_tx_packets\":" << aud.split_tx_packets
            << ",\"split_tx_bytes\":" << aud.split_tx_bytes
            << ",\"split_tx_frames\":" << aud.split_tx_frames
+           << ",\"split_active_channels\":" << aud.split_active_channels
+           << ",\"quick_air_active\":" << static_cast<unsigned>(aud.quick_air_active)
+           << ",\"quick_air_source\":" << static_cast<unsigned>(aud.quick_air_source)
+           << ",\"quick_air_channels\":" << (aud.quick_air_channels ? aud.quick_air_channels : 64U)
+           << ",\"quick_air_subscribers\":" << aud.quick_air_subscribers
+           << ",\"quick_air_label\":\"" << json_escape(aud.quick_air_label) << "\""
            << ",\"rf64_rec_state\":" << static_cast<unsigned>(aud.rec_state)
            << ",\"rf64_preroll_sec\":" << aud.rf64_preroll_sec
            << ",\"rf64_written_frames\":" << aud.rf64_written_frames
@@ -4506,7 +4593,164 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
         return;
     }
 
-    /* Engineer + Admin Audio Endpoints: ON AIR toggle, Remote PFL, Engine Stop */
+    /* Engineer + Admin Audio Endpoints: Quick On-Air, Config Safety Lock, Reset RT Jitter, Remote PFL */
+    if (c.method == "POST" && c.path == "/api/v1/system/reset-rt-jitter") {
+        if (bus_) {
+            const uint64_t tnow = mono_ns();
+            for (uint32_t ci = 0; ci < CHRONO_MAX_CORES; ++ci) {
+                bus_->rt_jitter[ci].min_ns.store(0U, std::memory_order_relaxed);
+                bus_->rt_jitter[ci].avg_ns.store(0U, std::memory_order_relaxed);
+                bus_->rt_jitter[ci].p99_ns.store(0U, std::memory_order_relaxed);
+                bus_->rt_jitter[ci].max_ns.store(0U, std::memory_order_relaxed);
+                bus_->rt_jitter[ci].updated_mono_ns.store(tnow, std::memory_order_release);
+                frame_.cores[ci].jitter_min_ns = 0U;
+                frame_.cores[ci].jitter_avg_ns = 0U;
+                frame_.cores[ci].jitter_p99_ns = 0U;
+                frame_.cores[ci].jitter_max_ns = 0U;
+            }
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_RESET_RT_JITTER;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = tnow;
+            chrono_cmd_enqueue(bus_, cmd);
+            chrono_seqlock_write_begin(bus_, frame_);
+        }
+        log_event(CHRONO_EVT_INFO, "RT_JITTER_RESET", "Reset RT wakeup jitter peaks on CPU 4-9");
+        queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"reset\":true}", keep_alive);
+        return;
+    }
+
+    if (c.method == "POST" && c.path == "/api/v1/quick-air/control") {
+        if (!bus_) {
+            queue_http_response(c, 503, "Service Unavailable", "application/json", "{\"error\":\"BUS_OFFLINE\"}", keep_alive);
+            return;
+        }
+        std::string act, src_s, sid, vfile;
+        json_get_string(body, "action", act);
+        json_get_string(body, "source", src_s);
+        json_get_string(body, "session_id", sid);
+        json_get_string(body, "vault_file", vfile);
+
+        int64_t ch = 64, loop_en = 1, frame = 0, active_i = -1, src_i = -1;
+        json_get_int(body, "channels", ch);
+        json_get_int(body, "loop_enabled", loop_en);
+        json_get_int(body, "frame", frame);
+        const bool has_act_i = json_get_int(body, "active", active_i);
+        const bool has_src_i = json_get_int(body, "source_id", src_i);
+        ch = std::clamp<int64_t>(ch, 1, 256);
+
+        /* Respect 🔒 Блок налаштувань safety lock on destructive source/stop switches */
+        if (frame_.on_air_locked && (act == "stop" || act == "start" || has_act_i)) {
+            queue_http_response(c, 423, "Locked", "application/json",
+                                "{\"error\":\"SETTINGS_LOCKED\",\"message\":\"Зніміть Блок налаштувань у верхній панелі\"}",
+                                keep_alive);
+            return;
+        }
+
+        if (act == "play" || act == "pause" || act == "seek" || act == "loop") {
+            ChronoCommandSlot cmd{};
+            cmd.opcode         = CHRONO_CMD_MT_TRANSPORT;
+            cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+            cmd.issued_mono_ns = mono_ns();
+            if (act == "play")       cmd.param_u32[0] = 1U;
+            else if (act == "pause") cmd.param_u32[0] = 2U;
+            else if (act == "seek") {
+                cmd.param_u32[0] = 3U;
+                uint64_t f64 = static_cast<uint64_t>(std::max<int64_t>(0, frame));
+                cmd.param_u32[1] = static_cast<uint32_t>(f64 & 0xFFFFFFFFULL);
+                cmd.param_u32[2] = static_cast<uint32_t>((f64 >> 32) & 0xFFFFFFFFULL);
+            } else {
+                cmd.param_u32[0] = 4U;
+                cmd.param_u32[1] = 0U;
+                cmd.param_u32[2] = 0U;
+                cmd.param_u32[3] = loop_en ? 1U : 0U;
+            }
+            chrono_cmd_enqueue(bus_, cmd);
+            queue_http_response(c, 200, "OK", "application/json", "{\"ok\":true,\"action\":\"" + act + "\"}", keep_alive);
+            return;
+        }
+
+        const bool want_on = (act == "stop" || (has_act_i && active_i == 0)) ? false : true;
+        uint32_t src_code = 1U; /* Default: Instant Built-in Musical Ensemble (64 ch) */
+        if (has_src_i) src_code = static_cast<uint32_t>(std::clamp<int64_t>(src_i, 0, 2));
+        else if (src_s == "alsa")    src_code = 0U;
+        else if (src_s == "session") src_code = 2U;
+        else if (src_s == "vault")   src_code = 2U;
+        else                         src_code = 1U;
+
+        if (want_on && src_s == "vault" && !vfile.empty()) {
+            /* Zero-copy wrap /var/rec/<vfile> into a multitrack session entry if not already wrapped */
+            const std::string safe_vf = sanitize_filename(vfile);
+            sid = "vault_" + safe_vf;
+            ::mkdir("/var/rec/multitracks", 0755);
+            const std::string sdir = "/var/rec/multitracks/" + sid;
+            ::mkdir(sdir.c_str(), 0755);
+            const std::string sjson = sdir + "/session.json";
+            if (::access(sjson.c_str(), R_OK) != 0) {
+                /* Read WAV/RF64 header channels & total_frames directly */
+                const std::string vpath = "/var/rec/" + safe_vf;
+                int vfd = ::open(vpath.c_str(), O_RDONLY | O_CLOEXEC);
+                uint16_t wch = 64U;
+                uint64_t wfr = 48000ULL * 30ULL;
+                uint64_t wsz = 0ULL;
+                if (vfd >= 0) {
+                    struct stat vst{};
+                    if (::fstat(vfd, &vst) == 0) wsz = static_cast<uint64_t>(vst.st_size);
+                    uint8_t hdr[128]{};
+                    ssize_t nr = ::read(vfd, hdr, sizeof(hdr));
+                    ::close(vfd);
+                    if (nr >= 80 && std::memcmp(hdr, "RF64", 4) == 0) {
+                        wch = static_cast<uint16_t>(hdr[58] | (hdr[59] << 8));
+                        if (wch == 0 || wch > 256) wch = 256U;
+                        uint64_t db = 0;
+                        for (int b = 0; b < 8; ++b) db |= (static_cast<uint64_t>(hdr[28 + b]) << (b * 8));
+                        uint16_t raw_ch = static_cast<uint16_t>(hdr[58] | (hdr[59] << 8));
+                        if (raw_ch > 0 && db > 0) wfr = db / (static_cast<uint64_t>(raw_ch) * 3ULL);
+                    } else if (nr >= 44 && std::memcmp(hdr, "RIFF", 4) == 0) {
+                        wch = static_cast<uint16_t>(std::clamp<int>(hdr[22] | (hdr[23] << 8), 1, 256));
+                        uint16_t bps = static_cast<uint16_t>(hdr[34] | (hdr[35] << 8));
+                        if (wch > 0 && bps >= 8 && wsz > 44) wfr = (wsz - 44ULL) / (static_cast<uint64_t>(wch) * (bps / 8U));
+                    }
+                }
+                ch = wch;
+                std::ostringstream mj;
+                mj << "{\"id\":\"" << json_escape(sid) << "\",\"title\":\"Vault: " << json_escape(safe_vf)
+                   << "\",\"linear_path\":\"" << json_escape(vpath) << "\",\"source_type\":\"vault\""
+                   << ",\"channels\":" << wch << ",\"sample_rate\":48000,\"total_frames\":" << wfr
+                   << ",\"bytes\":" << wsz << ",\"resampled_stems\":0,\"tracks\":[";
+                for (uint16_t ti = 0; ti < wch; ++ti) {
+                    if (ti) mj << ",";
+                    mj << "\"Vault Ch " << (ti + 1U) << "\"";
+                }
+                mj << "]}\n";
+                write_text_file(sjson.c_str(), mj.str(), 0644);
+            }
+        }
+
+        if (want_on && src_code == 2U && !sid.empty()) {
+            sid = sanitize_filename(sid);
+            write_text_file("/run/chrono_mt_load_req.txt", sid + "\n", 0644);
+        }
+
+        ChronoCommandSlot cmd{};
+        cmd.opcode         = CHRONO_CMD_QUICK_AIR_CTL;
+        cmd.actor_role     = static_cast<uint8_t>(c.claims.role);
+        cmd.issued_mono_ns = mono_ns();
+        cmd.param_u32[0]   = want_on ? 1U : 0U;
+        cmd.param_u32[1]   = src_code;
+        cmd.param_u32[2]   = static_cast<uint32_t>(ch);
+        cmd.param_u32[3]   = loop_en ? 1U : 0U;
+        chrono_cmd_enqueue(bus_, cmd);
+
+        log_event(CHRONO_EVT_INFO, want_on ? "QUICK_AIR_START" : "QUICK_AIR_STOP",
+                  want_on ? ("Швидкий Ефір запущено (" + std::to_string(ch) + " кан.)") : "Швидкий Ефір зупинено");
+        std::ostringstream ok;
+        ok << "{\"ok\":true,\"active\":" << (want_on ? "true" : "false")
+           << ",\"source\":" << src_code << ",\"channels\":" << ch << "}";
+        queue_http_response(c, 200, "OK", "application/json", ok.str(), keep_alive);
+        return;
+    }
+
     if (c.method == "POST" && (c.path == "/api/v1/audio/on_air" || c.path == "/api/v1/system/on-air")) {
         int64_t locked = 0;
         if (!json_get_int(body, "locked", locked)) {
@@ -5963,7 +6207,7 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
             cmd.issued_mono_ns = mono_ns();
             cmd.param_u32[0]   = jid;
             cmd.param_u32[1]   = op;
-            cmd.param_u32[2]   = static_cast<uint32_t>(std::clamp<int64_t>(ch, 2, 64));
+            cmd.param_u32[2]   = static_cast<uint32_t>(std::clamp<int64_t>(ch, 2, 256));
             cmd.param_u32[3]   = static_cast<uint32_t>(std::clamp<int64_t>(dur, 4, 120));
             chrono_cmd_enqueue(bus_, cmd);
 

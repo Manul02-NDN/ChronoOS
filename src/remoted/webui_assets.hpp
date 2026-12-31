@@ -163,15 +163,16 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   </div>
 
   <nav class="nav-pill" id="mainNav" style="display:none">
-    <button class="nav-btn active" id="nav-0" onclick="showTab(0)" data-ua="Пульт ефіру" data-en="Live &amp; Record">Пульт ефіру</button>
-    <button class="nav-btn" id="nav-1" onclick="showTab(1)" data-ua="Матриця та LAN" data-en="Matrix &amp; LAN">Матриця та LAN</button>
-    <button class="nav-btn" id="nav-2" onclick="showTab(2)" data-ua="Сцена та MIDI" data-en="Stage &amp; MIDI">Сцена та MIDI</button>
-    <button class="nav-btn" id="nav-3" onclick="showTab(3)" data-ua="Система та Доступ" data-en="System &amp; Access" style="display:none">Система та Доступ</button>
+    <button class="nav-btn active" id="nav-0" onclick="showTab(0)" data-ua="1. Швидкий Ефір" data-en="1. Quick On-Air">1. Швидкий Ефір</button>
+    <button class="nav-btn" id="nav-1" onclick="showTab(1)" data-ua="Пульт і Запис" data-en="Live &amp; Record">Пульт і Запис</button>
+    <button class="nav-btn" id="nav-2" onclick="showTab(2)" data-ua="Матриця 512×512" data-en="Matrix 512×512">Матриця 512×512</button>
+    <button class="nav-btn" id="nav-3" onclick="showTab(3)" data-ua="Сцена та MIDI" data-en="Stage &amp; MIDI">Сцена та MIDI</button>
+    <button class="nav-btn" id="nav-4" onclick="showTab(4)" data-ua="Система та Доступ" data-en="System &amp; Access" style="display:none">Система та Доступ</button>
   </nav>
 
   <div class="top-actions">
     <button class="btn warn sm" id="reqBadgeBtn" style="display:none" onclick="openRequestsPane()">+0 Запитів</button>
-    <button class="btn sm" id="onAirBtn" style="display:none" onclick="toggleOnAir()">ON AIR</button>
+    <button class="btn sm" id="onAirBtn" style="display:none" onclick="toggleOnAir()" title="Захист конфігурації сервера від випадкових змін під час шоу">🔓 Блок налаштувань</button>
     <div class="row" style="gap:2px">
       <button class="btn sm" onclick="stepUiScale(-0.1)" title="Зменшити масштаб">-</button>
       <span class="badge mono" id="scaleLbl">100%</span>
@@ -272,11 +273,100 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
   </div>
 </section>
 
-<!-- ==================== MAIN 4-TAB WORKSPACE ==================== -->
+<!-- ==================== MAIN 5-TAB WORKSPACE ==================== -->
 <main class="main" id="workspace" style="display:none">
 
-  <!-- TAB 0: ПУЛЬТ ЕФІРУ (LIVE & RECORD) -->
+  <!-- TAB 0: 1. ШВИДКИЙ ЕФІР (DEFAULT 1-CLICK 8..256 CH ON-AIR LAUNCHER) -->
   <section class="tab-pane active" id="tab-0">
+    <div class="card" style="border-color:var(--blue);box-shadow:0 6px 24px rgba(0,0,0,0.22)">
+      <div class="card-h">
+        <div>
+          <div class="card-title" style="font-size:16px" data-ua="Крок 1 із 3 — Джерело звуку сервера та пуск в ефір (до 256 каналів)" data-en="Step 1 of 3 — Server Audio Source &amp; 1-Click Broadcast (up to 256 ch)">Крок 1 із 3 — Джерело звуку сервера та пуск в ефір (до 256 каналів)</div>
+          <div class="muted" id="qaSubHint">Оберіть фізичний пульт або мультитрек і натисніть «ПУСК В ЕФІР» — усі канали та їхні назви автоматично підуть у CrossLink Studio по мережі без ручного патчингу матриці.</div>
+        </div>
+        <div class="row">
+          <span class="badge ok" id="qaLiveBadge" style="font-size:12px;padding:5px 12px">○ Очікування пуску</span>
+          <span class="badge mono" id="qaSubsBadge">Клієнтів CrossLink: 0</span>
+        </div>
+      </div>
+
+      <div class="grid2" style="margin-top:12px">
+        <!-- Source Card A: Physical ALSA Console / Interface -->
+        <div class="card" id="qaCardAlsa" style="margin-bottom:0;cursor:pointer;border-width:2px" onclick="qaSelectSource('alsa')">
+          <div class="card-h">
+            <span class="card-title">🎛 Фізичний пульт / Аудіоінтерфейс (ALSA)</span>
+            <span class="badge" id="qaAlsaSelBadge">Обрати</span>
+          </div>
+          <div class="muted" style="margin-bottom:8px">Живі фізичні входи аудіокарти або цифрового сценічного пульта (MADI / AES67 / USB UAC2 / PCIe) з 0 мс затримки.</div>
+          <div class="mono" id="qaAlsaInfo" style="padding:8px 10px;background:var(--bg-inset);border-radius:8px;border:1px solid var(--border)">Пристрій: визначення...</div>
+        </div>
+
+        <!-- Source Card B: Multitrack / Virtual Soundcheck (8..256 ch, Default 64 ch) -->
+        <div class="card" id="qaCardMt" style="margin-bottom:0;cursor:pointer;border-width:2px;border-color:var(--blue)" onclick="qaSelectSource('multitrack')">
+          <div class="card-h">
+            <span class="card-title">🎵 Мультитрек / Віртуальний саундчек (1..256 кан., Loop)</span>
+            <span class="badge ok" id="qaMtSelBadge">✓ Обрано</span>
+          </div>
+          <div class="field" onclick="event.stopPropagation()">
+            <label>Сесія мультитреку або запис концерту</label>
+            <select id="qaSessionSel" onchange="qaOnSessionChange()">
+              <option value="builtin">★ Вбудований музичний ансамбль (миттєвий старт, 0 файлів на диску)</option>
+            </select>
+          </div>
+          <div class="field" id="qaChCountWrap" onclick="event.stopPropagation()">
+            <label>Кількість каналів ансамблю в ефірі (за замовчуванням 64)</label>
+            <div class="row" id="qaChPills" style="gap:6px">
+              <button class="btn sm" type="button" onclick="qaSetChannels(8)" data-ch="8">8 кан.</button>
+              <button class="btn sm" type="button" onclick="qaSetChannels(16)" data-ch="16">16 кан.</button>
+              <button class="btn sm" type="button" onclick="qaSetChannels(32)" data-ch="32">32 кан.</button>
+              <button class="btn sm blue" type="button" onclick="qaSetChannels(64)" data-ch="64">64 канали ★</button>
+              <button class="btn sm" type="button" onclick="qaSetChannels(128)" data-ch="128">128 кан.</button>
+              <button class="btn sm" type="button" onclick="qaSetChannels(256)" data-ch="256">256 кан.</button>
+            </div>
+          </div>
+          <div class="row" style="margin-top:8px;justify-content:space-between" onclick="event.stopPropagation()">
+            <div class="row">
+              <button class="btn sm" type="button" onclick="document.getElementById('qaFolderInput').click()" data-write="1">📂 Завантажити папку WAV / RF64 з ПК</button>
+              <button class="btn sm" type="button" onclick="document.getElementById('qaFilesInput').click()" data-write="1">+ WAV файли</button>
+              <input id="qaFolderInput" type="file" webkitdirectory directory multiple accept=".wav,.rf64,.bw64" style="display:none" onchange="qaUploadFolder(this.files)">
+              <input id="qaFilesInput" type="file" multiple accept=".wav,.rf64,.bw64" style="display:none" onchange="qaUploadFolder(this.files)">
+            </div>
+            <span class="mono muted" id="qaUploadStatus"></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Multitrack Transport & Live Timeline + Big CTA -->
+      <div class="card" style="margin-top:14px;margin-bottom:0;background:var(--bg-inset)">
+        <div class="row" style="justify-content:space-between;gap:14px">
+          <div class="row" style="gap:8px;flex:1;min-width:280px">
+            <button class="btn sm ok" type="button" onclick="qaTransport('play')" data-write="1">▶ Play</button>
+            <button class="btn sm" type="button" onclick="qaTransport('pause')" data-write="1">⏸ Pause</button>
+            <button class="btn sm blue" type="button" id="qaLoopBtn" onclick="qaToggleLoop()" data-write="1">🔁 Loop: УВІМК</button>
+            <span class="mono" id="qaTimeLbl">00:00 / 00:08</span>
+            <div id="qaTimelineBar" onclick="qaSeekClick(event)" style="flex:1;min-width:120px;height:10px;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;cursor:pointer;overflow:hidden;position:relative" title="Клікніть для перемотки">
+              <div id="qaTimelineFill" style="height:100%;width:0%;background:var(--blue)"></div>
+            </div>
+          </div>
+
+          <button class="btn ok" id="qaGoAirBtn" type="button" onclick="qaToggleOnAir()" data-write="1" style="min-width:290px;min-height:48px;font-size:15px;font-weight:800;letter-spacing:.3px">
+            ▶ ПУСК В ЕФІР (64 КАНАЛИ)
+          </button>
+        </div>
+
+        <div style="margin-top:12px">
+          <div class="row" style="justify-content:space-between;margin-bottom:4px">
+            <span class="muted" id="qaMeterTitle">Жива активність каналів на виході сервера (1..64)</span>
+            <span class="mono muted" id="qaHintStep2">Далі на ПК: відкрийте CrossLink Studio → «⚡ Простий Ефір» → «▶ ЗАПУСТИТИ ЕФІР»</span>
+          </div>
+          <canvas id="qaMeterCanvas" width="1280" height="74" style="width:100%;height:74px;background:var(--bg-card);border-radius:8px;border:1px solid var(--border);display:block"></canvas>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 1: ПУЛЬТ І ЗАПИС (LIVE & RECORD) -->
+  <section class="tab-pane" id="tab-1">
     <div class="grid2">
       <div class="card">
         <div class="card-h">
@@ -372,8 +462,8 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
     </div>
   </section>
 
-  <!-- TAB 1: ПОКАНАЛЬНА МАТРИЦЯ PRO (HTML5 CANVAS 2D HiDPI 60 FPS) -->
-  <section class="tab-pane" id="tab-1">
+  <!-- TAB 2: ПОКАНАЛЬНА МАТРИЦЯ PRO (HTML5 CANVAS 2D HiDPI 60 FPS) -->
+  <section class="tab-pane" id="tab-2">
     <div class="card">
       <div class="card-h">
         <div>
@@ -415,17 +505,17 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
     </div>
   </section>
 
-  <!-- TAB 2: СЦЕНА, ПЛАГІНИ .CFX, CHRONOIEM ТА MIDI (5 SUB-PILLS) -->
-  <section class="tab-pane" id="tab-2">
+  <!-- TAB 3: СЦЕНА, ПЛАГІНИ .CFX, CHRONOIEM ТА MIDI (5 SUB-PILLS) -->
+  <section class="tab-pane" id="tab-3">
     <div class="sub-pill">
-      <button class="sub-btn active" id="s2-0" onclick="showSub(2,0)">Мікрофони та Преампи</button>
-      <button class="sub-btn" id="s2-3" onclick="showSub(2,3)">Сценічні плагіни .CFX (50)</button>
-      <button class="sub-btn" id="s2-4" onclick="showSub(2,4)">Лінії ChronoIEM (1..16)</button>
-      <button class="sub-btn" id="s2-1" onclick="showSub(2,1)">Звукові карти Auto-Air</button>
-      <button class="sub-btn" id="s2-2" onclick="showSub(2,2)">MIDI та Метроном</button>
+      <button class="sub-btn active" id="s3-0" onclick="showSub(3,0)">Мікрофони та Преампи</button>
+      <button class="sub-btn" id="s3-3" onclick="showSub(3,3)">Сценічні плагіни .CFX (50)</button>
+      <button class="sub-btn" id="s3-4" onclick="showSub(3,4)">Лінії ChronoIEM (1..16)</button>
+      <button class="sub-btn" id="s3-1" onclick="showSub(3,1)">Звукові карти Auto-Air</button>
+      <button class="sub-btn" id="s3-2" onclick="showSub(3,2)">MIDI та Метроном</button>
     </div>
 
-    <div class="sub-pane active" id="sub-2-0">
+    <div class="sub-pane active" id="sub-3-0">
       <div class="card">
         <div class="card-h">
           <span class="card-title">64-канальний міст рівнів та Канальна лінійка</span>
@@ -468,7 +558,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-2-1">
+    <div class="sub-pane" id="sub-3-1">
       <div class="card">
         <div class="card-h">
           <span class="card-title">Фізичні звукові карти (USB / PCIe ALSA MMAP + Auto-Air)</span>
@@ -486,7 +576,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-2-2">
+    <div class="sub-pane" id="sub-3-2">
       <div class="card">
         <div class="card-h">
           <span class="card-title">256-голосний синтезатор (ECC RAM), LAN MIDI та Метроном</span>
@@ -504,7 +594,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-2-3">
+    <div class="sub-pane" id="sub-3-3">
       <div class="card">
         <div class="card-h">
           <span class="card-title">Сценічний DSP-рек ChronoFX (50 плагінів .CFX · 0-smp Hard-RT · CPU 4–9)</span>
@@ -547,7 +637,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-2-4">
+    <div class="sub-pane" id="sub-3-4">
       <div class="card">
         <div class="card-h">
           <span class="card-title">Персональні моніторні лінії ChronoIEM (Шини Aux 1..16 · CMON2 &lt;5 мс · Серверний 0-smp DSP)</span>
@@ -601,16 +691,16 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
     </div>
   </section>
 
-  <!-- TAB 3: СИСТЕМА ТА ДОСТУП (ADMIN ONLY — 4 SUB-PILLS) -->
-  <section class="tab-pane" id="tab-3">
+  <!-- TAB 4: СИСТЕМА ТА ДОСТУП (ADMIN ONLY — 4 SUB-PILLS) -->
+  <section class="tab-pane" id="tab-4">
     <div class="sub-pill">
-      <button class="sub-btn active" id="s3-0" onclick="showSub(3,0)">Користувачі</button>
-      <button class="sub-btn" id="s3-1" onclick="showSub(3,1)">Оновлення ОС</button>
-      <button class="sub-btn" id="s3-2" onclick="showSub(3,2)">Мережа</button>
-      <button class="sub-btn" id="s3-3" onclick="showSub(3,3)">Діагностика та Ядра</button>
+      <button class="sub-btn active" id="s4-0" onclick="showSub(4,0)">Користувачі</button>
+      <button class="sub-btn" id="s4-1" onclick="showSub(4,1)">Оновлення ОС</button>
+      <button class="sub-btn" id="s4-2" onclick="showSub(4,2)">Мережа</button>
+      <button class="sub-btn" id="s4-3" onclick="showSub(4,3)">Діагностика та Ядра</button>
     </div>
 
-    <div class="sub-pane active" id="sub-3-0">
+    <div class="sub-pane active" id="sub-4-0">
       <div class="grid2">
         <div class="card">
           <div class="card-h"><span class="card-title">Активні користувачі та зміна пароля</span><button class="btn sm" onclick="refreshUsers()">Оновити</button></div>
@@ -643,7 +733,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-3-1">
+    <div class="sub-pane" id="sub-4-1">
       <div class="grid2">
         <div class="card">
           <div class="card-h"><span class="card-title">Онлайн та USB оновлення ОС (A/B + Ed25519)</span><span class="badge mono" id="otaSlotBadge">Слот A</span></div>
@@ -674,7 +764,7 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-3-2">
+    <div class="sub-pane" id="sub-4-2">
       <div class="card">
         <div class="card-h"><span class="card-title">Мережа LAN та WireGuard WAN (60-с безпечний відкат)</span><button class="btn sm" onclick="refreshNet()">Оновити</button></div>
         <div class="grid3">
@@ -691,11 +781,14 @@ summary{cursor:pointer;font-weight:600;font-size:12px;color:var(--text-sec)}
       </div>
     </div>
 
-    <div class="sub-pane" id="sub-3-3">
+    <div class="sub-pane" id="sub-4-3">
       <div class="card">
         <div class="card-h">
           <span class="card-title" id="cpuMapTitle">Карта ізоляції фізичних ядер процесора</span>
-          <span class="badge ok mono" id="rtJitterBadge">RT P99: — мкс</span>
+          <div class="row">
+            <span class="badge ok mono" id="rtJitterBadge">RT P99: — мкс</span>
+            <button class="btn sm warn" type="button" onclick="resetRtJitterPeaks()" data-write="1">Скинути пік RT</button>
+          </div>
         </div>
         <div id="cpuGrid" class="cpu-grid"></div>
       </div>
@@ -939,22 +1032,23 @@ function syncOnAirButton(locked){
   const b = document.getElementById('onAirBtn');
   if (!b) return;
   b.className = onAirLocked ? 'btn sm onair-live' : 'btn sm';
-  b.textContent = onAirLocked ? '● ON AIR' : 'ON AIR';
+  b.textContent = onAirLocked ? '🔒 Блок налаштувань' : '🔓 Блок налаштувань';
 }
 
-/* Navigation & RBAC Layout */
+/* Navigation & RBAC Layout (5 Tabs: 0=Швидкий Ефір, 1=Пульт і Запис, 2=Матриця, 3=Сцена та MIDI, 4=Система) */
 function showTab(i){
   sessionStorage.setItem('chrono_tab', String(i));
-  for (let k = 0; k < 4; ++k) {
+  for (let k = 0; k < 5; ++k) {
     const p = document.getElementById('tab-' + k);
     const b = document.getElementById('nav-' + k);
     if (p) p.classList.toggle('active', k === i);
     if (b) b.classList.toggle('active', k === i);
   }
-  if (i === 0) { refreshVault(); refreshMt(); refreshScenes(); refreshAudioRuntime(); }
-  if (i === 1) { refreshFabric(false); }
-  if (i === 2) { refreshStagePreamps(); refreshCfxRack(); refreshIemBuses(); refreshAudioDevices(); refreshMidi(); }
-  if (i === 3) { refreshUsers(); refreshRequests(); refreshUpdateStatus(); refreshNet(); refreshEvents(); }
+  if (i === 0) { refreshQuickAir(); }
+  if (i === 1) { refreshVault(); refreshMt(); refreshScenes(); refreshAudioRuntime(); }
+  if (i === 2) { refreshFabric(false); }
+  if (i === 3) { refreshStagePreamps(); refreshCfxRack(); refreshIemBuses(); refreshAudioDevices(); refreshMidi(); }
+  if (i === 4) { refreshUsers(); refreshRequests(); refreshUpdateStatus(); refreshNet(); refreshEvents(); }
 }
 function showSub(tab, idx){
   sessionStorage.setItem('chrono_sub_' + tab, String(idx));
@@ -964,12 +1058,12 @@ function showSub(tab, idx){
     if (p) p.classList.toggle('active', k === idx);
     if (b) b.classList.toggle('active', k === idx);
   }
-  if (tab === 2 && idx === 3) refreshCfxRack();
-  if (tab === 2 && idx === 4) refreshIemBuses();
-  if (tab === 3 && idx === 3) refreshEvents();
+  if (tab === 3 && idx === 3) refreshCfxRack();
+  if (tab === 3 && idx === 4) refreshIemBuses();
+  if (tab === 4 && idx === 3) refreshEvents();
 }
-function openRequestsPane(){ showTab(3); showSub(3, 0); refreshRequests(); }
-function openUsersPane(){ showTab(3); showSub(3, 0); refreshUsers(); }
+function openRequestsPane(){ showTab(4); showSub(4, 0); refreshRequests(); }
+function openUsersPane(){ showTab(4); showSub(4, 0); refreshUsers(); }
 
 function applyRbacView(role, user, auxBus){
   curRole = role || ''; curUser = user || ''; curAux = auxBus || 1;
@@ -994,8 +1088,8 @@ function applyRbacView(role, user, auxBus){
   document.getElementById('workspace').style.display = isTalent ? 'none' : 'block';
   document.getElementById('mainNav').style.display = isTalent ? 'none' : 'flex';
   document.getElementById('onAirBtn').style.display = (!isTalent && !isObs) ? 'inline-block' : 'none';
-  document.getElementById('nav-2').style.display = isObs ? 'none' : 'inline-block';
-  document.getElementById('nav-3').style.display = isAdmin ? 'inline-block' : 'none';
+  document.getElementById('nav-3').style.display = isObs ? 'none' : 'inline-block';
+  document.getElementById('nav-4').style.display = isAdmin ? 'inline-block' : 'none';
 
   document.querySelectorAll('[data-write="1"]').forEach(el => {
     el.disabled = isObs;
@@ -1006,14 +1100,14 @@ function applyRbacView(role, user, auxBus){
     renderTalentMixer(curAux);
   } else {
     let savedTab = parseInt(sessionStorage.getItem('chrono_tab') || '0', 10);
-    if (isNaN(savedTab) || savedTab < 0 || savedTab > 3) savedTab = 0;
-    if (savedTab === 3 && !isAdmin) savedTab = 0;
-    if (savedTab === 2 && isObs) savedTab = 0;
+    if (isNaN(savedTab) || savedTab < 0 || savedTab > 4) savedTab = 0;
+    if (savedTab === 4 && !isAdmin) savedTab = 0;
+    if (savedTab === 3 && isObs) savedTab = 0;
     showTab(savedTab);
-    const s2 = parseInt(sessionStorage.getItem('chrono_sub_2') || '0', 10);
-    if (!isNaN(s2)) showSub(2, s2);
     const s3 = parseInt(sessionStorage.getItem('chrono_sub_3') || '0', 10);
-    if (!isNaN(s3) && isAdmin) showSub(3, s3);
+    if (!isNaN(s3)) showSub(3, s3);
+    const s4 = parseInt(sessionStorage.getItem('chrono_sub_4') || '0', 10);
+    if (!isNaN(s4) && isAdmin) showSub(4, s4);
     connectTelemetryWs();
     if (isAdmin) refreshRequests();
   }
@@ -1140,10 +1234,205 @@ function sendTalentFader(bus, stemCh, idx, val){
 }
 function resetTalentMix(){ renderTalentMixer(curAux); }
 
-/* Live & Record, Vault, Remote PFL (ulac256.wasm + WebAudio), Multitrack, Scenes */
+/* Live & Record, Quick On-Air (1..256 ch), Vault, Remote PFL, Multitrack, Scenes */
+let qaState = { active:false, mode:'multitrack', channels:64, loop:true, totalFrames:384000, posFrame:0, sr:48000, peaks:[] };
+
+function qaSyncUiCards(){
+  const isAlsa = (qaState.mode === 'alsa');
+  const cA = document.getElementById('qaCardAlsa'), cM = document.getElementById('qaCardMt');
+  if (cA) cA.style.borderColor = isAlsa ? 'var(--blue)' : 'var(--border)';
+  if (cM) cM.style.borderColor = !isAlsa ? 'var(--blue)' : 'var(--border)';
+  const bA = document.getElementById('qaAlsaSelBadge'), bM = document.getElementById('qaMtSelBadge');
+  if (bA) { bA.textContent = isAlsa ? '✓ Обрано' : 'Обрати'; bA.className = isAlsa ? 'badge ok' : 'badge'; }
+  if (bM) { bM.textContent = !isAlsa ? '✓ Обрано' : 'Обрати'; bM.className = !isAlsa ? 'badge ok' : 'badge'; }
+  document.querySelectorAll('#qaChPills button').forEach(btn => {
+    const bc = parseInt(btn.getAttribute('data-ch')||'64', 10);
+    btn.className = (bc === qaState.channels) ? 'btn sm blue' : 'btn sm';
+  });
+  const selVal = (document.getElementById('qaSessionSel')||{}).value || 'builtin';
+  const chWrap = document.getElementById('qaChCountWrap');
+  if (chWrap) chWrap.style.opacity = (!isAlsa && selVal !== 'builtin') ? '0.6' : '1';
+  const goBtn = document.getElementById('qaGoAirBtn');
+  if (goBtn) {
+    if (qaState.active) {
+      goBtn.className = 'btn danger';
+      goBtn.textContent = '■ ЗУПИНИТИ ЕФІР (' + qaState.channels + ' КАН.)';
+    } else {
+      goBtn.className = 'btn ok';
+      goBtn.textContent = '▶ ПУСК В ЕФІР (' + qaState.channels + ' КАНАЛИ)';
+    }
+  }
+  const mtTitle = document.getElementById('qaMeterTitle');
+  if (mtTitle) mtTitle.textContent = 'Жива активність каналів на виході сервера (1..' + qaState.channels + ')';
+}
+function qaSelectSource(m){
+  qaState.mode = m;
+  qaSyncUiCards();
+  if (qaState.active) qaApplyLive(true);
+}
+function qaSetChannels(ch){
+  qaState.channels = ch;
+  qaSyncUiCards();
+  if (qaState.active) qaApplyLive(true);
+}
+function qaOnSessionChange(){
+  const sel = document.getElementById('qaSessionSel');
+  if (!sel) return;
+  const opt = sel.options[sel.selectedIndex];
+  if (opt && opt.dataset && opt.dataset.ch) {
+    const sc = parseInt(opt.dataset.ch, 10);
+    if (sc > 0) qaState.channels = sc;
+  }
+  qaState.mode = 'multitrack';
+  qaSyncUiCards();
+  if (qaState.active) qaApplyLive(true);
+}
+async function qaApplyLive(wantActive){
+  const selVal = (document.getElementById('qaSessionSel')||{}).value || 'builtin';
+  let body = { action: wantActive ? 'start' : 'stop', active: wantActive ? 1 : 0, channels: qaState.channels, loop_enabled: qaState.loop ? 1 : 0 };
+  if (qaState.mode === 'alsa') {
+    body.source = 'alsa';
+  } else if (selVal.startsWith('vault:')) {
+    body.source = 'vault';
+    body.vault_file = selVal.slice(6);
+  } else if (selVal.startsWith('sess:')) {
+    body.source = 'session';
+    body.session_id = selVal.slice(5);
+  } else {
+    body.source = 'builtin';
+  }
+  const r = await apiPost('/api/v1/quick-air/control', body, wantActive ? ('ПУСК В ЕФІР (' + qaState.channels + ' кан.)') : 'Ефір зупинено');
+  if (r.status === 200) {
+    qaState.active = wantActive;
+    qaSyncUiCards();
+    setTimeout(refreshQuickAir, 120);
+  }
+}
+async function qaToggleOnAir(){ await qaApplyLive(!qaState.active); }
+async function qaTransport(act){ await apiPost('/api/v1/quick-air/control', { action: act }); setTimeout(refreshQuickAir, 100); }
+async function qaToggleLoop(){
+  qaState.loop = !qaState.loop;
+  const b = document.getElementById('qaLoopBtn');
+  if (b) { b.textContent = '🔁 Loop: ' + (qaState.loop ? 'УВІМК' : 'ВИМК'); b.className = qaState.loop ? 'btn sm blue' : 'btn sm'; }
+  await apiPost('/api/v1/quick-air/control', { action:'loop', loop_enabled: qaState.loop ? 1 : 0 });
+}
+async function qaSeekClick(ev){
+  const bar = document.getElementById('qaTimelineBar');
+  if (!bar || !qaState.totalFrames) return;
+  const rc = bar.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (ev.clientX - rc.left) / Math.max(1, rc.width)));
+  const frame = Math.floor(ratio * qaState.totalFrames);
+  await apiPost('/api/v1/quick-air/control', { action:'seek', frame: frame });
+  refreshQuickAir();
+}
+async function qaUploadFolder(fileList){
+  if (!fileList || !fileList.length) return;
+  const wavs = Array.from(fileList).filter(f => /\.(wav|rf64|bw64)$/i.test(f.name));
+  const st = document.getElementById('qaUploadStatus');
+  if (!wavs.length) { if (st) st.textContent = 'У папці не знайдено WAV / RF64 файлів'; return; }
+  const folderName = (wavs[0].webkitRelativePath && wavs[0].webkitRelativePath.includes('/'))
+    ? wavs[0].webkitRelativePath.split('/')[0]
+    : ('Сесія ' + wavs.length + ' кан.');
+  if (st) st.textContent = 'Створення сесії «' + folderName + '»...';
+  const cr = await apiPost('/api/v1/multitrack/session/create', { title: folderName, pin_to_ram: true });
+  const sid = cr.data && cr.data.session_id;
+  if (!sid) { if (st) st.textContent = 'Помилка створення сесії'; return; }
+  for (let i = 0; i < wavs.length; ++i) {
+    const cleanName = wavs[i].name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    if (st) st.textContent = 'Завантаження ' + (i + 1) + '/' + wavs.length + ': ' + wavs[i].name;
+    await api('/api/v1/multitrack/session/upload?session_id=' + encodeURIComponent(sid) + '&name=' + encodeURIComponent(String(i+1).padStart(3,'0') + '_' + cleanName),
+              { method:'POST', body: wavs[i], timeoutMs: 120000 });
+  }
+  if (st) st.textContent = 'Фіналізація ' + wavs.length + ' доріжок...';
+  await apiPost('/api/v1/multitrack/session/finalize', { session_id: sid, title: folderName });
+  if (st) st.textContent = '✓ Завантажено: ' + folderName + ' (' + wavs.length + ' файлів)';
+  await refreshQuickAir();
+  const sel = document.getElementById('qaSessionSel');
+  if (sel) { sel.value = 'sess:' + sid; qaOnSessionChange(); }
+}
+function drawQaMeters(){
+  const cv = document.getElementById('qaMeterCanvas');
+  if (!cv || cv.offsetParent === null) return;
+  const ctx = cv.getContext('2d');
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const n = Math.max(8, Math.min(256, qaState.channels || 64));
+  const bw = cv.width / n;
+  const pks = qaState.peaks || [];
+  for (let i = 0; i < n; ++i) {
+    const db = (pks[i] != null ? pks[i] : -1200) / 10.0;
+    const cl = Math.max(-60, Math.min(0, db));
+    const h = cl <= -59.5 ? 2 : Math.max(3, ((cl + 60) / 60) * (cv.height - 14));
+    ctx.fillStyle = cl > -3 ? '#E85A5A' : (cl > -12 ? '#E5A043' : (cl > -58 ? '#38C172' : '#2C2C32'));
+    ctx.fillRect(i * bw + (bw > 4 ? 1 : 0), cv.height - h - 10, Math.max(1, bw - (bw > 4 ? 2 : 0.4)), h);
+  }
+  ctx.fillStyle = '#8E8E98';
+  ctx.font = '10px Consolas, monospace';
+  const step = n <= 16 ? 1 : (n <= 32 ? 2 : (n <= 64 ? 4 : (n <= 128 ? 8 : 16)));
+  for (let i = 0; i < n; i += step) {
+    ctx.fillText(String(i + 1), i * bw + 1, cv.height - 1);
+  }
+}
+async function refreshQuickAir(){
+  const r = await apiPoll('qa_status', '/api/v1/quick-air/status', 3500);
+  if (!r || r.status !== 200) return;
+  try {
+    const d = await r.json();
+    qaState.active = !!d.active;
+    if (d.active) {
+      qaState.mode = (d.source === 0) ? 'alsa' : 'multitrack';
+      if (d.channels > 0) qaState.channels = d.channels;
+    }
+    qaState.loop = !!d.loop_enabled;
+    qaState.posFrame = d.mt_pos_frame || 0;
+    qaState.totalFrames = d.mt_total_frames || 384000;
+    qaState.sr = d.mt_sample_rate || 48000;
+    qaState.peaks = d.peaks_x10 || [];
+
+    const lb = document.getElementById('qaLiveBadge');
+    if (lb) {
+      lb.textContent = d.active ? ('● В ЕФІРІ • ' + (d.label || (qaState.channels + ' кан.'))) : '○ Очікування пуску';
+      lb.className = d.active ? 'badge ok' : 'badge';
+    }
+    const sb = document.getElementById('qaSubsBadge');
+    if (sb) sb.textContent = 'Клієнтів CrossLink: ' + (d.subscribers || 0);
+    const ai = document.getElementById('qaAlsaInfo');
+    if (ai) ai.textContent = 'Пристрій: ' + (d.alsa_card || 'ALSA MMAP') + ' • Входів: ' + (d.alsa_in_ch || 2) + ' кан. • 48 кГц';
+    const tl = document.getElementById('qaTimeLbl');
+    if (tl) tl.textContent = fmtSec(qaState.posFrame, qaState.sr) + ' / ' + fmtSec(qaState.totalFrames, qaState.sr);
+    const tf = document.getElementById('qaTimelineFill');
+    if (tf) tf.style.width = (qaState.totalFrames ? Math.min(100, (qaState.posFrame * 100) / qaState.totalFrames) : 0).toFixed(1) + '%';
+    const lbtn = document.getElementById('qaLoopBtn');
+    if (lbtn) { lbtn.textContent = '🔁 Loop: ' + (qaState.loop ? 'УВІМК' : 'ВИМК'); lbtn.className = qaState.loop ? 'btn sm blue' : 'btn sm'; }
+
+    const sel = document.getElementById('qaSessionSel');
+    if (sel && document.activeElement !== sel) {
+      const prev = sel.value || 'builtin';
+      let opts = `<option value="builtin">★ Вбудований музичний ансамбль (миттєвий старт, 0 файлів на диску)</option>`;
+      (d.sessions || []).forEach(s => {
+        if (s.id === 'builtin_ensemble') return;
+        opts += `<option value="sess:${escHtml(s.id)}" data-ch="${s.channels||64}">🎵 ${escHtml(s.title||s.id)} (${s.channels||0} кан.)</option>`;
+      });
+      (d.vault_files || []).forEach(v => {
+        opts += `<option value="vault:${escHtml(v.name)}">📼 Архів RF64: ${escHtml(v.name)} (${((v.bytes||0)/1048576).toFixed(1)} МіБ)</option>`;
+      });
+      if (sel.dataset.optSig !== opts) {
+        sel.dataset.optSig = opts;
+        sel.innerHTML = opts;
+        if (Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+      }
+    }
+    qaSyncUiCards();
+    drawQaMeters();
+  } catch(_){}
+}
+async function resetRtJitterPeaks(){
+  const r = await apiPost('/api/v1/system/reset-rt-jitter', {}, 'Піки RT джитеру скинуто');
+  if (r.status === 200) showToast('✓ Пікові значення RT джитеру скинуто', 'ok');
+}
+
 async function toggleOnAir(){
   const target = !onAirLocked;
-  const r = await apiPost('/api/v1/system/on-air', { locked: target }, target ? 'Захист ON AIR увімкнено' : 'Захист ON AIR знято');
+  const r = await apiPost('/api/v1/system/on-air', { locked: target }, target ? 'Блок налаштувань увімкнено' : 'Блок налаштувань знято');
   if (r.status === 200) syncOnAirButton(target);
 }
 async function refreshAudioRuntime(){
@@ -2481,11 +2770,13 @@ function attachEnhancedSliders(){
 /* Guarded background poll (only polls active tab, respects inFlight & never clobbers focused DOM!) */
 setInterval(() => {
   if (!token || !curRole || curRole.toUpperCase().includes('TALENT')) return;
-  const tab1 = document.getElementById('tab-1');
-  if (tab1 && tab1.classList.contains('active')) refreshFabric(false);
   const tab0 = document.getElementById('tab-0');
-  if (tab0 && tab0.classList.contains('active')) refreshAudioRuntime();
-}, 3000);
+  if (tab0 && tab0.classList.contains('active')) refreshQuickAir();
+  const tab1 = document.getElementById('tab-1');
+  if (tab1 && tab1.classList.contains('active')) refreshAudioRuntime();
+  const tab2 = document.getElementById('tab-2');
+  if (tab2 && tab2.classList.contains('active')) refreshFabric(false);
+}, 750);
 
 setInterval(() => {
   const led = document.getElementById('wsPulseDot');
