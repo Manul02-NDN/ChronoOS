@@ -723,10 +723,10 @@ inline void build_musical_ensemble_table(std::vector<int32_t> &table) {
         hp_hat_prev = white;
         lp_hat += 0.45 * (hp_in - lp_hat);
 
-        /* Seamless 20 ms micro-fade at loop edges (frames 0..960 and end-960..end) */
+        /* Smooth raised-cosine 10 ms micro-fade at loop edges (frames 0..480 and end-480..end) */
         double loop_win = 1.0;
-        if (f < 480U) loop_win = static_cast<double>(f) / 480.0;
-        else if (f + 480U > kEnsembleLoopFrames) loop_win = static_cast<double>(kEnsembleLoopFrames - f) / 480.0;
+        if (f < 480U) loop_win = 0.5 * (1.0 - std::cos(3.14159265358979323846 * static_cast<double>(f) / 480.0));
+        else if (f + 480U > kEnsembleLoopFrames) loop_win = 0.5 * (1.0 - std::cos(3.14159265358979323846 * static_cast<double>(kEnsembleLoopFrames - f) / 480.0));
 
         float v[kEnsembleVoices]{};
 
@@ -1276,6 +1276,10 @@ public:
         /* Pre-allocate SPSC ring & RT crossfade buffers ONCE at startup (rt_alloc == 0!) */
         ring_.resize(kMtRingSlots);
         prev_tail_.assign(kMtMaxCh * kMtFadeSamples, 0);
+        last_out_.assign(kMtMaxCh, 0);
+        last_slope_.assign(kMtMaxCh, 0);
+        xfade_base_.assign(kMtMaxCh, 0);
+        xfade_slope_.assign(kMtMaxCh, 0);
         for (uint32_t i = 0; i < kMtFadeSamples; ++i) {
             const double ph = 3.14159265358979323846 * static_cast<double>(i) / static_cast<double>(kMtFadeSamples);
             fade_lut_[i] = static_cast<float>(0.5 * (1.0 - std::cos(ph)));
@@ -1301,9 +1305,10 @@ public:
         load_seq_.fetch_add(1U, std::memory_order_release);
     }
 
-    /* Instant Zero-Disk-Wait Built-in Musical Ensemble (8..256 ch, default 64 ch, rt_alloc == 0 on RT cores!) */
-    void request_builtin_ensemble(uint16_t num_ch, uint8_t mode, uint8_t loop_en, bool auto_play) noexcept {
+    /* Instant Zero-Disk-Wait Built-in Musical Ensemble or Phase-Continuous Sine Triad (8..256 ch, rt_alloc == 0!) */
+    void request_builtin_ensemble(uint16_t num_ch, uint8_t mode, uint8_t loop_en, bool auto_play, bool sine_triad = false) noexcept {
         req_builtin_ch_.store(static_cast<uint16_t>(std::clamp<uint32_t>(num_ch, 1U, kMtMaxCh)), std::memory_order_relaxed);
+        req_builtin_sine_.store(sine_triad ? 1U : 0U, std::memory_order_relaxed);
         req_mode_.store(mode, std::memory_order_relaxed);
         req_loop_.store(loop_en ? 1U : 0U, std::memory_order_relaxed);
         req_autoplay_.store(auto_play ? 1U : 0U, std::memory_order_relaxed);
@@ -1383,6 +1388,11 @@ public:
         out_ch = nch;
 
         if ((blk.flags & 1U) != 0U) {
+            /* C1-continuous anchor from the immediately preceding output sample (ZERO 240-sample jump-back!) */
+            for (uint32_t c = 0; c < nch; ++c) {
+                xfade_base_[c]  = last_out_[c];
+                xfade_slope_[c] = std::clamp<int32_t>(last_slope_[c], -65536, 65536);
+            }
             xfade_rem_ = kMtFadeSamples;
         }
 
@@ -1399,6 +1409,7 @@ public:
             const uint32_t xf_idx = do_xf ? (kMtFadeSamples - xfade_rem_) : 0U;
             const float xf_in  = do_xf ? fade_lut_[xf_idx] : 1.0f;
             const float xf_out = 1.0f - xf_in;
+            const float damp   = do_xf ? (xf_out * xf_out) : 0.0f;
             const bool bit_exact = (unity_trim && !do_xf && env_gain_ >= 0.9999f);
 
             for (uint32_t c = 0; c < nch; ++c) {
@@ -1407,17 +1418,19 @@ public:
                 if (!bit_exact) {
                     float vf = static_cast<float>(cur);
                     if (do_xf) {
-                        const int32_t old_v = prev_tail_[c * kMtFadeSamples + xf_idx];
-                        vf = vf * xf_in + static_cast<float>(old_v) * xf_out;
+                        const float extrap = std::clamp(
+                            static_cast<float>(xfade_base_[c]) +
+                            static_cast<float>(xfade_slope_[c]) * static_cast<float>(xf_idx + 1U) * damp,
+                            -8388608.0f, 8388607.0f);
+                        vf = vf * xf_in + extrap * xf_out;
                     }
                     vf *= (env_gain_ * trim_lin);
                     out_v = clamp_i24(static_cast<int64_t>(std::lrintf(vf)));
                 }
                 dst_planar[c * kMtBlockSamples + i] = out_v;
-                /* Maintain rolling 240-sample history for clickless boundary crossfade */
-                prev_tail_[c * kMtFadeSamples + tail_pos_] = out_v;
+                last_slope_[c] = out_v - last_out_[c];
+                last_out_[c]   = out_v;
             }
-            tail_pos_ = (tail_pos_ + 1U) % kMtFadeSamples;
             if (do_xf) --xfade_rem_;
         }
 
@@ -1631,15 +1644,35 @@ private:
         if (xfs_fd_ >= 0) { ::close(xfs_fd_); xfs_fd_ = -1; }
         ram_pcm_.clear();
 
-        if (ensemble_table_.empty()) {
+        const bool want_sine = (req_builtin_sine_.load(std::memory_order_relaxed) != 0U);
+        if (!want_sine && ensemble_table_.empty()) {
             build_musical_ensemble_table(ensemble_table_);
             for (uint32_t c = 0; c < kMtMaxCh; ++c) {
                 map_ensemble_channel(c, ens_ch_voice_[c], ens_ch_delay_[c], ens_ch_gain_[c]);
             }
         }
+        if (want_sine && sine_triad_table_.empty()) {
+            /* Exact integer-period 440 / 550 / 660 Hz sinusoidal triad over 384,000 samples (8.000000 s @ 48 kHz):
+               3520, 4400, and 5280 exact cycles -> C-infinity continuous across Loop wraparound (0.000000 seam error)! */
+            sine_triad_table_.assign(2U * kEnsembleLoopFrames, 0);
+            constexpr double kTwoPi = 6.28318530717958647692;
+            constexpr double kInvFs = 1.0 / static_cast<double>(kMtTargetRate);
+            for (uint32_t f = 0; f < kEnsembleLoopFrames; ++f) {
+                const double t = static_cast<double>(f) * kInvFs;
+                const double s_l = 0.085 * std::sin(kTwoPi * 440.0 * t) +
+                                   0.065 * std::sin(kTwoPi * 550.0 * t) +
+                                   0.050 * std::sin(kTwoPi * 660.0 * t);
+                const double s_r = 0.085 * std::sin(kTwoPi * 440.0 * t + 0.5235987756) +
+                                   0.065 * std::sin(kTwoPi * 550.0 * t + 1.0471975512) +
+                                   0.050 * std::sin(kTwoPi * 660.0 * t + 1.5707963268);
+                sine_triad_table_[f]                       = float_to_i24(static_cast<float>(s_l));
+                sine_triad_table_[kEnsembleLoopFrames + f] = float_to_i24(static_cast<float>(s_r));
+            }
+        }
 
         const uint16_t nch = std::clamp<uint16_t>(req_builtin_ch_.load(std::memory_order_relaxed), 1U, kMtMaxCh);
         builtin_active_    = true;
+        builtin_sine_      = want_sine;
         cur_wi_            = WavInfo{};
         cur_wi_.format_tag = 1U;
         cur_wi_.channels   = nch;
@@ -1649,21 +1682,24 @@ private:
         cur_wi_.total_frames = kEnsembleLoopFrames;
         cur_wi_.data_bytes   = static_cast<uint64_t>(kEnsembleLoopFrames) * cur_wi_.block_align;
 
-        const bool keep_pos = (read_frame_ > 0ULL && read_frame_ < kEnsembleLoopFrames);
+        const bool keep_pos = !want_sine && (read_frame_ > 0ULL && read_frame_ < kEnsembleLoopFrames);
         if (!keep_pos) read_frame_ = 0ULL;
         buf_start_fr_ = 0ULL;
         buf_valid_fr_ = 0ULL;
 
         for (uint32_t c = 0; c < kMtMaxCh; ++c) {
             std::memset(track_names_[c].data(), 0, 24);
-            format_demo_track_name(c, track_names_[c].data());
+            if (want_sine) std::snprintf(track_names_[c].data(), 24, "Triad %03u", c + 1U);
+            else format_demo_track_name(c, track_names_[c].data());
         }
         names_gen_.fetch_add(1U, std::memory_order_release);
 
-        std::snprintf(session_id_buf_.data(), session_id_buf_.size(), "builtin_ensemble");
-        std::snprintf(title_buf_.data(), title_buf_.size(), "Музичний ансамбль (%u кан.)", static_cast<unsigned>(nch));
+        std::snprintf(session_id_buf_.data(), session_id_buf_.size(), want_sine ? "builtin_sine_triad" : "builtin_ensemble");
+        std::snprintf(title_buf_.data(), title_buf_.size(),
+                      want_sine ? "Синус-тріада (%u кан.)" : "Музичний ансамбль (%u кан.)",
+                      static_cast<unsigned>(nch));
 
-        ram_bytes_.store(ensemble_table_.size() * sizeof(int32_t), std::memory_order_relaxed);
+        ram_bytes_.store((want_sine ? sine_triad_table_.size() : ensemble_table_.size()) * sizeof(int32_t), std::memory_order_relaxed);
         channels_.store(nch, std::memory_order_release);
         total_frames_.store(kEnsembleLoopFrames, std::memory_order_release);
         if (!keep_pos) pos_frame_.store(0ULL, std::memory_order_relaxed);
@@ -1696,6 +1732,20 @@ private:
 
         const uint64_t avail_tot = (frame_pos < cur_wi_.total_frames) ? (cur_wi_.total_frames - frame_pos) : 0ULL;
         const uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(kMtBlockSamples, avail_tot));
+
+        if (builtin_active_ && builtin_sine_ && !sine_triad_table_.empty()) {
+            for (uint32_t c = 0; c < nch; ++c) {
+                const int32_t *vsrc = sine_triad_table_.data() + ((c & 1U) ? kEnsembleLoopFrames : 0U);
+                int32_t *cdst = &blk.pcm[c * kMtBlockSamples];
+                for (uint32_t i = 0; i < n; ++i) {
+                    cdst[i] = vsrc[(frame_pos + i) % kEnsembleLoopFrames];
+                }
+                if (n < kMtBlockSamples) {
+                    std::memset(&cdst[n], 0, sizeof(int32_t) * (kMtBlockSamples - n));
+                }
+            }
+            return;
+        }
 
         if (builtin_active_ && !ensemble_table_.empty()) {
             for (uint32_t c = 0; c < nch; ++c) {
@@ -1823,7 +1873,8 @@ private:
                     if (read_frame_ >= lb) {
                         if (loop_en_.load(std::memory_order_relaxed)) {
                             read_frame_ = la;
-                            next_boundary_flag_ = 1U; /* 5 ms clickless A-B loop wrap! */
+                            /* Periodic built-in tables (384,000 samples) are already C1/C-inf seamless across 383,999 -> 0! */
+                            next_boundary_flag_ = (builtin_active_ && la == 0ULL && lb == kEnsembleLoopFrames) ? 0U : 1U;
                         } else {
                             if (state_.load(std::memory_order_acquire) == MT_PLAYING && r == w) {
                                 state_.store(MT_STOPPED, std::memory_order_release);
@@ -1850,6 +1901,10 @@ private:
 
     /* RT-thread private fade state (CPU 4-9 only) */
     std::vector<int32_t> prev_tail_;
+    std::vector<int32_t> last_out_;
+    std::vector<int32_t> last_slope_;
+    std::vector<int32_t> xfade_base_;
+    std::vector<int32_t> xfade_slope_;
     float    fade_lut_[kMtFadeSamples]{};
     float    env_gain_  = 0.0f;
     uint32_t tail_pos_  = 0;
@@ -1863,7 +1918,9 @@ private:
     uint64_t             buf_valid_fr_ = 0;
     uint16_t             next_boundary_flag_ = 0;
     bool                 builtin_active_     = false;
+    bool                 builtin_sine_       = false;
     std::vector<int32_t> ensemble_table_;
+    std::vector<int32_t> sine_triad_table_;
     std::array<uint32_t, kMtMaxCh> ens_ch_voice_{};
     std::array<uint32_t, kMtMaxCh> ens_ch_delay_{};
     std::array<float, kMtMaxCh>    ens_ch_gain_{};
@@ -1891,6 +1948,7 @@ private:
     std::atomic<uint32_t> load_seq_{0};
     std::atomic<uint32_t> builtin_seq_{0};
     std::atomic<uint16_t> req_builtin_ch_{64};
+    std::atomic<uint8_t>  req_builtin_sine_{0};
     std::atomic<uint8_t>  req_autoplay_{0};
     std::atomic<uint8_t>  req_mode_{MT_MODE_VIRTUAL_SOUNDCHECK};
     std::atomic<uint8_t>  req_pin_{0};

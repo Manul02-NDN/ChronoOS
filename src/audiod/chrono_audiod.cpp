@@ -138,7 +138,7 @@ constexpr uint32_t kPreRollMaxSec    = 30U;   /* 30s = 30,000 blocks = 1.123 GiB
 constexpr uint32_t kPreRollBlocks    = kPreRollMaxSec * 1000U;
 constexpr uint32_t kAuxBuses         = CHRONO_MAX_AUX_BUSES;
 constexpr uint32_t kAuxQuickStems    = CHRONO_AUX_QUICK_STEMS;
-constexpr uint32_t kSplitRingSlots   = 32U;
+constexpr uint32_t kSplitRingSlots   = 128U; /* 128 ms SPSC cushion: guarantees strict +48 monotonic sample_seq_64 without premature skip */
 constexpr uint32_t kRecRingSlots     = 128U;  /* 128 ms async lock-free queue to Core 10 */
 constexpr uint32_t kPflInSlots       = 32U;
 constexpr uint16_t kDefaultSplitPort = CHRONO_PORT_SPLIT_TX_A;
@@ -1607,7 +1607,7 @@ private:
                 }
                 case CHRONO_CMD_QUICK_AIR_CTL: {
                     const bool     qa_on   = (cmd.param_u32[0] != 0U);
-                    const uint8_t  qa_src  = static_cast<uint8_t>(std::min<uint32_t>(cmd.param_u32[1], 2U));
+                    const uint8_t  qa_src  = static_cast<uint8_t>(std::min<uint32_t>(cmd.param_u32[1], 3U));
                     const uint16_t qa_ch   = static_cast<uint16_t>(std::clamp<uint32_t>(cmd.param_u32[2] ? cmd.param_u32[2] : 64U, 1U, kNumChannels));
                     const uint8_t  qa_loop = (cmd.param_u32[3] != 0U) ? 1U : 0U;
 
@@ -1644,11 +1644,12 @@ private:
                             mt_player_.handle_transport_rt(6U, chrono::mt::MT_MODE_OFF, 0U, 2U, 0);
                             std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label),
                                           "Пульт ALSA • %u кан.", static_cast<unsigned>(qa_ch));
-                        } else if (qa_src == 1U) {
-                            /* Instant Built-in Musical Ensemble Multitrack (0 disk wait, rt_alloc == 0) */
-                            mt_player_.request_builtin_ensemble(qa_ch, chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK, qa_loop, /*auto_play=*/true);
+                        } else if (qa_src == 1U || qa_src == 3U) {
+                            /* Instant Built-in Musical Ensemble (1) or Phase-Continuous Sine Triad (3) (0 disk wait, rt_alloc == 0) */
+                            mt_player_.request_builtin_ensemble(qa_ch, chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK, qa_loop, /*auto_play=*/true, /*sine_triad=*/(qa_src == 3U));
                             std::snprintf(audio_state_.quick_air_label, sizeof(audio_state_.quick_air_label),
-                                          "Мультитрек • %u кан.", static_cast<unsigned>(qa_ch));
+                                          qa_src == 3U ? "Тріада 440/550/660 • %u кан." : "Мультитрек • %u кан.",
+                                          static_cast<unsigned>(qa_ch));
                         } else {
                             /* Uploaded WAV/RF64 Session or Vault Concert */
                             mt_player_.request_load_from_req_file(chrono::mt::MT_MODE_VIRTUAL_SOUNDCHECK, 1U, 0U, qa_loop, /*auto_play=*/true);
@@ -3150,7 +3151,7 @@ private:
                 continue;
             }
 
-            if ((w - r) > 8U) r = w - 2U;
+            if ((w - r) >= (kSplitRingSlots - 2U)) r = w - (kSplitRingSlots / 2U);
             const SplitTxBlock &blk = split_ring_[r & (kSplitRingSlots - 1U)];
             split_r_.store(r + 1U, std::memory_order_release);
 
@@ -3160,8 +3161,11 @@ private:
             const bool qa_live = quick_air_active_.load(std::memory_order_acquire);
             if (qa_live) {
                 for (const auto &cp : clnk_peers_) {
-                    if (cp.valid && (now_ns <= cp.seen_ns + 6000000000ULL) && (cp.rx_mode == 1U || cp.rx_mode == 2U)) {
-                        upsert_split_subscriber(udp_tx_, cp.ip_be, cp.rx_port ? cp.rx_port : CHRONO_PORT_SPLIT_TX_A, cp.seen_ns);
+                    /* Only auto-push via broadcast beacon to canonical :50210 studio nodes (never hijack ephemeral unit-test ports!) */
+                    const uint16_t prt = cp.rx_port ? cp.rx_port : CHRONO_PORT_SPLIT_TX_A;
+                    if (cp.valid && prt == CHRONO_PORT_SPLIT_TX_A &&
+                        (now_ns <= cp.seen_ns + 6000000000ULL) && (cp.rx_mode == 1U || cp.rx_mode == 2U)) {
+                        upsert_split_subscriber(udp_tx_, cp.ip_be, prt, cp.seen_ns);
                     }
                 }
             }

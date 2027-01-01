@@ -4672,11 +4672,12 @@ void ChronoRemoted::dispatch_json_api(ClientConn &c, std::string_view body) {
 
         const bool want_on = (act == "stop" || (has_act_i && active_i == 0)) ? false : true;
         uint32_t src_code = 1U; /* Default: Instant Built-in Musical Ensemble (64 ch) */
-        if (has_src_i) src_code = static_cast<uint32_t>(std::clamp<int64_t>(src_i, 0, 2));
-        else if (src_s == "alsa")    src_code = 0U;
-        else if (src_s == "session") src_code = 2U;
-        else if (src_s == "vault")   src_code = 2U;
-        else                         src_code = 1U;
+        if (has_src_i) src_code = static_cast<uint32_t>(std::clamp<int64_t>(src_i, 0, 3));
+        else if (src_s == "alsa")       src_code = 0U;
+        else if (src_s == "session")    src_code = 2U;
+        else if (src_s == "vault")      src_code = 2U;
+        else if (src_s == "sine_triad") src_code = 3U;
+        else                            src_code = 1U;
 
         if (want_on && src_s == "vault" && !vfile.empty()) {
             /* Zero-copy wrap /var/rec/<vfile> into a multitrack session entry if not already wrapped */
