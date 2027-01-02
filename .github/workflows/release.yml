@@ -156,16 +156,19 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-linux-iso.outputs.tag }}
-          name: ChronoOS v${{ needs.build-linux-iso.outputs.version }} — Hard-RT PREEMPT_RT Stagebox OS, 50-CFX Stage Rack & Dual-Slot A/B OTA
+          name: ChronoOS v${{ needs.build-linux-iso.outputs.version }} — Hard-RT PREEMPT_RT Stagebox OS, 256-Ch Quick On-Air & Dual-Slot A/B OTA
           make_latest: true
           generate_release_notes: true
           body: |
             ## ChronoOS v${{ needs.build-linux-iso.outputs.version }} (`v${{ needs.build-linux-iso.outputs.version }}-carbon-rt`, Open-Source MIT — Cloud-Built Hybrid Live-ISO & Ed25519 A/B OTA)
 
+            - **New in `v2.4.1` (`2.4.1-carbon-rt`):**
+              - **1-Click `1. Швидкий Ефір` (`8 / 16 / 32 / 64 / 128 / 256` channels):** Instant live stage/multitrack broadcast workflow from Web Console `:8080` or `ChronoControl v2.4.1` directly into `CrossLink Studio` (`⚡ Простий Ефір`) and `BroadcastDAW v6.5.1` / `Blackmagic Fairlight Live`.
+              - **Click-Free `C1`-Continuous Multitrack Loop Crossfade & 128-Slot Split Ring:** Smooth raised-cosine seam crossfade on looped multitrack playback, 128-slot lock-free feeder ring (`rt_alloc == 0`), and phase-continuous 64-ch sine triad generator.
             - **Direct Bootable ISO (UEFI + Legacy BIOS):** `chrono_os_installer.iso` / `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_installer.iso`
               - Copy onto a **Ventoy** USB drive, flash with **Rufus / BalenaEtcher / `dd`**, or boot in **IPMI / QEMU / Proxmox**.
               - Boots into the **Visual OS Installer** (Local DRM/FB GUI + synchronized LAN Web Installer on `http://<LAN-IP>:8080`) or **Live RAM Stagebox Trial**.
-            - **Hard-RT Engine (`CPU 4–9` `< 15 µs` max jitter):** 6 static `musl` daemons (`NEEDED == 0`), `FTZ + DAZ` subnormal-immune 50-plugin `.cfx` Stage Rack (`0` samples latency, `rt_alloc == 0`), `15/15` `0-FP` `ULAC-256` + `RAID-6` (`256×256` AoIP), `16-bus` `ChronoIEM` (`CMON2`), `260-ch RF64` blackbox recorder, Ukrainian Web Console `:8080` & native Win32/Direct2D `ChronoControl`.
+            - **Hard-RT Engine (`CPU 4–9` `< 15 µs` max jitter):** 6 static `musl` daemons (`NEEDED == 0`), `FTZ + DAZ` subnormal-immune 50-plugin `.cfx` Stage Rack (`0` samples latency, `rt_alloc == 0`), `15/15` `0-FP` `ULAC-256` + `RAID-6` (`256×256` AoIP), `16-bus` `ChronoIEM` (`CMON2`), `260-ch RF64` blackbox recorder, Ukrainian Web Console `:8080` & native Win32/Direct2D `ChronoControl v2.4.1`.
             - **Ed25519-Signed Dual-Slot A/B NVMe OTA Capsule:** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}.ota` / `chrono_os.ota` + `chrono_release.manifest`
             - **Static `musl` Linux x86_64 Daemons Bundle:** `ChronoOS-v${{ needs.build-linux-iso.outputs.version }}-linux-x86_64-musl-daemons.tar.gz`
             - **Standalone 96 MiB UEFI Factory Image & Windows Tandem SDK (SSE4.2+):** `chrono_os_v${{ needs.build-linux-iso.outputs.version }}_factory.img` · `ChronoOS-Windows-Studio-Tools-v${{ needs.build-linux-iso.outputs.version }}.zip`

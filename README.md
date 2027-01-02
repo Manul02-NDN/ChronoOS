@@ -1,30 +1,38 @@
-# ChronoOS `v2.4.0` — Серверна Hard-RT ОС для 256-канального AoIP, Сценічного Реку ChronoFX та Запису RF64
+# ChronoOS `v2.4.1` — Серверна Hard-RT ОС для 256-канального AoIP, Сценічного Реку ChronoFX та Запису RF64
 
-[![ChronoOS Release](https://img.shields.io/badge/ChronoOS-v2.4.0_carbon--rt-2EA043?style=flat-square&logo=linux)](https://github.com/Manul02-NDN/ChronoOS/releases/latest)
+[![ChronoOS Release](https://img.shields.io/badge/ChronoOS-v2.4.1_carbon--rt-2EA043?style=flat-square&logo=linux)](https://github.com/Manul02-NDN/ChronoOS/releases/latest)
 [![Kernel](https://img.shields.io/badge/Linux-6.12_LTS_PREEMPT__RT-green?style=flat-square)](kernel/chrono_x99_rt.config)
-[![Suite Client](https://img.shields.io/badge/LanVid_Suite-v6.5.0-0A84FF?style=flat-square)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![Suite Client](https://img.shields.io/badge/LanVid_Suite-v6.5.1-0A84FF?style=flat-square)](https://github.com/Manul02-NDN/lanvid/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-> **English Summary:** **ChronoOS v2.4.0 (`v2.4.0-carbon-rt`)** is a 100% open-source (`MIT`) immutable diskless RAM server operating system built on a monolithic `Linux 6.12.123 LTS PREEMPT_RT` kernel and 6 zero-dependency static `musl` C++20/C99 daemons (`NEEDED == 0`, `rt_alloc == 0`). Certified on physical multi-core Xeon hardware with **`< 15.0 µs` worst-case RT wakeup jitter** across isolated audio cores (`CPU 4–9`), hardware `FTZ + DAZ` subnormal immunity, 50 zero-latency `.cfx` Stage Rack plugins, `256×256` `0-FP` `ULAC-256` + `RAID-6` AoIP, 16-bus `ChronoIEM` (`CMON2`), 260-channel `RF64` blackbox recording, Dual-Slot A/B `Ed25519` NVMe OTA updates, an embedded Ukrainian Web Console (`:8080`), and the native Win32/Direct2D desktop controller **`ChronoControl`** (shipped in **LanVid & CrossLink Studio Suite v6.5.0**).
+> **English Summary:** **ChronoOS v2.4.1 (`v2.4.1-carbon-rt`)** is a 100% open-source (`MIT`) immutable diskless RAM server operating system built on a monolithic `Linux 6.12.123 LTS PREEMPT_RT` kernel and 6 zero-dependency static `musl` C++20/C99 daemons (`NEEDED == 0`, `rt_alloc == 0`). Certified on physical multi-core Xeon hardware with **`< 15.0 µs` worst-case RT wakeup jitter** across isolated audio cores (`CPU 4–9`), hardware `FTZ + DAZ` subnormal immunity, **1-click `1. Швидкий Ефір` (`8..256` ch)** with `C1`-continuous multitrack loop crossfade, 50 zero-latency `.cfx` Stage Rack plugins, `256×256` `0-FP` `ULAC-256` + `RAID-6` AoIP, 16-bus `ChronoIEM` (`CMON2`), 260-channel `RF64` blackbox recording, Dual-Slot A/B `Ed25519` NVMe OTA updates, an embedded Ukrainian Web Console (`:8080`), and the native Win32/Direct2D desktop controller **`ChronoControl v2.4.1`** (shipped in **LanVid & CrossLink Studio Suite v6.5.1**).
 
-**ChronoOS `v2.4.0`** — спеціалізована серверна операційна система жорсткого реального часу (**Immutable Diskless RAM-OS** на базі ядра `Linux 6.12.123 LTS PREEMPT_RT` та 6 повністю статичних `musl`-демонів із `0` зовнішніх динамічних залежностей `NEEDED == 0`), створена для виділених студійних і концертних аудіосерверів (стейджбоксів), сценічної обробки `ChronoFX` із нульовою затримкою (`0` семплів), розподіленої матриці `512×512`, персонального Wi-Fi моніторингу `ChronoIEM` та багатоканального запису `260-ch RF64`.
+**ChronoOS `v2.4.1`** — спеціалізована серверна операційна система жорсткого реального часу (**Immutable Diskless RAM-OS** на базі ядра `Linux 6.12.123 LTS PREEMPT_RT` та 6 повністю статичних `musl`-демонів із `0` зовнішніх динамічних залежностей `NEEDED == 0`), створена для виділених студійних і концертних аудіосерверів (стейджбоксів), сценічної обробки `ChronoFX` із нульовою затримкою (`0` семплів), розподіленої матриці `512×512`, персонального Wi-Fi моніторингу `ChronoIEM` та багатоканального запису `260-ch RF64`.
 
 ---
 
-## Завантаження образів `ChronoOS v2.4.0` та клієнтського комплексу `Suite v6.5.0`
+## Завантаження образів `ChronoOS v2.4.1` та клієнтського комплексу `Suite v6.5.1`
 
 | Артефакт | Пряме посилання (`Latest CDN`) | Призначення |
 | :--- | :--- | :--- |
 | **Завантажувальний Live-ISO (`UEFI + Legacy BIOS`)** | **[`chrono_os_installer.iso`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/chrono_os_installer.iso)** | Візуальний інсталятор ОС (локальний DRM/FB екран + синхронний вебмайстер `:8080`, чисте встановлення, недеструктивне A/B-оновлення або Live RAM Trial без запису на диск) |
 | **Підписана капсула Dual-Slot A/B OTA (`Ed25519`)** | **[`chrono_os.ota`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/chrono_os.ota)** · **[`chrono_release.manifest`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/chrono_release.manifest)** | Атомарне оновлення неактивного слота NVMe (`Slot A / Slot B`) через вебконсоль `:8080`, пульт `ChronoControl` або 3 кліки кнопки живлення |
-| **Архів статичних `musl`-демонів Linux x86_64** | **[`ChronoOS-v2.4.0-linux-x86_64-musl-daemons.tar.gz`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/ChronoOS-v2.4.0-linux-x86_64-musl-daemons.tar.gz)** | Всі 6 статичних демонів (`chrono_initd`, `chrono_audiod`, `chrono_remoted`, `chrono_installerd`, `chrono_beacon`, `chrono_cyclictest`, `NEEDED == 0`) |
+| **Архів статичних `musl`-демонів Linux x86_64** | **[`ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz)** | Всі 6 статичних демонів (`chrono_initd`, `chrono_audiod`, `chrono_remoted`, `chrono_installerd`, `chrono_beacon`, `chrono_cyclictest`, `NEEDED == 0`) |
 | **Контрольні суми релізу** | **[`SHA256SUMS.txt`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/SHA256SUMS.txt)** | Перевірка цілісності `.iso`, `.ota`, `.img` та клієнтських утиліт |
-| **Десктопний комплекс Windows x64 (`Suite v6.5.0`)** | **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** | Містить нативний пульт **`ChronoControl v2.4.0`**, `BroadcastDAW v6.5.0`, `CrossLink Studio` (`CrossLinkAsioV2.dll`), `ChronoFX.clap` (`50/50 .cfx`), `ChronoIEM Hub` та відеоінструменти `LanVid` (`SSE4.2+` і `AVX2`) |
-| **Клієнтські пакети macOS / Linux / Android (`Suite v6.5.0`)** | **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`lanvid-suite_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/lanvid-suite_amd64.deb)** · **[`ChronoIEM-Monitor-latest.apk`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/ChronoIEM-Monitor-latest.apk)** | Кросплатформні клієнти macOS (`arm64`), Linux (`x86_64`) та мобільний монітор музиканта `ChronoIEM` |
+| **Десктопний комплекс Windows x64 (`Suite v6.5.1`)** | **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** | Містить нативний пульт **`ChronoControl v2.4.1`**, `BroadcastDAW v6.5.1`, `CrossLink Studio` (`CrossLinkAsioV2.dll`), `ChronoFX.clap` (`50/50 .cfx`), `ChronoIEM Hub` та відеоінструменти `LanVid` (`SSE4.2+` і `AVX2`) |
+| **Клієнтські пакети macOS / Linux / Android (`Suite v6.5.1`)** | **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`lanvid-suite_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/lanvid-suite_amd64.deb)** · **[`ChronoIEM-Monitor-latest.apk`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/ChronoIEM-Monitor-latest.apk)** | Кросплатформні клієнти macOS (`arm64`), Linux (`x86_64`) та мобільний монітор музиканта `ChronoIEM` |
 
 ---
 
-## Ключові можливості `ChronoOS v2.4.0`
+## 3-кроковий запуск ефіру (`8..256` каналів)
+
+1. **`1. Швидкий Ефір` (`ChronoOS :8080` або `ChronoControl v2.4.1`):** оберіть фізичні сценічні входи, завантажений WAV-мультитрек (`C1`-безшовний кросфейд петлі та 128-слотовий фідер без просідань) або 64-канальний тест-генератор і масштаб `8 / 16 / 32 / 64 / 128 / 256` каналів -> натисніть **«Увімкнути роздачу зі сцени»**.
+2. **`⚡ Простий Ефір` (`CrossLink Studio`):** підключіться в 1 клік до сервера, оберіть фізичний аудіовихід робочої станції та пару повернення майстра (наприклад, `Ch 15–16`, із апаратною `PI-PLL` синхронізацією годинників).
+3. **`BroadcastDAW v6.5.1` або ASIO DAW (`Blackmagic Fairlight Live`, REAPER):** натисніть `+ Доріжки з ефіру CrossLink` у `BroadcastDAW` або відкрийте 256-канальний `CrossLinkAsioV2.dll` (Multi-Host `SPMC` без конфліктів між кількома ASIO-хостами).
+
+---
+
+## Ключові можливості `ChronoOS v2.4.1`
 
 1. **Ізольована Hard-RT архітектура (`< 15.0 мкс` піковий джитер):**
    - Сервісна площина (`chrono_remoted`, HTTP/WebSocket `:8080`, фонові дискові та OTA-операції) жорстко закріплена за `CPU 0–1` і витримує шторм у `1000+` одночасних HTTP-запитів без жодного впливу на аудіоядра.
